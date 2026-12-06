@@ -1,4 +1,5 @@
-import type { AgentOccupancy } from "@/features/agent/store/agent-status-store";
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
+import type { AgentOccupancy, AgentStatusRecord } from "@/features/agent/store/agent-status-store";
 import type { AttentionReason } from "@/features/agent/store/agent-attention-store";
 
 /**
@@ -7,9 +8,48 @@ import type { AttentionReason } from "@/features/agent/store/agent-attention-sto
  */
 export type WorkspaceAgentStatusView =
   | { kind: "none" }
+  | { kind: "program"; status: TerminalProgramStatus }
   | { kind: "running"; state: "running" }
   | { kind: "permission"; state: "permission_request" }
   | { kind: "attention"; reason: AttentionReason };
+
+export function needsProgramAttention(status?: TerminalProgramStatus | null) {
+  return status?.state === "blocked" || status?.state === "error";
+}
+
+/** A pending interactive hook can override a weaker program report. */
+export function visibleProgramStatus(
+  session: Pick<AgentStatusRecord, "state" | "program_status"> | null | undefined,
+) {
+  const status = session?.program_status;
+  if (
+    session?.state === "permission_request" &&
+    !(status?.state === "blocked" && status.kind === "permission")
+  )
+    return undefined;
+  return status ?? undefined;
+}
+
+export function contextProgramStatus(
+  sessions: Iterable<AgentStatusRecord>,
+  contextIds: ReadonlyArray<string | null | undefined>,
+) {
+  const rank = { idle: 1, done: 2, error: 3, blocked: 4, working: 5 };
+  let best: TerminalProgramStatus | undefined;
+  let bestRank = 0;
+  for (const session of sessions) {
+    if (!session.context_id || !contextIds.includes(session.context_id)) continue;
+    const status = visibleProgramStatus(session);
+    if (!status) continue;
+    const priority =
+      status.state === "blocked" && status.kind === "permission" ? 6 : rank[status.state];
+    if (priority > bestRank) {
+      best = status;
+      bestRank = priority;
+    }
+  }
+  return best;
+}
 
 /**
  * Sidebar / kanban grouping buckets for live Agent activity.
@@ -57,6 +97,7 @@ export function resolveWorkspaceAgentGroupKey(input: {
   agentState: AgentOccupancy;
   attentionReason: AttentionReason | null;
   groupingHoldActive?: boolean;
+  programStatus?: TerminalProgramStatus | null;
 }): WorkspaceAgentGroupKey {
   const { agentState, attentionReason, groupingHoldActive } = input;
 
@@ -68,7 +109,11 @@ export function resolveWorkspaceAgentGroupKey(input: {
     return "running";
   }
 
-  if (attentionReason === "task_complete" || groupingHoldActive) {
+  if (
+    attentionReason === "task_complete" ||
+    groupingHoldActive ||
+    needsProgramAttention(input.programStatus)
+  ) {
     return "attention";
   }
 
@@ -103,6 +148,7 @@ export function resolveWorkspaceAgentStatusView(input: {
   agentState: AgentOccupancy;
   attentionReason: AttentionReason | null;
   attentionFilterMode: boolean;
+  programStatus?: TerminalProgramStatus | null;
 }): WorkspaceAgentStatusView {
   const { agentState, attentionReason, attentionFilterMode } = input;
 
@@ -110,6 +156,16 @@ export function resolveWorkspaceAgentStatusView(input: {
     return { kind: "attention", reason: attentionReason };
   }
 
+  const status = input.programStatus;
+  if (
+    status &&
+    (agentState !== "permission_request" ||
+      (status.state === "blocked" && status.kind === "permission")) &&
+    (agentState !== "running" || status.state === "working") &&
+    (!attentionReason || needsProgramAttention(status) || status.state === "working")
+  ) {
+    return { kind: "program", status };
+  }
   if (agentState === "permission_request") {
     return { kind: "permission", state: "permission_request" };
   }

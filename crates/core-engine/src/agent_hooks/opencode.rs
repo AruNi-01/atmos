@@ -23,12 +23,12 @@ fn plugin_dir_path() -> Option<std::path::PathBuf> {
         .map(|h| h.join(".config").join("opencode").join("plugins"))
 }
 
-const PLUGIN_MARKER: &str = "// Atmos agent hook plugin";
+pub(super) const PLUGIN_MARKER: &str = "// Atmos agent hook plugin";
 
-fn build_plugin_source(port: u16) -> String {
+pub(super) fn build_plugin_source(port: u16, provider: &str) -> String {
     format!(
         r#"{PLUGIN_MARKER}
-const ATMOS_URL = "http://localhost:{port}/hooks/opencode"
+const ATMOS_URL = "http://localhost:{port}/hooks/{provider}"
 const ATMOS_HOOK_VERSION = {hook_version}
 
 function atmosHeaders() {{
@@ -73,6 +73,7 @@ async function postDecision(event: object) {{
   }}
 }}
 
+{session_hooks}
 export default {{
   id: "atmos",
   server: async ({{ client, serverUrl }}: any) => {{
@@ -192,14 +193,16 @@ export default {{
       await replyPermission(requestId, behavior === "allow" ? "once" : "reject")
     }}
 
-    return {{
+    const hooks = {{
       event: async ({{ event }}: any) => {{
         const t = event?.type
         if (t === "permission.asked" || t === "permission.v2.asked" || t === "question.asked" || t === "question.v2.asked") {{
-          await answer(event)
+          void answer(event)
           return
         }}
-        if (t === "session.created" || t === "session.idle" || t === "session.error" || t === "permission.replied" || t === "permission.updated") {{
+        if (["session.created", "session.idle", "session.error", "permission.updated",
+          "permission.replied", "permission.v2.replied", "question.replied", "question.v2.replied",
+          "question.rejected", "question.v2.rejected"].includes(t)) {{
           await post(event)
         }}
       }},
@@ -227,9 +230,20 @@ export default {{
         }})
       }},
     }}
+    return {wrap_hooks}
   }},
 }}
 "#,
+        session_hooks = if provider == "kilo" {
+            include_str!("kilo-session-hooks.js")
+        } else {
+            ""
+        },
+        wrap_hooks = if provider == "kilo" {
+            "kiloSessionHooks(hooks, client, post)"
+        } else {
+            "hooks"
+        },
         PLUGIN_MARKER = PLUGIN_MARKER,
         port = port,
         hook_version = CURRENT_HOOK_VERSION,
@@ -359,7 +373,7 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
         }
     }
 
-    let source = build_plugin_source(port);
+    let source = build_plugin_source(port, "opencode");
 
     if plugin_file.exists() {
         if let Ok(existing) = std::fs::read_to_string(&plugin_file) {
@@ -429,7 +443,7 @@ pub(super) fn check() -> AgentHookToolStatus {
     installed_status_from_content(path_str, content.contains(PLUGIN_MARKER), &content)
 }
 
-fn which_exists(cmd: &str) -> bool {
+pub(super) fn which_exists(cmd: &str) -> bool {
     std::process::Command::new("which")
         .arg(cmd)
         .stdout(std::process::Stdio::null())
@@ -445,7 +459,7 @@ mod tests {
 
     #[test]
     fn plugin_posts_chat_message_and_tool_execute_hooks() {
-        let source = build_plugin_source(4310);
+        let source = build_plugin_source(4310, "opencode");
         assert!(source.contains(r#""chat.message""#), "{source}");
         assert!(source.contains("output?.message"), "{source}");
         assert!(source.contains("output?.parts"), "{source}");

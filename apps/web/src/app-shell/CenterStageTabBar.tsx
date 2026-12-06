@@ -1212,7 +1212,7 @@ function TerminalExtraTab({
   onContextMenu: (event: React.MouseEvent) => void;
 }) {
   const t = useTranslations("appShell");
-  const { displayTitle, toolbarAgent } = useTerminalCenterTabPresentation({
+  const { displayTitle, toolbarAgent, sourcePaneId } = useTerminalCenterTabPresentation({
     contextId: effectiveContextId,
     tabId: tab.id,
     fallbackTitle: tab.title,
@@ -1278,7 +1278,11 @@ function TerminalExtraTab({
             <span className="max-w-[180px] truncate whitespace-nowrap">{displayTitle}</span>
           ) : null}
           <AutomationTabMark surface={{ kind: "terminal", panes: markPanes }} />
-          <TerminalTabAgentIndicatorWithPanes contextId={effectiveContextId} tabId={tab.id} />
+          <TerminalTabAgentIndicatorWithPanes
+            contextId={effectiveContextId}
+            tabId={tab.id}
+            sourcePaneId={sourcePaneId}
+          />
           <CenterTabHeldShortcut digit={shortcutDigit} />
         </CenterStageTab>
       </TooltipTrigger>

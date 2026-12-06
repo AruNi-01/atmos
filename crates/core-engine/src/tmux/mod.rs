@@ -10,9 +10,12 @@
 
 mod capture;
 pub mod control;
+pub mod cursor_approval;
 mod install;
 mod locale;
 mod mouse_modes;
+#[cfg(unix)]
+pub mod program_status;
 mod session;
 mod types;
 
@@ -23,6 +26,7 @@ use tracing::debug;
 use crate::error::{EngineError, Result};
 use locale::apply_utf8_env;
 
+pub use install::tmux_bin_for_engine;
 pub use mouse_modes::{
     resolve_mouse_tracking_restore, MouseEventMode, MouseFormat, MouseModeState,
     ATMOS_MOUSE_TRACKING_OPTION, DEFAULT_TUI_MOUSE_RESTORE,
@@ -147,7 +151,13 @@ impl TmuxEngine {
     /// Get the PTY device path for a specific window's pane
     pub fn get_pane_tty(&self, session_name: &str, window_index: u32) -> Result<String> {
         let target = format!("{}:{}.0", session_name, window_index);
-        let tty = self.run_tmux(&["display-message", "-t", &target, "-p", "#{pane_tty}"])?;
+        let tty = self.run_tmux(&[
+            "display-message",
+            "-t",
+            &target,
+            "-p",
+            "#{?#{==:#{pane_pid},#{@atmos_pty_pid}},#{@atmos_inner_tty},#{pane_tty}}",
+        ])?;
 
         if tty.is_empty() {
             return Err(EngineError::Tmux(format!("No TTY found for {}", target)));
@@ -164,29 +174,31 @@ impl TmuxEngine {
         window_index: u32,
     ) -> Result<String> {
         let target = format!("{}:{}.0", session_name, window_index);
-        let cmd = self.run_tmux(&[
-            "display-message",
-            "-t",
-            &target,
-            "-p",
-            "#{pane_current_command}",
-        ])?;
-        debug!("Pane current command for {}: {}", target, cmd);
-        Ok(cmd.trim().to_string())
+        self.pane_foreground(&target, false)
     }
 
     /// Get the current working directory of a pane.
     pub fn get_pane_current_path(&self, session_name: &str, window_index: u32) -> Result<String> {
         let target = format!("{}:{}.0", session_name, window_index);
-        let path = self.run_tmux(&[
-            "display-message",
-            "-t",
-            &target,
-            "-p",
-            "#{pane_current_path}",
-        ])?;
-        debug!("Pane current path for {}: {}", target, path);
-        Ok(path.trim().to_string())
+        self.pane_foreground(&target, true)
+    }
+
+    fn pane_foreground(&self, target: &str, cwd: bool) -> Result<String> {
+        let format = if cwd {
+            "#{?#{==:#{pane_pid},#{@atmos_pty_pid}},#{@atmos_inner_tty},}\t#{pane_current_path}"
+        } else {
+            "#{?#{==:#{pane_pid},#{@atmos_pty_pid}},#{@atmos_inner_tty},}\t#{pane_current_command}"
+        };
+        let value = self.run_tmux_raw(&["display-message", "-t", target, "-p", format])?;
+        let value = value.trim_end_matches(['\r', '\n']);
+        let (tty, original) = value.split_once('\t').unwrap_or(("", value));
+        #[cfg(unix)]
+        if !tty.is_empty() {
+            if let Some(value) = program_status::foreground(tty, cwd) {
+                return Ok(value);
+            }
+        }
+        Ok(original.to_string())
     }
 
     /// Send keys (input) to a specific window

@@ -3,6 +3,7 @@ import {
   collectIdleSessionIdsForPane,
   collectSessionIdsForPane,
   findSessionForPaneId,
+  hasCompletedHookForPane,
   resolveAgentStateForChatId,
   resolveAgentStateForPaneId,
   type IdleDismissableSession,
@@ -84,6 +85,17 @@ describe("collectSessionIdsForPane", () => {
       collectSessionIdsForPane(sessions, "ws-1:main", { includeSource: false }).sort(),
     ).toEqual(["agent-uuid", "ws-1:main"]);
   });
+});
+
+test("successful hook turns restore on their pane and survive focus until the session leaves", () => {
+  const pane = "ws-1:main";
+  const sessions = new Map([[pane, idleSession({ session_id: pane, hook_completed: true })]]);
+  expect(hasCompletedHookForPane(sessions, pane)).toBe(true);
+  expect(hasCompletedHookForPane(sessions, "ws-1:other")).toBe(false);
+  expect(collectIdleSessionIdsForPane(sessions, pane)).toEqual([]);
+  expect(collectSessionIdsForPane(sessions, pane, { includeSource: false })).toEqual([pane]);
+  sessions.set(pane, idleSession({ session_id: pane }));
+  expect(hasCompletedHookForPane(sessions, pane)).toBe(false);
 });
 
 describe("findSessionForPaneId", () => {

@@ -302,6 +302,12 @@ export const useWebSocketStore = create<WebSocketStore>((set, get) => ({
           runtimeUrl.replace(/token=[^&]+/, "token=<redacted>"),
         );
 
+        // The host replays pane titles and program status immediately on open.
+        // Requests can bootstrap this connection before React providers mount.
+        const { initServerTerminalTitles } =
+          await import("@/features/terminal/lib/terminal-server-title");
+        if (generation !== connectGeneration) return;
+        initServerTerminalTitles();
         const s = ensureSession();
         await s.connect();
         if (generation !== connectGeneration) {

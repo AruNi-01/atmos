@@ -378,6 +378,9 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
     // Send appropriate response based on whether we actually attached or created
     if actually_attached {
         let attached_response = TerminalResponse::TerminalAttached {
+            program_status: terminal_service
+                .program_status_for_session(&session_id)
+                .await,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot: snapshot.clone(),
@@ -387,6 +390,9 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
         }
     } else {
         let created_response = TerminalResponse::TerminalCreated {
+            program_status: terminal_service
+                .program_status_for_session(&session_id)
+                .await,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot: snapshot.clone(),
@@ -501,6 +507,9 @@ async fn handle_terminal_message(
                     ClientTerminalMessage::TerminalCreate { .. } => {
                         // Session already created on connect, just confirm
                         let created_response = TerminalResponse::TerminalCreated {
+                            program_status: terminal_service
+                                .program_status_for_session(session_id)
+                                .await,
                             session_id: session_id.to_string(),
                             workspace_id: workspace_id.to_string(),
                             snapshot: None,
@@ -521,6 +530,9 @@ async fn handle_terminal_message(
                         );
                         // Just confirm the current session
                         let attached_response = TerminalResponse::TerminalAttached {
+                            program_status: terminal_service
+                                .program_status_for_session(session_id)
+                                .await,
                             session_id: session_id.to_string(),
                             workspace_id: ws_id,
                             snapshot: None,

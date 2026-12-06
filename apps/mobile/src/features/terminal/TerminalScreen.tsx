@@ -8,7 +8,10 @@ import {
   createMobileTerminalSessionId,
   resolveActiveTerminalEntry,
 } from "@/features/terminal/terminal-selection";
-import { resolveMobileTerminalHeading } from "@/features/terminal/terminal-heading";
+import {
+  mobileProgramStatusLabel,
+  resolveMobileTerminalHeading,
+} from "@/features/terminal/terminal-heading";
 import {
   getTerminalPasteInput,
   getTerminalShortcutInput,
@@ -18,6 +21,8 @@ import type {
   TerminalInsertHandler,
   TerminalKeyboardHandler,
 } from "@/features/terminal/terminal-keyboard";
+import { usePaneHookPermission } from "./use-pane-hook-permission";
+import { useTerminalLaunchAgents } from "@/features/terminal/use-terminal-launch-agents";
 import { useTerminalCandidates } from "@/features/terminal/use-terminal-candidates";
 import { useTerminalConnection } from "@/features/terminal/use-terminal-connection";
 import { useMobileWs } from "@/providers/MobileWsProvider";
@@ -44,6 +49,7 @@ export type TerminalHeaderActions = {
 
 export type TerminalHeading = {
   agentId?: string;
+  statusLabel?: string;
   title: string;
 };
 
@@ -100,21 +106,33 @@ export function TerminalScreen({
   }, [entries]);
 
   const activeEntry = resolveActiveTerminalEntry(ensuredEntries, activeEntryId);
+  const configuredAgents = useTerminalLaunchAgents(Boolean(activeEntry?.programStatus?.app));
   const activeEntryIdForTitle = activeEntry?.id;
   const activeSessionId = activeEntry ? (activeEntry.sessionId ?? activeEntry.id) : null;
   const activeDisplayMeta = activeEntry
     ? resolveMobileTerminalHeading({
         baseTitle: activeEntry.label,
+        reportedApp: activeEntry.programStatus
+          ? (activeEntry.programStatus.app ?? null)
+          : undefined,
+        configuredAgents: activeEntry.programStatus?.app ? configuredAgents : undefined,
         contestedOwners,
         dynamicTitle: activeEntry.dynamicTitle,
         oscTitle: activeEntry.oscTitle,
         sessionOscTitle: activeEntry.sessionOscTitle,
       })
     : null;
-  const navigationHeading = {
-    agentId: activeDisplayMeta?.agentId,
-    title: activeDisplayMeta?.title ?? "Terminal",
-  };
+  const pendingHook = usePaneHookPermission(
+    workspaceId,
+    activeEntry?.programStatus && activeEntry.tmuxWindowName
+      ? `${workspaceId}:${activeEntry.tmuxWindowName}`
+      : null,
+  );
+  const statusLabel = mobileProgramStatusLabel(
+    pendingHook ? { state: "blocked", kind: "permission" } : activeEntry?.programStatus,
+  );
+  const title = activeDisplayMeta?.title ?? "Terminal";
+  const agentId = activeDisplayMeta?.agentId;
   const {
     attached,
     connectionState,
@@ -147,8 +165,8 @@ export function TerminalScreen({
   }, [addEntry, ensuredEntries.length, workspaceId]);
 
   useEffect(() => {
-    onDisplayTitleChange?.(navigationHeading);
-  }, [navigationHeading.agentId, navigationHeading.title, onDisplayTitleChange]);
+    onDisplayTitleChange?.({ agentId, title, statusLabel });
+  }, [agentId, title, statusLabel, onDisplayTitleChange]);
 
   useEffect(() => {
     onHeaderActionsChange?.({

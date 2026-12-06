@@ -5,27 +5,32 @@ use tracing::{debug, info};
 
 use super::{home_dir, installed_status_from_content, AgentHookToolStatus, CURRENT_HOOK_VERSION};
 
-const CONFIG_MARKER_PREFIX: &str = "    # ATMOS_MANAGED hook:";
+const CONFIG_MARKER_PREFIX: &str = "# ATMOS_MANAGED hook:";
 const SCRIPT_MARKER: &str = "# Atmos agent hook script";
-const HOOK_EVENTS: [&str; 6] = [
+const HOOK_EVENTS: [&str; 8] = [
     "on_session_start",
     "pre_llm_call",
     "pre_tool_call",
     "post_tool_call",
+    "pre_approval_request",
+    "post_approval_response",
     "post_llm_call",
     "on_session_end",
 ];
 
+fn hermes_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HERMES_HOME")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home_dir().ok().map(|home| home.join(".hermes")))
+}
+
 fn config_path() -> Option<std::path::PathBuf> {
-    home_dir()
-        .ok()
-        .map(|h| h.join(".hermes").join("config.yaml"))
+    hermes_home().map(|home| home.join("config.yaml"))
 }
 
 fn hook_script_path() -> Option<std::path::PathBuf> {
-    home_dir()
-        .ok()
-        .map(|h| h.join(".hermes").join("agent-hooks").join("atmos-hook.sh"))
+    hermes_home().map(|home| home.join("agent-hooks").join("atmos-hook.sh"))
 }
 
 fn hook_url(port: u16) -> String {
@@ -40,10 +45,7 @@ fn build_hook_script(port: u16) -> String {
 ATMOS_HOOK_VERSION={hook_version}
 [ "${{ATMOS_MANAGED:-}}" = "1" ] || exit 0
 
-payload="$(cat)"
-[ -n "$payload" ] || exit 0
-
-curl -sf -X POST \
+curl -sf --max-time 4 -X POST \
   -H 'Content-Type: application/json' \
   -H "X-Atmos-Context: ${{ATMOS_CONTEXT_ID:-}}" \
   -H "X-Atmos-Pane: ${{ATMOS_PANE_ID:-}}" \
@@ -51,7 +53,7 @@ curl -sf -X POST \
   -H "X-Atmos-Side-Chat-Id: ${{ATMOS_SIDE_CHAT_ID:-}}" \
   -H "X-Atmos-Source-Pane: ${{ATMOS_SOURCE_PANE_ID:-}}" \
   -H "X-Atmos-Hook-Version: $ATMOS_HOOK_VERSION" \
-  -d "$payload" \
+  --data-binary @- \
   '{url}' >/dev/null 2>&1 || true
 "#,
         url = url,
@@ -59,12 +61,13 @@ curl -sf -X POST \
     )
 }
 
-fn build_hook_entry(event: &str, script_path: &std::path::Path) -> Vec<String> {
-    let command = shell_quote_str(&script_path.to_string_lossy());
+fn build_hook_entry(event: &str, script_path: &std::path::Path, indent: usize) -> Vec<String> {
+    let spaces = " ".repeat(indent);
+    let command = serde_json::Value::String(shell_quote_str(&script_path.to_string_lossy()));
     vec![
-        format!("{CONFIG_MARKER_PREFIX} {event}"),
-        format!("    - command: \"{command}\""),
-        "      timeout: 5".to_string(),
+        format!("{spaces}{CONFIG_MARKER_PREFIX} {event}"),
+        format!("{spaces}- command: {command}"),
+        format!("{spaces}  timeout: 5"),
     ]
 }
 
@@ -97,14 +100,6 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
         return AgentHookToolStatus::failed(&path_str, e.to_string());
     }
 
-    let script = build_hook_script(port);
-    if let Err(e) = std::fs::write(&script_file, script) {
-        return AgentHookToolStatus::failed(&path_str, e.to_string());
-    }
-    if let Err(e) = make_executable(&script_file) {
-        return AgentHookToolStatus::failed(&path_str, e);
-    }
-
     let current_config = if config_file.exists() {
         match std::fs::read_to_string(&config_file) {
             Ok(content) => content,
@@ -113,7 +108,21 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
     } else {
         String::new()
     };
-    let next_config = install_config_entries(&current_config, &script_file);
+    let next_config = match edit_config(&current_config, &script_file, true) {
+        Ok(next) => next,
+        Err(error) => return AgentHookToolStatus::failed(&path_str, error),
+    };
+
+    if let Err(error) = check_script_owner(&script_file) {
+        return AgentHookToolStatus::failed(&path_str, error);
+    }
+    let script = build_hook_script(port);
+    if let Err(e) = std::fs::write(&script_file, script) {
+        return AgentHookToolStatus::failed(&path_str, e.to_string());
+    }
+    if let Err(e) = make_executable(&script_file) {
+        return AgentHookToolStatus::failed(&path_str, e);
+    }
 
     if next_config != current_config {
         if let Err(e) = std::fs::write(&config_file, next_config) {
@@ -141,7 +150,17 @@ pub(super) fn uninstall() -> AgentHookToolStatus {
         Err(e) => return AgentHookToolStatus::failed(&path_str, e.to_string()),
     };
 
-    let next_config = remove_config_block(&config);
+    let script_file = config_file
+        .parent()
+        .unwrap()
+        .join("agent-hooks/atmos-hook.sh");
+    if let Err(error) = check_script_owner(&script_file) {
+        return AgentHookToolStatus::failed(&path_str, error);
+    }
+    let next_config = match edit_config(&config, &script_file, false) {
+        Ok(next) => next,
+        Err(error) => return AgentHookToolStatus::failed(&path_str, error),
+    };
     if next_config != config {
         if let Err(e) = std::fs::write(&config_file, next_config) {
             return AgentHookToolStatus::failed(&path_str, e.to_string());
@@ -180,7 +199,9 @@ pub(super) fn check() -> AgentHookToolStatus {
         .exists()
         .then(|| std::fs::read_to_string(&config_file).ok())
         .flatten()
-        .map(|content| content.contains(CONFIG_MARKER_PREFIX))
+        .map(|content| {
+            content.contains(CONFIG_MARKER_PREFIX) || content.contains("agent-hooks/atmos-hook.sh")
+        })
         .unwrap_or(false);
     let script_content = hook_script_path()
         .filter(|path| path.exists())
@@ -197,87 +218,179 @@ pub(super) fn check() -> AgentHookToolStatus {
     )
 }
 
-fn install_config_entries(current: &str, script_path: &std::path::Path) -> String {
-    let without_existing = remove_config_block(current);
-    let mut lines: Vec<String> = without_existing.lines().map(String::from).collect();
-    if !lines.iter().any(|line| line.trim() == "hooks:") {
-        let mut next = without_existing.trim_end().to_string();
-        if !next.is_empty() {
-            next.push_str("\n\n");
+fn check_script_owner(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_file()
+                && std::fs::read_to_string(path)
+                    .is_ok_and(|s| s.lines().nth(1) == Some(SCRIPT_MARKER)) =>
+        {
+            Ok(())
         }
-        next.push_str("hooks:\n");
-        for event in HOOK_EVENTS {
-            next.push_str(&format!("  {event}:\n"));
-            for line in build_hook_entry(event, script_path) {
-                next.push_str(&line);
-                next.push('\n');
+        Ok(_) => Err(format!("Another script already uses {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn matches_key(line: &str, indent: usize, key: &str) -> bool {
+    indentation(line) == indent
+        && line
+            .split_once(':')
+            .is_some_and(|(name, _)| decode_scalar(name.trim()) == key)
+}
+
+// Keep comments, unrelated settings and user hooks verbatim. Hermes may save its
+// lists at the mapping key's indentation and strip Atmos's marker comments.
+fn edit_config(current: &str, script: &std::path::Path, install: bool) -> Result<String, String> {
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    if lines.iter().any(|line| {
+        is_content(line)
+            && indentation(line) == 0
+            && (line.starts_with(['{', '[', '?', '&', '*', '!', '%']) || line.trim() == "...")
+    }) {
+        return Err("Expected a YAML block mapping for the Hermes configuration".into());
+    }
+    let hooks = lines.iter().position(|line| matches_key(line, 0, "hooks"));
+    let start = match hooks {
+        Some(i) => {
+            if install {
+                expand_empty_block(&mut lines[i], "hooks")?;
             }
+            i + 1
         }
-        return next;
-    }
-
+        None if !install => return Ok(current.to_owned()),
+        None => {
+            lines.push("hooks:".into());
+            lines.len()
+        }
+    };
+    let end = lines[start..]
+        .iter()
+        .position(|s| is_content(s) && !s.starts_with(' '))
+        .map_or(lines.len(), |i| start + i);
+    let mut section: Vec<String> = lines.drain(start..end).collect();
+    let key_indent = section
+        .iter()
+        .find(|s| is_content(s))
+        .map_or(2, |s| indentation(s));
+    let shell_command = shell_quote_str(&script.to_string_lossy());
     for event in HOOK_EVENTS {
-        lines = insert_hook_entry(lines, event, script_path);
-    }
+        let prefix = format!("{}{}:", " ".repeat(key_indent), event);
+        let Some(key) = section
+            .iter()
+            .position(|s| matches_key(s, key_indent, event))
+        else {
+            if install {
+                section.push(prefix);
+                section.extend(build_hook_entry(event, script, key_indent + 2));
+            }
+            continue;
+        };
+        if install {
+            expand_empty_block(&mut section[key], event)?;
+        }
+        let end = section[key + 1..]
+            .iter()
+            .position(|s| {
+                is_content(s) && indentation(s) <= key_indent && !s.trim_start().starts_with('-')
+            })
+            .map_or(section.len(), |n| key + 1 + n);
 
-    let mut next = lines.join("\n");
-    next.push('\n');
-    next
+        let mut entries = Vec::new();
+        let mut i = key + 1;
+        let mut removed = false;
+        while i < end {
+            let marked = section[i].trim() == format!("{CONFIG_MARKER_PREFIX} {event}");
+            let command_index = i + usize::from(marked);
+            if command_index < end {
+                let line = &section[command_index];
+                let owned = line
+                    .trim_start()
+                    .strip_prefix("- command:")
+                    .is_some_and(|value| {
+                        let command = decode_scalar(value.trim());
+                        command == shell_command
+                            || (marked && command.ends_with("/agent-hooks/atmos-hook.sh'"))
+                    });
+                if owned {
+                    removed = true;
+                    i = command_index + 1;
+                    if i < end
+                        && indentation(&section[i]) > indentation(line)
+                        && section[i].trim() == "timeout: 5"
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            entries.push(section[i].clone());
+            i += 1;
+        }
+        if install {
+            let indent = entries
+                .iter()
+                .find(|s| is_content(s))
+                .map_or(key_indent + 2, |s| indentation(s));
+            entries.splice(0..0, build_hook_entry(event, script, indent));
+        }
+        if !install && removed && entries.is_empty() {
+            section.drain(key..end);
+        } else {
+            section.splice(key + 1..end, entries);
+        }
+    }
+    lines.splice(start..start, section);
+    let ending = if current.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut text = lines.join(ending);
+    if current.is_empty() || current.ends_with('\n') {
+        text.push_str(ending);
+    }
+    Ok(text)
 }
 
-fn insert_hook_entry(
-    mut lines: Vec<String>,
-    event: &str,
-    script_path: &std::path::Path,
-) -> Vec<String> {
-    let event_line = format!("  {event}:");
-    if let Some(idx) = lines.iter().position(|line| line == &event_line) {
-        let entry = build_hook_entry(event, script_path);
-        for (offset, line) in entry.into_iter().enumerate() {
-            lines.insert(idx + 1 + offset, line);
-        }
-        return lines;
-    }
-
-    let hooks_idx = lines
-        .iter()
-        .position(|line| line.trim() == "hooks:")
-        .unwrap_or(lines.len());
-    let end_idx = lines
-        .iter()
-        .enumerate()
-        .skip(hooks_idx + 1)
-        .find(|(_, line)| !line.trim().is_empty() && !line.starts_with(' '))
-        .map(|(idx, _)| idx)
-        .unwrap_or(lines.len());
-    let mut event_block = vec![event_line];
-    event_block.extend(build_hook_entry(event, script_path));
-    for (offset, line) in event_block.into_iter().enumerate() {
-        lines.insert(end_idx + offset, line);
-    }
-    lines
+fn is_content(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('#')
 }
 
-fn remove_config_block(current: &str) -> String {
-    let mut out = Vec::new();
-    let mut skip_remaining = 0usize;
-    for line in current.lines() {
-        if skip_remaining > 0 {
-            skip_remaining -= 1;
-            continue;
+fn indentation(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn expand_empty_block(line: &mut String, name: &str) -> Result<(), String> {
+    let (key, value) = line.split_once(':').expect("matched key");
+    let (value, comment) = value
+        .split_once('#')
+        .map_or((value, None), |(v, c)| (v, Some(c)));
+    match value.trim() {
+        "" => Ok(()),
+        "{}" | "[]" | "null" | "~" => {
+            *line = format!(
+                "{key}:{}",
+                comment.map_or(String::new(), |c| format!(" #{c}"))
+            );
+            Ok(())
         }
-        if line.starts_with(CONFIG_MARKER_PREFIX) {
-            // Managed entries are always one list item with a timeout child.
-            skip_remaining = 2;
-            continue;
-        }
-        out.push(line);
+        _ => Err(format!(
+            "Cannot add Atmos hooks to inline YAML in {name} without changing existing entries"
+        )),
     }
-    let mut next = out.join("\n");
-    if current.ends_with('\n') && !next.is_empty() {
-        next.push('\n');
+}
+
+fn decode_scalar(raw: &str) -> String {
+    if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+        return decoded;
     }
-    next
+    if let Some(single) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return single.replace("''", "'");
+    }
+    raw.to_owned()
 }
 
 #[cfg(unix)]
@@ -318,7 +431,7 @@ mod tests {
     fn install_config_entries_preserves_existing_hooks() {
         let current = "model: hermes\nhooks:\n  post_tool_call:\n    - command: old\n";
 
-        let next = install_config_entries(current, std::path::Path::new("/tmp/atmos-hook.sh"));
+        let next = edit_config(current, std::path::Path::new("/tmp/atmos-hook.sh"), true).unwrap();
 
         assert!(next.contains(CONFIG_MARKER_PREFIX));
         assert!(next.contains("    - command: old"));
@@ -328,32 +441,90 @@ mod tests {
 
     #[test]
     fn install_config_entries_creates_hooks_section() {
-        let next = install_config_entries(
+        let next = edit_config(
             "model: hermes\n",
             std::path::Path::new("/tmp/atmos-hook.sh"),
-        );
+            true,
+        )
+        .unwrap();
 
         assert!(next.contains("hooks:\n"));
         assert!(next.contains(CONFIG_MARKER_PREFIX));
     }
 
     #[test]
+    fn repairs_legacy_duplicates_and_preserves_indentless_user_hooks() {
+        let script = std::path::Path::new("/opt/hermes/agent-hooks/atmos-hook.sh");
+        let before = r#"nested:
+  hooks:
+    untouched: []
+hooks:
+  pre_tool_call:
+    # ATMOS_MANAGED hook: pre_tool_call
+    - command: "'/opt/hermes/agent-hooks/atmos-hook.sh'"
+      timeout: 5
+  - command: '''/opt/hermes/agent-hooks/atmos-hook.sh'''
+    timeout: 5
+  - command: user-hook
+    timeout: 30
+    matcher: terminal
+# keep this comment
+other: 7
+"#;
+        let next = edit_config(before, script, true).unwrap();
+        assert!(
+            next.contains("  pre_tool_call:\n  # ATMOS_MANAGED hook: pre_tool_call\n  - command:")
+        );
+        assert_eq!(next.matches("atmos-hook.sh").count(), HOOK_EVENTS.len());
+        assert_eq!(edit_config(&next, script, true).unwrap(), next);
+        let removed = edit_config(&next, script, false).unwrap();
+        assert!(!removed.contains("atmos-hook.sh"));
+        assert!(removed.contains(
+            "  pre_tool_call:\n  - command: user-hook\n    timeout: 30\n    matcher: terminal"
+        ));
+        assert!(removed.contains("nested:\n  hooks:\n    untouched: []"));
+        assert!(removed.contains("# keep this comment"));
+    }
+
+    #[test]
+    fn quoted_yaml_keys_and_existing_user_scripts_survive_refresh() {
+        let input = "\"hooks\":\n  'pre_tool_call':\n  - command: keep-this-hook\n";
+        let script = std::path::Path::new("/opt/hermes/agent-hooks/atmos-hook.sh");
+        let next = edit_config(input, script, true).unwrap();
+        assert_eq!(next.matches("hooks\":").count(), 1);
+        assert!(!next
+            .lines()
+            .any(|line| line == "hooks:" || line == "  pre_tool_call:"));
+        assert_eq!(edit_config(&next, script, false).unwrap(), input);
+        let root = tempfile::tempdir().unwrap();
+        let foreign = root.path().join("atmos-hook.sh");
+        std::fs::write(&foreign, "#!/bin/sh\necho mine").unwrap();
+        assert!(check_script_owner(&foreign).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "#!/bin/sh\necho mine"
+        );
+    }
+
+    #[test]
     fn hook_script_forwards_stdin_payload() {
         let script = build_hook_script(4310);
-        assert!(script.contains(r#"payload="$(cat)""#), "{script}");
-        assert!(script.contains(r#"-d "$payload""#), "{script}");
+        assert!(script.contains(r#"--data-binary @-"#), "{script}");
         assert!(!script.contains(r#"{"hook_event_name""#), "{script}");
     }
 
     #[test]
     fn remove_config_block_is_idempotent() {
-        let current = install_config_entries(
+        let current = edit_config(
             "hooks:\n  post_tool_call:\n    - command: old\n",
             std::path::Path::new("/tmp/atmos-hook.sh"),
-        );
+            true,
+        )
+        .unwrap();
 
-        let once = remove_config_block(&current);
-        let twice = remove_config_block(&once);
+        let once =
+            edit_config(&current, std::path::Path::new("/tmp/atmos-hook.sh"), false).unwrap();
+        let twice = edit_config(&once, std::path::Path::new("/tmp/atmos-hook.sh"), false).unwrap();
 
         assert_eq!(once, twice);
         assert!(!once.contains(CONFIG_MARKER_PREFIX));

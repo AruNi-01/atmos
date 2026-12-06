@@ -1,3 +1,9 @@
+export type TerminalProgramStatus = {
+  app?: string | null;
+  state: "idle" | "working" | "blocked" | "done" | "error";
+  kind?: "permission" | "question" | "auth" | null;
+};
+
 export type TerminalWorkspaceCandidatesRequest = {
   workspace_id: string;
   project_name?: string | null;
@@ -25,6 +31,7 @@ export type TerminalWorkspaceCandidate = {
   session_title?: string | null;
   dynamic_title?: string | null;
   osc_title?: string | null;
+  program_status?: TerminalProgramStatus | null;
 };
 
 export type TerminalWorkspaceCandidatesResponse = {

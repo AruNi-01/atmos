@@ -1,0 +1,162 @@
+[
+  {
+    "id": "amp",
+    "label": "Amp",
+    "apps": ["amp", "ampcode"]
+  },
+  {
+    "id": "antigravity",
+    "label": "Antigravity",
+    "apps": ["antigravity"]
+  },
+  {
+    "id": "armadra-agent",
+    "label": "Armadra Agent",
+    "apps": ["ama"]
+  },
+  {
+    "id": "atomic",
+    "label": "Atomic",
+    "apps": ["atomic"]
+  },
+  {
+    "id": "claude",
+    "label": "Claude Code",
+    "apps": ["claude", "claude-code"]
+  },
+  {
+    "id": "crush",
+    "label": "Crush",
+    "apps": ["crush"]
+  },
+  {
+    "id": "docker-agent",
+    "label": "Docker Agent",
+    "apps": ["docker-agent"]
+  },
+  {
+    "id": "droid",
+    "label": "Droid",
+    "apps": ["droid", "factory-droid"]
+  },
+  {
+    "id": "dsh-tui",
+    "label": "dsh-TUI",
+    "apps": ["dsh-tui"]
+  },
+  {
+    "id": "engrams",
+    "label": "engrams",
+    "apps": ["engrams"]
+  },
+  {
+    "id": "fx",
+    "label": "fx",
+    "apps": ["fx"]
+  },
+  {
+    "id": "gemini",
+    "label": "Gemini",
+    "apps": ["gemini", "gemini-cli"]
+  },
+  {
+    "id": "ggcode",
+    "label": "ggcode",
+    "apps": ["ggcode"]
+  },
+  {
+    "id": "goose",
+    "label": "Goose",
+    "apps": ["goose"]
+  },
+  {
+    "id": "grok-build",
+    "label": "Grok Build",
+    "apps": ["grok"]
+  },
+  {
+    "id": "hermes",
+    "label": "Hermes Agent",
+    "apps": ["hermes", "hermes-agent"]
+  },
+  {
+    "id": "icode",
+    "label": "iCode",
+    "apps": ["icode"]
+  },
+  {
+    "id": "jazz",
+    "label": "Jazz",
+    "apps": ["jazz"]
+  },
+  {
+    "id": "kiro",
+    "label": "Kiro",
+    "apps": ["kiro"]
+  },
+  {
+    "id": "knightcode",
+    "label": "KnightCode",
+    "apps": ["knightcode"]
+  },
+  {
+    "id": "minimax-code",
+    "label": "MiniMax Code",
+    "apps": ["mcode"]
+  },
+  {
+    "id": "mistral-vibe",
+    "label": "Mistral Vibe",
+    "apps": ["vibe"]
+  },
+  {
+    "id": "omp",
+    "label": "Oh My Pi",
+    "apps": ["omp"]
+  },
+  {
+    "id": "opencode",
+    "label": "OpenCode",
+    "apps": ["opencode"]
+  },
+  {
+    "id": "pi",
+    "label": "Pi",
+    "apps": ["pi", "pi-coding-agent"]
+  },
+  {
+    "id": "pi-subagents",
+    "label": "pi-subagents",
+    "apps": ["pi-subagents"]
+  },
+  {
+    "id": "qoder",
+    "label": "Qoder CLI",
+    "apps": ["qodercli"]
+  },
+  {
+    "id": "qwen-code",
+    "label": "Qwen Code",
+    "apps": ["qwen-code"]
+  },
+  {
+    "id": "rho",
+    "label": "rho",
+    "apps": ["rho"]
+  },
+  {
+    "id": "the-last-harness",
+    "label": "The Last Harness",
+    "apps": ["tlh"]
+  },
+  {
+    "id": "trae",
+    "label": "TRAE CLI",
+    "apps": ["traecli"]
+  },
+  {
+    "id": "wovenmatter",
+    "label": "Wovenmatter",
+    "apps": ["pi-durable"]
+  }
+]

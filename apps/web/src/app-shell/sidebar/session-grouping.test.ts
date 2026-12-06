@@ -132,6 +132,24 @@ describe("sidebar session view", () => {
     expect(rows.map((row) => row.title)).toEqual(["npm run dev", "Terminal", "Terminal"]);
   });
 
+  test("catalog reporter rows use the provider label until a pane has its own title", () => {
+    const rows = buildSidebarSessionRows({
+      projects: [project([workspace()])],
+      terminalTitles: { "workspace-1:2": "My checks" },
+      snapshots: ["1", "2"].map((window) =>
+        snapshot({
+          session_id: `workspace-1:${window}`,
+          surface: "terminal",
+          group_key: "running",
+          program_status: { app: "mcode", state: "working" },
+          provider_id: "minimax-code",
+        }),
+      ),
+    });
+    expect(rows.map((row) => row.title)).toEqual(["MiniMax Code", "My checks"]);
+    expect(rows[0]?.reportedProvider).toBe("minimax-code");
+  });
+
   test("a session with no workspace or project is omitted", () => {
     const rows = buildSidebarSessionRows({
       projects: [project([workspace()])],

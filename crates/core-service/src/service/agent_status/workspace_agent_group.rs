@@ -59,6 +59,7 @@ impl AgentStatusService {
     /// itself restarts.
     pub fn list_workspace_agent_groups(&self) -> Vec<WorkspaceAgentGroupSnapshot> {
         let mut context_ids = HashSet::new();
+        let mut program_attention = HashSet::new();
         let mut live_by_context: HashMap<String, AgentOccupancy> = HashMap::new();
 
         {
@@ -73,6 +74,9 @@ impl AgentStatusService {
                     continue;
                 };
                 context_ids.insert(context_id.to_string());
+                if session.group_key(None) == WorkspaceAgentGroupKey::Attention {
+                    program_attention.insert(context_id.to_owned());
+                }
                 let entry = live_by_context
                     .entry(context_id.to_string())
                     .or_insert(AgentOccupancy::Idle);
@@ -115,6 +119,13 @@ impl AgentStatusService {
                     .unwrap_or(AgentOccupancy::Idle);
                 let attention_reason = attention_by_context.get(&context_id).copied();
                 let group_key = resolve_workspace_agent_group_key(live_state, attention_reason);
+                let group_key = if group_key == WorkspaceAgentGroupKey::Done
+                    && program_attention.contains(&context_id)
+                {
+                    WorkspaceAgentGroupKey::Attention
+                } else {
+                    group_key
+                };
                 if group_key == WorkspaceAgentGroupKey::Done {
                     return None;
                 }

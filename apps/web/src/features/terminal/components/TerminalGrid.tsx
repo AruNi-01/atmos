@@ -96,7 +96,7 @@ export const TerminalGrid = React.forwardRef<TerminalGridHandle, TerminalGridPro
       null,
     );
     const [isPaneDragging, setIsPaneDragging] = React.useState(false);
-    const [activePaneId, setActivePaneId] = React.useState<string | null>(null);
+    const [scopedActivePaneId, setScopedActivePaneId] = React.useState<string | null>(null);
     const [closeConfirmPaneId, setCloseConfirmPaneId] = React.useState<string | null>(null);
     const [contextMenu, setContextMenu] = React.useState<{ x: number; y: number } | null>(null);
     // Body-portal context menu must not survive warm/inactive surfaces.
@@ -160,6 +160,7 @@ export const TerminalGrid = React.forwardRef<TerminalGridHandle, TerminalGridPro
 
     const {
       getPanes,
+      workspaceActivePaneIds,
       getLayout,
       setLayout,
       initWorkspace,
@@ -298,14 +299,20 @@ export const TerminalGrid = React.forwardRef<TerminalGridHandle, TerminalGridPro
       [layout, panes],
     );
     const hasMultiplePanes = paneOrder.length > 1;
+    const activePaneId =
+      isProjectWiki || isCodeReview
+        ? scopedActivePaneId
+        : workspaceActivePaneIds[
+            getScopeKey(workspaceId, terminalTabId ?? FIXED_TERMINAL_TAB_VALUE)
+          ];
     const effectiveActivePaneId =
       activePaneId && paneOrder.includes(activePaneId) ? activePaneId : (paneOrder[0] ?? null);
 
     const setActivePaneIdWithAttention = useCallback(
       (paneId: string | null, ack: PaneFocusAck = "immediate") => {
-        setActivePaneId(paneId);
-        // Mirror into the store so center-stage tab titles can follow the active pane.
-        if (!isProjectWiki && !isCodeReview) {
+        if (isProjectWiki || isCodeReview) {
+          setScopedActivePaneId(paneId);
+        } else {
           useTerminalStore
             .getState()
             .setActivePaneId(workspaceId, paneId, terminalTabId ?? FIXED_TERMINAL_TAB_VALUE);

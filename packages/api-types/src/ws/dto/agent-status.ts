@@ -1,3 +1,5 @@
+import type { TerminalProgramStatus } from "./terminal";
+
 export type AgentSessionSurface = "terminal" | "chat";
 
 export type AgentSessionGroupKey = "permission" | "attention" | "running" | "done";
@@ -18,12 +20,13 @@ export type AgentSessionTool =
   | "agent";
 
 export type AgentSessionStatusSnapshot = {
+  program_status?: TerminalProgramStatus | null;
   session_id: string;
   context_id: string | null;
   surface: AgentSessionSurface;
   surface_id: string | null;
   tool: AgentSessionTool | null;
-  /** Chat provider id for Agent Bridge (`claude`). Absent on terminal rows. */
+  /** Chat provider id or registered terminal agent id for a reporting program. */
   provider_id?: string | null;
   group_key: AgentSessionGroupKey;
   updated_at: string;

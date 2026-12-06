@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { makeCenterSpaceKey } from "@/app-shell/center-space/center-space";
+import { useTerminalProgramStatuses } from "../../store/terminal-program-status-store";
 import { useTerminalStore } from "../../store/use-terminal-store";
 import type { TerminalPaneProps } from "../../types/index";
 import {
@@ -10,6 +11,7 @@ import {
   writeCachedOscTitle,
 } from "../terminal-dynamic-title-cache";
 import { applyServerTerminalTitle } from "../terminal-server-title";
+import { hydratePersistedTab } from "../../store/terminal-store-helpers";
 
 const initialState = useTerminalStore.getInitialState();
 const owners = [
@@ -88,4 +90,118 @@ describe("applyServerTerminalTitle space isolation", () => {
       );
     }
   });
+});
+
+it("replays program status before layout mount and clears only the stable pane it owns", () => {
+  useTerminalStore.setState({ workspacePanes: {} });
+  const message = {
+    workspace_id: "ws-1",
+    tmux_window_name: "1",
+    session_id: "initial",
+    session_title: "Draft",
+  };
+  const program = { app: "pi", state: "blocked", kind: "question" } as const;
+  applyServerTerminalTitle({ ...message, program_status: program });
+  applyServerTerminalTitle({ ...message, workspace_id: "ws-2", program_status: program });
+  expect(useTerminalProgramStatuses.getState().get("ws-1:1")).toEqual({
+    ...program,
+    oscTitle: "Draft",
+  });
+  applyServerTerminalTitle({
+    ...message,
+    session_id: "new-attach",
+    program_status: { app: "pi", state: "done" },
+  });
+  expect(useTerminalProgramStatuses.getState().get("ws-1:1")?.kind).toBeUndefined();
+  applyServerTerminalTitle({ ...message, program_status: null });
+  expect(useTerminalProgramStatuses.getState().has("ws-1:1")).toBe(false);
+  expect(useTerminalProgramStatuses.getState().get("ws-2:1")?.state).toBe("blocked");
+  useTerminalProgramStatuses.setState(new Map(), true);
+});
+
+it("retires the cached topic and foreground command when a reporting pane is destroyed", () => {
+  const update = {
+    workspace_id: "ws-1",
+    tmux_window_name: "1",
+    session_id: "session",
+    program_status: null,
+    osc_title: null,
+    dynamic_title: null,
+    session_title: null,
+  };
+  applyServerTerminalTitle(update);
+  expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
+  expect(readCachedDynamicTitle("ws-1", "1")).toBeUndefined();
+  expect(useTerminalStore.getState().workspacePanes["ws-1"]?.["ws-1"]?.oscTitle).toBeUndefined();
+});
+
+it("restores a fallback CLI's last OSC from an early replay in the matching center space", () => {
+  useTerminalStore.setState({ workspacePanes: {} });
+  const owner = owners[0]!;
+  const msg = {
+    workspace_id: owner.workspace,
+    tmux_window_name: owner.window,
+    session_id: "s",
+    dynamic_title: "opencode",
+    program_status: null,
+  };
+  const title = "OC | Review; notes";
+  applyServerTerminalTitle({ ...msg, osc_title: title, session_title: title });
+  expect(readCachedOscTitle(owner.workspace, owner.window)).toBe(title);
+  const saved = {
+    id: "terminal",
+    title: "Term",
+    closable: true,
+    layout: "p",
+    panes: { p: { id: "p", label: "1", workspaceId: owner.workspace, tmuxWindowName: "1" } },
+  };
+  const restored = hydratePersistedTab(owner.scope, saved, new Set());
+  expect(restored?.panes.p).toMatchObject({
+    tmuxWindowName: owner.window,
+    dynamicTitle: "opencode",
+    oscTitle: title,
+  });
+  applyServerTerminalTitle({ ...msg, osc_title: null, session_title: null });
+  expect(readCachedOscTitle(owner.workspace, owner.window)).toBeUndefined();
+  expect(hydratePersistedTab(owner.scope, saved, new Set())?.panes.p?.oscTitle).toBeUndefined();
+});
+
+it("keeps host clears authoritative over legacy pane fields during layout hydration", () => {
+  useTerminalStore.setState({ workspacePanes: {} });
+  const owner = owners[0]!;
+  const windowName = "cs__space-b__9";
+  const legacyPane = {
+    id: "p",
+    label: "9",
+    tmuxWindowName: "9",
+    dynamicTitle: "grok",
+    oscTitle: "Old conversation",
+  };
+  const layout = {
+    id: "terminal",
+    title: "Term",
+    closable: true,
+    layout: "p",
+    panes: { p: legacyPane },
+  };
+  const hydrate = () => hydratePersistedTab(owner.scope, layout, new Set())?.panes.p;
+  // A paint-scoped legacy cache can outlive migration to the host workspace key.
+  writeCachedOscTitle(owner.scope, windowName, "Old conversation");
+  expect(hydrate()?.dynamicTitle).toBe("grok");
+  expect(hydrate()?.oscTitle).toBe("Old conversation");
+
+  const msg = {
+    workspace_id: owner.workspace,
+    tmux_window_name: windowName,
+    session_id: "s",
+    program_status: null,
+    session_title: null,
+    osc_title: null,
+  };
+  for (const dynamic_title of [".../repo", null]) {
+    applyServerTerminalTitle({ ...msg, dynamic_title });
+    expect(hydrate()?.oscTitle).toBeUndefined();
+    expect(hydrate()?.dynamicTitle).toBe(dynamic_title ?? undefined);
+    expect(readCachedOscTitle(owner.workspace, windowName)).toBeUndefined();
+  }
 });

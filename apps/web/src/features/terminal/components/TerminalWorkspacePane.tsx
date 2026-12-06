@@ -157,8 +157,13 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps) {
     [workspaceId, id, terminalTabId],
   );
 
+  const hostWorkspaceId = hostIdFromCenterKey(workspaceId);
+  const stablePaneId = pane.tmuxWindowName
+    ? `${hostWorkspaceId}:${pane.tmuxWindowName}`
+    : pane.sessionId;
   const { displayTitle, primaryTitle, oscSuffix, toolbarAgent, onTitleChange, onOscTitleChange } =
     useTerminalToolbarTitle({
+      stablePaneId,
       baseTitle: pane.label,
       configuredAgents,
       storeWrite,
@@ -172,7 +177,6 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps) {
     setIsTerminalReady(readyPanesRef.current.has(id));
   }, [id, pane.sessionId, readyPanesRef]);
 
-  const hostWorkspaceId = hostIdFromCenterKey(workspaceId);
   const activeProject = useMemo(
     () =>
       projects.find(
@@ -195,7 +199,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps) {
       )
     : null;
   const isPanePinned = panePinKey ? pinnedPaneKeys.has(panePinKey) : false;
-  const agentForSubmit = pane.agent ?? toolbarAgent;
+  const agentForSubmit = pane.agent ?? (toolbarAgent?.command ? toolbarAgent : undefined);
   const agentSubmitMode = resolveTerminalAgentSubmitMode(agentForSubmit);
   const skillsContext = useMemo(() => {
     if (!workspaceInfo?.localPath) return null;
@@ -274,9 +278,6 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps) {
         : "Maximize";
   const closeButtonLabel = t.has("close.title") ? t("close.title") : "Close (⌘W)";
 
-  const stablePaneId = pane.tmuxWindowName
-    ? `${hostWorkspaceId}:${pane.tmuxWindowName}`
-    : pane.sessionId;
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(stablePaneId)?.reason ?? null);
   const locateGeneration = useTerminalPaneLocateStore((s) => s.generation);
   const locatePhase = useTerminalPaneLocateStore((s) => s.phase);

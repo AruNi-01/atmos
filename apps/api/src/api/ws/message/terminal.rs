@@ -143,6 +143,8 @@ pub struct TerminalWorkspaceCandidate {
     /// Latest raw OSC 0/2 window title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc_title: Option<String>,
+    #[serde(default)]
+    pub program_status: Option<core_service::service::terminal::TerminalProgramStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

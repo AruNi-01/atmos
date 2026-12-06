@@ -62,7 +62,13 @@ impl AgentStatusService {
             if current == Some(AgentOccupancy::Idle)
                 && !self.pending_terminal_idle.read().contains_key(session_id)
             {
-                self.arm_pending_terminal_idle(session_id, tool, project_path.clone(), ctx, false);
+                self.arm_pending_terminal_idle(
+                    session_id,
+                    tool,
+                    project_path.clone(),
+                    ctx,
+                    OccupancyUpdateKind::QuietIdle,
+                );
             }
             if current != Some(AgentOccupancy::PermissionRequest) {
                 self.update_state(
@@ -103,22 +109,13 @@ impl AgentStatusService {
 
         let pending = self.pending_terminal_idle.write().remove(session_id);
         if let Some(pending) = pending {
-            let kind = if pending.fire_completion {
-                OccupancyUpdateKind::TerminalIdle
-            } else {
-                OccupancyUpdateKind::QuietIdle
-            };
-            debug!(
-                "Flushing deferred idle for session {} after last child stopped (completion={})",
-                session_id, pending.fire_completion
-            );
             self.update_state(
                 session_id,
                 pending.tool,
                 AgentOccupancy::Idle,
                 pending.project_path.or(project_path),
                 &pending.ctx,
-                kind,
+                pending.kind,
             );
         }
     }
@@ -221,18 +218,22 @@ impl AgentStatusService {
         tool: AgentToolType,
         project_path: Option<String>,
         ctx: &AgentStatusContext,
-        fire_completion: bool,
+        kind: OccupancyUpdateKind,
     ) {
         debug!(
-            "Deferring TerminalIdle for session {} ({} active child agent(s), completion={})",
+            "Deferring TerminalIdle for session {} ({} active child agent(s), kind={:?})",
             session_id,
             self.active_child_count(session_id),
-            fire_completion
+            kind
         );
         // Prefer keeping an existing "fire completion" arm if a quieter one races in.
         let mut pending = self.pending_terminal_idle.write();
         if let Some(existing) = pending.get_mut(session_id) {
-            existing.fire_completion = existing.fire_completion || fire_completion;
+            if kind == OccupancyUpdateKind::CompletedTurn
+                || existing.kind == OccupancyUpdateKind::QuietIdle
+            {
+                existing.kind = kind;
+            }
             if project_path.is_some() {
                 existing.project_path = project_path;
             }
@@ -244,7 +245,7 @@ impl AgentStatusService {
                 tool,
                 project_path,
                 ctx: ctx.clone(),
-                fire_completion,
+                kind,
             },
         );
     }

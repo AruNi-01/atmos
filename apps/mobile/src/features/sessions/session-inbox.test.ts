@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildSessionInbox,
+  joinSessionRows,
   filterSessionRows,
   orderPinnedRows,
   sortSessionRowsByRecency,
@@ -30,6 +31,38 @@ function snapshot(
 }
 
 describe("session inbox", () => {
+  test("preserves reported identity, status and a held hook approval on a terminal row", () => {
+    const model = joinSessionRows({
+      snapshots: [
+        snapshot({
+          session_id: "ws:3",
+          group_key: "permission",
+          program_status: { app: "kilo", state: "working" },
+          provider_id: "kilocode",
+        }),
+      ],
+      candidates: [{ id: "3", workspaceId: "ws", tmuxWindowName: "3" }],
+    });
+    expect(model[0]?.programStatus?.kind).toBe("permission");
+    expect(model[0]?.agentId).toBe("kilocode");
+  });
+
+  test("presents a catalog reporter's agent name and resolved identity for an untitled window", () => {
+    const [row] = joinSessionRows({
+      snapshots: [
+        snapshot({
+          session_id: "ws:3",
+          group_key: "running",
+          program_status: { app: "mcode", state: "working" },
+          provider_id: "minimax-code",
+        }),
+      ],
+      candidates: [{ id: "3", workspaceId: "ws", tmuxWindowName: "3" }],
+    });
+    expect(row?.title).toBe("MiniMax Code");
+    expect(row?.agentId).toBe("minimax-code");
+  });
+
   test("card order and counts", () => {
     const panes = [
       ["permission", "perm"],

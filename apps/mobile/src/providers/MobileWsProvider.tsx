@@ -103,7 +103,6 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       client.setNetworkOnline(state.isConnected !== false);
     });
 
-    client.connect();
     const unsubscribeTitles = client.subscribeMessages((message) => {
       const update = terminalTitleUpdate(message);
       if (!update) return;
@@ -116,11 +115,18 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
           ),
         },
       }));
+      const serverId = useSessionStore.getState().selectedServerId;
+      queryClient.setQueriesData<{ candidates: TerminalWorkspaceCandidate[] }>(
+        { queryKey: ["terminal-candidates", serverId, update.workspace_id] },
+        (current) =>
+          current && { ...current, candidates: patchCandidateList(current.candidates, update) },
+      );
       queryClient.setQueriesData<{ byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> }>(
-        { queryKey: ["session-terminal-candidates"] },
+        { queryKey: ["session-terminal-candidates", serverId] },
         (current) => patchCandidateTitles(current, update),
       );
     });
+    client.connect();
     return () => {
       appSub.remove();
       netSub.remove();
@@ -166,16 +172,24 @@ function patchCandidateTitles(
     ...current,
     byWorkspaceId: {
       ...current.byWorkspaceId,
-      [update.workspace_id]: list.map((candidate) =>
-        candidate.tmux_window_name === update.tmux_window_name
-          ? {
-              ...candidate,
-              dynamic_title: update.dynamic_title,
-              osc_title: update.osc_title,
-              session_title: update.session_title,
-            }
-          : candidate,
-      ),
+      [update.workspace_id]: patchCandidateList(list, update),
     },
   };
+}
+
+function patchCandidateList(
+  list: TerminalWorkspaceCandidate[],
+  update: TerminalTitleUpdatedNotification,
+) {
+  return list.map((candidate) =>
+    candidate.tmux_window_name === update.tmux_window_name
+      ? {
+          ...candidate,
+          dynamic_title: update.dynamic_title,
+          osc_title: update.osc_title,
+          session_title: update.session_title,
+          ...(update.program_status !== undefined && { program_status: update.program_status }),
+        }
+      : candidate,
+  );
 }

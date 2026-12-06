@@ -1,3 +1,4 @@
+import type { TerminalProgramStatus } from "./terminal";
 import type { LocalModelStatus } from "./local-model";
 
 /** Notification payloads that are not already in a domain DTO module. */
@@ -24,6 +25,7 @@ export type TerminalTitleUpdatedNotification = {
   osc_title?: string | null;
   dynamic_title?: string | null;
   session_title?: string | null;
+  program_status?: TerminalProgramStatus | null;
 };
 
 export type AgentStatusClearedNotification = {
@@ -171,6 +173,8 @@ export type AgentToolType =
 export type AgentSurface = "terminal" | "chat";
 
 export type AgentStatusChangedNotification = {
+  hook_completed?: boolean;
+  program_status?: TerminalProgramStatus | null;
   session_id: string;
   tool: AgentToolType;
   state: AgentOccupancy;

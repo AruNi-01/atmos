@@ -18,6 +18,7 @@ export interface PersistedTerminalTabDocument {
   closable: boolean;
   layout: TerminalLayoutNode<string> | null;
   maximizedTerminalId?: string | null;
+  activePaneId?: string | null;
   panes: Record<string, PersistedTerminalPane>;
   /** User custom tab name (display-only override). Persisted. */
   customTitle?: string;

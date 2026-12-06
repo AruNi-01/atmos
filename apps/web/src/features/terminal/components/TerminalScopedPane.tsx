@@ -1,5 +1,7 @@
 "use client";
 
+import { mergeBuiltinTerminalTitleAgents } from "../lib/builtin-terminal-title-agents";
+import { useTerminalProgramStatuses } from "../store/terminal-program-status-store";
 import React from "react";
 import { useTranslations } from "next-intl";
 import { Bot, Columns, Maximize2, Pin, Rows, X } from "lucide-react";
@@ -140,11 +142,20 @@ export function TerminalScopedPane({
   const { toolbarHovered, onToolbarMouseEnter, onToolbarMouseLeave } = useToolbarHoverExpand(400);
   const splitMenuOpenForPane = splitMenuKey === `${id}:row` || splitMenuKey === `${id}:column`;
   const toolbarExpanded = maximizedId === id || toolbarHovered || splitMenuOpenForPane;
+  const hostWorkspaceId = hostIdFromCenterKey(workspaceId);
+  const stablePaneId = pane.tmuxWindowName
+    ? `${hostWorkspaceId}:${pane.tmuxWindowName}`
+    : pane.sessionId;
+  const reportedApp = useTerminalProgramStatuses((statuses) => {
+    const program = statuses.get(stablePaneId);
+    return program ? (program.app ?? null) : undefined;
+  });
   const { displayTitle, primaryTitle, oscSuffix, toolbarAgent } = getTerminalDisplayMeta({
     baseTitle: pane.label,
     dynamicTitle: pane.dynamicTitle,
-    configuredAgents,
+    configuredAgents: mergeBuiltinTerminalTitleAgents(configuredAgents),
     agent: pane.agent,
+    reportedApp,
     contestedOwners,
     oscTitle: pane.oscTitle,
     suppressOscTitle: !!pane.customLabel?.trim(),
@@ -155,7 +166,6 @@ export function TerminalScopedPane({
     setIsTerminalReady(readyPanesRef.current.has(id));
   }, [id, pane.sessionId, readyPanesRef]);
 
-  const hostWorkspaceId = hostIdFromCenterKey(workspaceId);
   const activeProject = React.useMemo(
     () =>
       projects.find(
@@ -177,7 +187,7 @@ export function TerminalScopedPane({
       )
     : null;
   const isPanePinned = panePinKey ? pinnedPaneKeys.has(panePinKey) : false;
-  const agentForSubmit = pane.agent ?? toolbarAgent;
+  const agentForSubmit = pane.agent ?? (toolbarAgent?.command ? toolbarAgent : undefined);
   const agentSubmitMode = resolveTerminalAgentSubmitMode(agentForSubmit);
   const skillsContext = React.useMemo(() => {
     if (!workspaceInfo?.localPath) return null;
@@ -224,9 +234,6 @@ export function TerminalScopedPane({
       sourceTmuxWindowName: pane.tmuxWindowName ?? null,
     });
 
-  const stablePaneId = pane.tmuxWindowName
-    ? `${hostWorkspaceId}:${pane.tmuxWindowName}`
-    : pane.sessionId;
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(stablePaneId)?.reason ?? null);
 
   return (
@@ -253,8 +260,8 @@ export function TerminalScopedPane({
         >
           {displayTitle || toolbarAgent ? (
             <TerminalTitleWithAgent
-              displayTitle={displayTitle}
-              primaryTitle={primaryTitle}
+              displayTitle={pane.customLabel?.trim() || displayTitle}
+              primaryTitle={pane.customLabel?.trim() || primaryTitle}
               oscSuffix={oscSuffix}
               toolbarAgent={toolbarAgent}
               className="terminal-pane-title gap-1.5"

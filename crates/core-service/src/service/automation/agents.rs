@@ -611,6 +611,119 @@ fn resolved_terminal_agents() -> Result<Vec<ResolvedTerminalAgent>> {
     Ok(resolve_terminal_agents_with_settings(built_ins, settings))
 }
 
+#[derive(Deserialize)]
+struct ReportedApp {
+    id: String,
+    label: String,
+    apps: Vec<String>,
+}
+
+fn reported_apps() -> &'static [ReportedApp] {
+    static APPS: OnceLock<Vec<ReportedApp>> = OnceLock::new();
+    APPS.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../../../resources/terminal-agents/reported_apps.json"
+        ))
+        .expect("valid shipped terminal reporter catalog")
+    })
+}
+
+pub(crate) fn reported_agent_label(id: &str) -> &str {
+    reported_apps()
+        .iter()
+        .find(|entry| entry.id == id)
+        .map_or(id, |entry| entry.label.as_str())
+}
+
+/// Match a literal OSC app identity against the same built-ins and user entries
+/// used to launch terminal agents. Shared interpreter commands are ambiguous.
+pub(crate) fn reported_terminal_agent_id(app: &str) -> Option<String> {
+    let agents = resolved_terminal_agents().unwrap_or_default();
+    resolve_reported_id(
+        app,
+        agents
+            .iter()
+            .map(|agent| (agent.id.as_str(), agent.cmd.as_str())),
+    )
+}
+
+fn resolve_reported_id<'a>(
+    app: &str,
+    agents: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> Option<String> {
+    let normalized = app.to_ascii_lowercase();
+    let app = normalized.as_str();
+    if let Some((id, _)) = agents.clone().find(|(id, _)| id.eq_ignore_ascii_case(app)) {
+        return Some(id.to_owned());
+    }
+    if let Some(reporter) = reported_apps()
+        .iter()
+        .find(|entry| entry.apps.iter().any(|alias| alias == app))
+    {
+        let id = agents
+            .clone()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&reporter.id))
+            .map_or(reporter.id.as_str(), |(id, _)| id);
+        return Some(id.to_owned());
+    }
+    let runtime = executable_stem(app);
+    static VERSIONED_RUNTIME: OnceLock<regex::Regex> = OnceLock::new();
+    let versioned = VERSIONED_RUNTIME.get_or_init(|| regex::Regex::new(concat!(
+        "^(?:bun|deno|dotnet|go|java|lua|luajit|nodejs|node|npm|npx|perl|php|pipx|pip|",
+        "pypy|python|ruby|rustc|swift|uvx|uv)[-_]?v?[0-9]+(?:[.][0-9]+)*(?:[-+_.]?[a-z][a-z0-9_.-]*)?$",
+    )).expect("valid versioned runtime pattern"));
+    if versioned.is_match(runtime)
+        || matches!(
+            runtime,
+            "agent"
+                | "sh"
+                | "bash"
+                | "cmd"
+                | "zsh"
+                | "env"
+                | "bun"
+                | "cargo"
+                | "deno"
+                | "dotnet"
+                | "elixir"
+                | "erl"
+                | "go"
+                | "gradle"
+                | "iex"
+                | "java"
+                | "lua"
+                | "luajit"
+                | "mvn"
+                | "mvnw"
+                | "node"
+                | "nodejs"
+                | "npm"
+                | "npx"
+                | "perl"
+                | "php"
+                | "pip"
+                | "pipx"
+                | "pnpm"
+                | "poetry"
+                | "pypy"
+                | "python"
+                | "ruby"
+                | "rustc"
+                | "swift"
+                | "uv"
+                | "uvx"
+                | "yarn"
+        )
+    {
+        return None;
+    }
+    let mut matches = agents.filter(|(_, cmd)| {
+        command_name(cmd).is_some_and(|name| executable_stem(name).eq_ignore_ascii_case(app))
+    });
+    let (id, _) = matches.next()?;
+    matches.next().is_none().then(|| id.to_owned())
+}
+
 fn resolve_terminal_agents_with_settings(
     built_ins: Vec<TerminalAgentDefinition>,
     settings: TerminalCodeAgentFile,
@@ -852,19 +965,34 @@ pub fn terminal_agent_command_names() -> HashSet<String> {
 }
 
 fn insert_command_name(names: &mut HashSet<String>, cmd: &str) {
-    let Some(token) = cmd.split_whitespace().next() else {
-        return;
+    if let Some(name) = command_name(cmd) {
+        names.insert(name.to_ascii_lowercase());
+    }
+}
+
+fn executable_stem(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if ["exe", "cmd", "bat", "sh"]
+                .iter()
+                .any(|suffix| extension.eq_ignore_ascii_case(suffix)) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+fn command_name(cmd: &str) -> Option<&str> {
+    let cmd = cmd.trim();
+    let token = match cmd.as_bytes().first()? {
+        b'"' | b'\'' => cmd[1..].split_once(char::from(cmd.as_bytes()[0]))?.0,
+        _ => cmd.split_whitespace().next()?,
     };
-    let base = token
-        .trim_matches(|ch| ch == '"' || ch == '\'')
+    token
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if !base.is_empty() {
-        names.insert(base);
-    }
+        .filter(|name| !name.is_empty())
 }
 
 fn load_builtin_terminal_agents() -> Result<Vec<TerminalAgentDefinition>> {
@@ -2007,6 +2135,38 @@ mod tests {
     fn command_input() -> AutomationCommandInput {
         AutomationCommandInput {
             prompt_path: PathBuf::from("/tmp/atmos automation/prompt.xml"),
+        }
+    }
+
+    #[test]
+    fn reported_identity_prefers_exact_user_ids_and_unique_commands() {
+        let agents = [
+            ("claude", "claude"),
+            ("claude-code", "/bin/custom"),
+            ("my-agent", "/opt/bin/robot"),
+            ("a", "runner"),
+            ("b", "runner"),
+            ("wrapped", "python3.12 /tmp/tool.py"),
+            ("script", "\"/tmp/spaced directory/helper.sh\" --ready"),
+            ("versioned", "node-v20 /tmp/agent.js"),
+        ];
+        let lookup = |app| resolve_reported_id(app, agents.iter().copied());
+        assert_eq!(lookup("claude-code").as_deref(), Some("claude-code"));
+        assert_eq!(lookup("robot").as_deref(), Some("my-agent"));
+        assert_eq!(lookup("CLAUDE-CODE").as_deref(), Some("claude-code"));
+        assert_eq!(lookup("my-agent").as_deref(), Some("my-agent"));
+        assert!(lookup("runner").is_none());
+        assert!(lookup("python3.12").is_none());
+        assert!(lookup("node-v20").is_none());
+        assert_eq!(lookup("helper").as_deref(), Some("script"));
+        assert!(lookup("not-a-robot").is_none());
+        for (app, id) in [
+            ("crush", "crush"),
+            ("goose", "goose"),
+            ("docker-agent", "docker-agent"),
+            ("qwen-code", "qwen-code"),
+        ] {
+            assert_eq!(lookup(app).as_deref(), Some(id));
         }
     }
 

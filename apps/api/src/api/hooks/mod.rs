@@ -7,7 +7,9 @@ use axum::{
 };
 use std::time::Duration;
 
-use core_service::service::agent_hooks::{terminal_hook_context, AtmosContext};
+use core_service::service::agent_hooks::{
+    antigravity_hook_passthrough, prepare_gemini_hook, terminal_hook_context, AtmosContext,
+};
 use core_service::{hook_permission_response, AgentToolType, HookPermissionOpen};
 use serde_json::Value;
 use tokio::time::timeout;
@@ -81,6 +83,8 @@ pub fn routes() -> Router<AppState> {
         .route("/antigravity", post(handle_antigravity_hook))
         .route("/factory-droid", post(handle_factory_droid_hook))
         .route("/kiro", post(handle_kiro_hook))
+        .route("/devin", post(handle_devin_hook))
+        .route("/kilo", post(handle_kilo_hook))
         .route("/opencode", post(handle_opencode_hook))
         .route("/ampcode", post(handle_ampcode_hook))
         .route("/pi", post(handle_pi_hook))
@@ -125,7 +129,7 @@ async fn handle_gemini_hook(
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     let ctx = extract_atmos_context(&headers);
-    let payload = with_hook_event(payload, &headers);
+    let payload = prepare_gemini_hook(with_hook_event(payload, &headers));
     state
         .agent_hooks_service
         .handle_gemini_event(&payload, &ctx);
@@ -166,7 +170,11 @@ async fn permission_hook_body(
         .agent_hooks_service
         .open_permission_wait(payload, tool, ctx)
     else {
-        return Json(serde_json::json!({ "ok": true }));
+        return Json(if tool == AgentToolType::Antigravity {
+            antigravity_hook_passthrough(payload)
+        } else {
+            serde_json::json!({ "ok": true })
+        });
     };
     let wait = match open {
         HookPermissionOpen::Immediate(body) => return Json(body),
@@ -174,9 +182,34 @@ async fn permission_hook_body(
     };
     let decision = match timeout(Duration::from_secs(600), wait.rx).await {
         Ok(Ok(decision)) => decision,
+        _ if tool == AgentToolType::Antigravity => {
+            return Json(antigravity_hook_passthrough(payload))
+        }
         _ => return Json(serde_json::json!({})),
     };
     Json(hook_permission_response(tool, &wait.tool_input, &decision))
+}
+
+async fn handle_devin_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let ctx = extract_atmos_context(&headers);
+    let payload = with_hook_event(payload, &headers);
+    state.agent_hooks_service.handle_devin_event(&payload, &ctx);
+    Json(serde_json::json!({}))
+}
+
+async fn handle_kilo_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let ctx = extract_atmos_context(&headers);
+    let payload = with_hook_event(payload, &headers);
+    state.agent_hooks_service.handle_kilo_event(&payload, &ctx);
+    permission_hook_body(&state, &payload, AgentToolType::Kilocode, &ctx).await
 }
 
 async fn handle_opencode_hook(
@@ -427,6 +460,78 @@ mod tests {
                 assert_eq!(activity.native_session_id.as_deref(), Some(native));
             }
         }
+    }
+
+    #[test]
+    fn concurrent_gemini_calls_without_ids_can_each_be_answered() {
+        use core_service::{AgentHooksService, AgentOccupancy, AgentStatusService};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let status = Arc::new(AgentStatusService::new());
+        let hooks = AgentHooksService::new(status.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-atmos-pane", "ws:gemini".parse().unwrap());
+        let ctx = extract_atmos_context(&headers);
+        let input = json!({
+            "hook_event_name": "BeforeTool",
+            "tool_name": "list_directory",
+            "tool_input": {"dir_path":"."},
+            "timestamp": "2026-12-06T01:00:00.000Z"
+        });
+        let arm = || {
+            let payload = prepare_gemini_hook(with_hook_event(input.clone(), &headers));
+            hooks.handle_gemini_event(&payload, &ctx);
+            let Some(HookPermissionOpen::Wait(wait)) =
+                hooks.open_permission_wait(&payload, AgentToolType::Gemini, &ctx)
+            else {
+                panic!("missing Gemini decision callback");
+            };
+            assert_eq!(
+                status.get_all_activity()[0]
+                    .pending_permission
+                    .as_ref()
+                    .unwrap()
+                    .request_id,
+                wait.request_id
+            );
+            wait
+        };
+        let mut first = arm();
+        let mut second = arm();
+        assert_ne!(first.request_id, second.request_id);
+        let info = json!({"hook_event_name":"Notification", "notification_type":"ToolPermission"});
+        assert_eq!(prepare_gemini_hook(info.clone()), info);
+        hooks.handle_gemini_event(&info, &ctx);
+        assert!(hooks
+            .open_permission_wait(&info, AgentToolType::Gemini, &ctx)
+            .is_none());
+
+        assert!(status.respond_hook_permission("ws:gemini", &second.request_id, "deny"));
+        assert!(!second.rx.try_recv().unwrap().allow);
+        assert!(matches!(
+            first.rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            status.get_all_sessions()[0].state,
+            AgentOccupancy::PermissionRequest
+        );
+        assert_eq!(
+            status.get_all_activity()[0]
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .request_id,
+            first.request_id
+        );
+        assert!(status.respond_hook_permission("ws:gemini", &first.request_id, "allow_once"));
+        assert!(first.rx.try_recv().unwrap().allow);
+        assert!(status.get_all_activity()[0].pending_permission.is_none());
+
+        let mut identified = input;
+        identified["tool_call_id"] = json!("vendor-id");
+        assert_eq!(prepare_gemini_hook(identified.clone()), identified);
     }
 
     #[test]

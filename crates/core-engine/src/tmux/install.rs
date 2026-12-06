@@ -168,7 +168,7 @@ pub(crate) fn detect_install_plan(installed: bool) -> TmuxInstallPlan {
 }
 
 /// Resolve the `tmux` binary, including common Homebrew paths when process PATH is sparse.
-pub(crate) fn tmux_bin_for_engine() -> String {
+pub fn tmux_bin_for_engine() -> String {
     for candidate in ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"] {
         if std::path::Path::new(candidate).is_file() {
             return candidate.to_string();

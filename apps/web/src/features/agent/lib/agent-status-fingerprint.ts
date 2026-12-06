@@ -1,3 +1,4 @@
+import { needsProgramAttention } from "./workspace-agent-status";
 import type { AgentStatusRecord } from "@/features/agent/store/agent-status-store";
 
 const IDLE = "idle";
@@ -14,7 +15,16 @@ export function sessionsOccupancyFingerprint(
   if (sessions.size === 0) return "";
   const parts: string[] = [];
   for (const session of sessions.values()) {
-    parts.push(`${session.session_id}:${session.state}:${session.context_id ?? ""}`);
+    parts.push(
+      [
+        session.session_id,
+        session.state,
+        session.context_id,
+        session.program_status?.state,
+        session.program_status?.kind,
+        session.program_status?.app,
+      ].join(":"),
+    );
   }
   parts.sort();
   return parts.join("|");
@@ -34,8 +44,10 @@ export function contextOccupancyFingerprint(
     const current = occupancy.get(id) ?? IDLE;
     if (session.state === PERMISSION) {
       occupancy.set(id, PERMISSION);
-    } else if (session.state === RUNNING && current === IDLE) {
+    } else if (session.state === RUNNING && current !== PERMISSION) {
       occupancy.set(id, RUNNING);
+    } else if (current === IDLE && needsProgramAttention(session.program_status)) {
+      occupancy.set(id, "attention");
     }
   }
   let out = "";

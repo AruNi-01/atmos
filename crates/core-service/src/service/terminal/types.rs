@@ -210,12 +210,16 @@ pub enum TerminalResponse {
         session_id: String,
         workspace_id: String,
         snapshot: Option<TmuxPaneSnapshot>,
+        #[serde(default)]
+        program_status: Option<super::TerminalProgramStatus>,
     },
     /// Terminal session attached (reconnected)
     TerminalAttached {
         session_id: String,
         workspace_id: String,
         snapshot: Option<TmuxPaneSnapshot>,
+        #[serde(default)]
+        program_status: Option<super::TerminalProgramStatus>,
     },
     /// Terminal output data
     TerminalOutput { session_id: String, data: String },

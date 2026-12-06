@@ -13,6 +13,7 @@ use super::{
     AgentOccupancy, AgentStatusRecord, AgentStatusService, AgentSurface, AgentToolType,
     WorkspaceAgentGroupKey,
 };
+use crate::service::terminal::TerminalProgramStatus;
 use crate::{Result, ServiceError};
 
 /// A chat that still exists on disk. The session list includes it even before
@@ -48,10 +49,11 @@ pub struct AgentSessionStatusSnapshot {
     pub surface: AgentSurface,
     pub surface_id: Option<String>,
     pub tool: Option<AgentToolType>,
-    /// Chat `provider_id` used by Agent Bridge (`claude`, not the tool slug `claude-code`).
-    /// Terminal rows leave this empty.
+    /// Chat provider or the registered terminal agent id for a reporting program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<TerminalProgramStatus>,
     pub group_key: WorkspaceAgentGroupKey,
     pub updated_at: String,
     pub project_path: Option<String>,
@@ -106,7 +108,13 @@ pub fn page_agent_sessions(
         .filter(|id| !id.is_empty())
         .collect();
     if !providers.is_empty() {
-        ordered.retain(|row| session_matches_providers(row.tool, &providers));
+        ordered.retain(|row| {
+            row.provider_id.as_ref().is_some_and(|provider| {
+                providers
+                    .iter()
+                    .any(|filter| filter.eq_ignore_ascii_case(provider))
+            }) || session_matches_providers(row.tool, &providers)
+        });
     }
     let counts = count_agent_sessions(&ordered);
     let total = ordered.len() as u64;
@@ -317,12 +325,13 @@ impl AgentStatusService {
                 })
             })
         };
-        let (state, reason) = match (&session, &latch) {
+        let group_key = match (&session, &latch) {
+            (Some(row), latch) => row.group_key(latch.as_ref().map(|item| item.reason)),
+            (None, Some(item)) => {
+                resolve_workspace_agent_group_key(AgentOccupancy::Idle, Some(item.reason))
+            }
             (None, None) => return None,
-            (Some(row), latch) => (row.state, latch.as_ref().map(|item| item.reason)),
-            (None, Some(item)) => (AgentOccupancy::Idle, Some(item.reason)),
         };
-        let group_key = resolve_workspace_agent_group_key(state, reason);
         let updated_at = session
             .as_ref()
             .map(|row| row.timestamp.clone())
@@ -405,6 +414,7 @@ impl AgentStatusService {
                     surface_id: surface_id_for(&row.session_id, surface, None),
                     tool: row.tool.as_deref().and_then(parse_tool),
                     provider_id: None,
+                    program_status: None,
                     group_key: WorkspaceAgentGroupKey::Done,
                     updated_at: row.updated_at,
                     project_path: none_if_empty(row.project_path),
@@ -444,11 +454,12 @@ impl AgentStatusService {
                         session.surface_id.clone(),
                     ),
                     tool,
-                    provider_id: previous.as_ref().and_then(|row| row.provider_id.clone()),
-                    group_key: resolve_workspace_agent_group_key(
-                        session.state,
-                        latch.map(|item| item.reason),
-                    ),
+                    provider_id: session
+                        .provider_id
+                        .clone()
+                        .or_else(|| previous.as_ref().and_then(|row| row.provider_id.clone())),
+                    program_status: session.program_status.clone(),
+                    group_key: session.group_key(latch.map(|item| item.reason)),
                     updated_at: session.timestamp.clone(),
                     project_path,
                     title: None,
@@ -498,6 +509,7 @@ impl AgentStatusService {
                     surface_id: surface_id_for(&latch.stable_pane_id, surface, None),
                     tool,
                     provider_id: previous.as_ref().and_then(|row| row.provider_id.clone()),
+                    program_status: None,
                     group_key: resolve_workspace_agent_group_key(
                         AgentOccupancy::Idle,
                         Some(latch.reason),
@@ -588,12 +600,6 @@ impl AgentStatusService {
             {
                 continue;
             }
-            if pane
-                .as_ref()
-                .is_some_and(|id| live.shell_terminal_panes.contains(id))
-            {
-                continue;
-            }
             if row.context_id.is_none() {
                 if let Some(context) = pane.as_deref().and_then(context_from_pane_id) {
                     row.context_id = Some(context);
@@ -635,6 +641,7 @@ impl AgentStatusService {
                 surface_id: Some(chat.id.clone()),
                 tool: Some(super::provider_to_tool(&chat.provider_id)),
                 provider_id: Some(chat.provider_id.clone()),
+                program_status: None,
                 group_key: WorkspaceAgentGroupKey::Done,
                 updated_at: chat.updated_at.clone(),
                 project_path: none_if_empty(Some(chat.cwd.clone())),
@@ -1481,6 +1488,7 @@ mod tests {
             surface_id: None,
             tool: None,
             provider_id: None,
+            program_status: None,
             group_key,
             updated_at: updated_at.to_string(),
             project_path: None,
@@ -1581,6 +1589,44 @@ mod tests {
         );
         assert_eq!(blank.sessions[0].session_id, "d");
         assert_eq!(blank.total, 4);
+    }
+
+    #[tokio::test]
+    async fn live_report_reaches_filtered_inbox_with_its_registered_provider_and_block_reason() {
+        let service = AgentStatusService::new();
+        let pane = "ws:1";
+        service.update_state(
+            pane,
+            AgentToolType::Agent,
+            AgentOccupancy::Idle,
+            None,
+            &pane_ctx("ws", pane),
+            OccupancyUpdateKind::QuietIdle,
+        );
+        let reported = TerminalProgramStatus {
+            app: Some("my-cli".to_string()),
+            state: crate::service::terminal::ProgramState::Blocked,
+            kind: Some(crate::service::terminal::ProgramBlockKind::Question),
+        };
+        {
+            let mut sessions = service.sessions.write();
+            let record = sessions.get_mut(pane).unwrap();
+            record.provider_id = Some("configured-agent".to_string());
+            record.program_status = Some(reported.clone());
+        }
+        let rows = service.list_agent_session_statuses().await.unwrap();
+        let page = page_agent_sessions(
+            rows,
+            None,
+            10,
+            AgentSessionListFilter {
+                group_key: Some("attention"),
+                context_id: Some("ws"),
+                provider_ids: &["configured-agent"],
+            },
+        );
+        assert_eq!(page.counts.attention, 1);
+        assert_eq!(page.sessions[0].program_status.as_ref(), Some(&reported));
     }
 
     #[test]

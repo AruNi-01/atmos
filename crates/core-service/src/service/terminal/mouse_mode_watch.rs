@@ -1,388 +1,500 @@
-//! Pane-scoped DEC mouse-mode watcher (APP-054).
-//!
-//! Interactive browser sessions already observe mouse DECSET on the live
-//! control-mode stream. When the last browser detaches, the pane can keep
-//! running (TUI still alive). This registry starts a lightweight control
-//! client that **only** observes and persists `@atmos_mouse_tracking` so
-//! reattach restore stays accurate without a browser attached.
+//! A tmux control client sees output for every window in its session. Keep one
+//! read-only observer per session so pane metadata stays live across UI disconnects.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use core_engine::tmux::control::{
     parse_control_line_bytes, ControlModeEvent, TmuxPassthroughUnwrapper,
 };
+use core_engine::tmux::MouseModeState;
 use core_engine::TmuxEngine;
-use tracing::{debug, info, warn};
 
-use super::title_hub::{TitleHub, TitleIdentity};
+use super::title_hub::{TitleHub, TitleIdentity, TitleStream};
 
-/// Stable key for a master tmux window/pane: `{session}:{window_index}`.
-pub fn pane_watch_key(tmux_session: &str, window_index: u32) -> String {
-    format!("{tmux_session}:{window_index}")
-}
-
-struct WatchHandle {
-    stop: Arc<AtomicBool>,
-    socket_path: String,
-    tmux_session: String,
+struct PaneWatch {
+    window_id: String,
     window_index: u32,
+    title: TitleStream,
+    mouse: MouseModeState,
+    passthrough: TmuxPassthroughUnwrapper,
 }
 
-/// Tracks background mouse-mode observers per master pane.
+type Panes = Arc<Mutex<HashMap<String, PaneWatch>>>;
+
+struct SessionWatch {
+    panes: Panes,
+    child: Arc<Mutex<Option<Child>>>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
 pub struct MouseModeWatchRegistry {
-    inner: Mutex<HashMap<String, WatchHandle>>,
+    sessions: Mutex<HashMap<String, SessionWatch>>,
     titles: TitleHub,
 }
 
 impl MouseModeWatchRegistry {
     pub fn new(titles: TitleHub) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             titles,
         }
     }
 
-    /// Stop any detached watcher for this pane (a live browser client is taking over).
-    pub fn stop_for_pane(&self, key: &str) {
-        let handle = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(key)
-        };
-        if let Some(handle) = handle {
-            handle.stop.store(true, Ordering::SeqCst);
-            // Kill the watch client session so the blocked control reader unblocks.
-            force_stop_client_session(
-                &handle.socket_path,
-                &handle.tmux_session,
-                handle.window_index,
-            );
-            debug!("Stopped mouse-mode watch for pane {key}");
+    pub fn stop_for_pane(&self, tmux_session: &str, index: u32) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(watch) = sessions.get(tmux_session) {
+            let mut panes = watch.panes.lock().unwrap_or_else(|e| e.into_inner());
+            panes.retain(|_, pane| {
+                if pane.window_index == index {
+                    pane.title.retire();
+                    return false;
+                }
+                true
+            });
+            if !panes.is_empty() {
+                return;
+            }
         }
+        sessions.remove(tmux_session);
     }
 
-    /// Ensure a detached watcher is running while no browser client is attached.
     pub fn ensure_for_pane(
         &self,
-        key: String,
-        tmux_session: String,
-        window_index: u32,
+        tmux: Arc<TmuxEngine>,
+        session: &str,
+        index: u32,
         pane_id: String,
-        socket_path: String,
         identity: TitleIdentity,
-    ) {
+    ) -> io::Result<()> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // An index may be reused. Register by physical pane id, and keep the same
+        // decoder across UI attaches so a fragmented escape is never cut in half.
+        let mut watch = sessions.remove(session);
+        let panes = watch.as_ref().map(|w| w.panes.clone()).unwrap_or_default();
+        if watch
+            .as_ref()
+            .and_then(|w| w.reader.as_ref())
+            .is_some_and(thread::JoinHandle::is_finished)
         {
-            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if map.contains_key(&key) {
-                return;
+            drop(watch.take());
+        }
+        {
+            let mut locked = panes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pane) = locked.get_mut(&pane_id) {
+                pane.title.set_session_id(identity.session_id);
+            } else {
+                locked.retain(|_, pane| {
+                    if pane.window_index == index {
+                        pane.title.retire();
+                        return false;
+                    }
+                    true
+                });
+                // tmux retains the native OSC 0/2 title, including if a running TUI
+                // set it before this host began observing. A fresh pane gets its
+                // hostname as a default title; do not surface that as a session topic.
+                let metadata = tmux
+                    .run_tmux_pub(&[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &pane_id,
+                        "#{window_id}\t#{?#{==:#{pane_title},#{host}},,#{pane_title}}",
+                    ])
+                    .map_err(io::Error::other)?;
+                let (window_id, native_title) =
+                    metadata.split_once('\t').unwrap_or((&metadata, ""));
+                let title = self.titles.begin_stream(identity, &pane_id);
+                if !native_title.is_empty()
+                    && tmux
+                        .get_pane_current_command(session, index)
+                        .is_ok_and(|cmd| !cmd.is_empty() && !core_engine::is_shell_command(&cmd))
+                {
+                    title.restore_native_title(native_title);
+                }
+                let pane = PaneWatch {
+                    window_id: window_id.to_owned(),
+                    window_index: index,
+                    title,
+                    mouse: tmux
+                        .get_pane_mouse_tracking_by_id(&pane_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    passthrough: TmuxPassthroughUnwrapper::default(),
+                };
+                locked.insert(pane_id, pane);
             }
         }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
-        let key_thread = key.clone();
-        let socket_for_handle = socket_path.clone();
-        let session_for_handle = tmux_session.clone();
-
-        {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // Double-check after re-lock.
-            if map.contains_key(&key) {
-                return;
-            }
-            map.insert(
-                key.clone(),
-                WatchHandle {
-                    stop: stop.clone(),
-                    socket_path: socket_for_handle,
-                    tmux_session: session_for_handle,
-                    window_index,
-                },
-            );
-        }
-
-        let registry_cleanup_key = key.clone();
-        let titles = self.titles.clone();
-        // SAFETY: registry is process-long; we only remove our key if still present.
-        // We cannot hold a weak ref easily without Arc self — remove entry at end of thread
-        // by re-checking stop ownership via a separate call pattern.
-        thread::Builder::new()
-            .name(format!("atmos-mouse-watch-{key_thread}"))
-            .spawn(move || {
-                run_mouse_mode_watch(
-                    key_thread,
-                    tmux_session,
-                    window_index,
-                    pane_id,
-                    socket_path,
-                    stop_thread,
-                    titles,
-                    identity,
-                );
-                let _ = registry_cleanup_key;
-            })
-            .ok();
-
-        info!("Started mouse-mode watch for pane {key}");
+        let watch = match watch {
+            Some(watch) => watch,
+            None => start_watch(tmux, session, panes)?,
+        };
+        sessions.insert(session.to_owned(), watch);
+        Ok(())
     }
 
     pub fn stop_all(&self) {
-        let handles: Vec<WatchHandle> = {
-            let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, h)| h).collect()
-        };
-        for handle in handles {
-            handle.stop.store(true, Ordering::SeqCst);
-            force_stop_client_session(
-                &handle.socket_path,
-                &handle.tmux_session,
-                handle.window_index,
-            );
-        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
-fn client_session_name(tmux_session: &str, window_index: u32) -> String {
-    format!(
-        "atmos_mousewatch_{}_w{}",
-        tmux_session.replace(':', "_"),
-        window_index
-    )
-}
-
-fn apply_utf8_env(cmd: &mut std::process::Command) {
-    let locale = std::env::var("LC_CTYPE")
-        .ok()
-        .filter(|v| {
-            let u = v.to_ascii_uppercase();
-            u.contains("UTF-8") || u.contains("UTF8")
-        })
-        .or_else(|| {
-            std::env::var("LANG").ok().filter(|v| {
-                let u = v.to_ascii_uppercase();
-                u.contains("UTF-8") || u.contains("UTF8")
-            })
-        })
-        .unwrap_or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                "en_US.UTF-8".to_string()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                "C.UTF-8".to_string()
-            }
-        });
-    cmd.env("LANG", &locale);
-    cmd.env("LC_CTYPE", &locale);
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("COLORTERM", "truecolor");
-}
-
-fn kill_client_session(socket_path: &str, client_session: &str) {
-    let mut kill_cmd = std::process::Command::new("tmux");
-    kill_cmd.args([
-        "-u",
-        "-f",
-        "/dev/null",
-        "-S",
-        socket_path,
-        "kill-session",
-        "-t",
-        client_session,
-    ]);
-    apply_utf8_env(&mut kill_cmd);
-    let _ = kill_cmd.output();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_mouse_mode_watch(
-    key: String,
-    tmux_session: String,
-    window_index: u32,
-    pane_id: String,
-    socket_path: String,
-    stop: Arc<AtomicBool>,
-    titles: TitleHub,
-    identity: TitleIdentity,
-) {
-    let client_session = client_session_name(&tmux_session, window_index);
-    // Replace any leftover watch session from a previous process.
-    kill_client_session(&socket_path, &client_session);
-
-    let tmux = TmuxEngine::new();
-    if let Err(error) =
-        tmux.create_window_client_session(&tmux_session, window_index, &client_session, 120, 40)
-    {
-        warn!("mouse-mode watch: failed to create client session for {key}: {error}");
-        return;
-    }
-
-    // Wait briefly for the session to exist.
-    for _ in 0..10 {
-        if stop.load(Ordering::SeqCst) {
-            kill_client_session(&socket_path, &client_session);
-            return;
-        }
-        let mut check = std::process::Command::new("tmux");
-        check.args([
+fn spawn_observer(tmux: &TmuxEngine, session: &str) -> io::Result<(Child, ChildStdout)> {
+    let mut child = Command::new(core_engine::tmux::tmux_bin_for_engine())
+        .args([
             "-u",
+            "-C",
             "-f",
             "/dev/null",
             "-S",
-            &socket_path,
-            "has-session",
+            &tmux.socket_file_path(),
+            "attach-session",
+            "-f",
+            "ignore-size,read-only",
             "-t",
-            &client_session,
-        ]);
-        apply_utf8_env(&mut check);
-        if check.output().map(|o| o.status.success()).unwrap_or(false) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    let mut command = std::process::Command::new("tmux");
-    command
-        .arg("-u")
-        .arg("-T")
-        .arg("RGB,ccolour,cstyle,extkeys,focus,mouse,strikethrough,sync,title,usstyle")
-        .arg("-C")
-        .arg("-f")
-        .arg("/dev/null")
-        .arg("-S")
-        .arg(&socket_path)
-        .arg("attach-session")
-        .arg("-t")
-        .arg(&client_session)
+            &format!("={session}"),
+        ])
+        .env("TERM", "xterm-256color")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    apply_utf8_env(&mut command);
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            warn!("mouse-mode watch: spawn failed for {key}: {error}");
-            kill_client_session(&socket_path, &client_session);
-            return;
-        }
-    };
-
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = child.kill();
-            kill_client_session(&socket_path, &client_session);
-            return;
-        }
-    };
-    let mut stdin = match child.stdin.take() {
-        Some(stdin) => stdin,
-        None => {
-            let _ = child.kill();
-            kill_client_session(&socket_path, &client_session);
-            return;
-        }
-    };
-
-    // Minimal refresh so we receive subsequent %output; do not resize the master window.
-    let _ = writeln!(stdin, "refresh-client -C 120x40");
-    let _ = stdin.flush();
-
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    let mut passthrough = TmuxPassthroughUnwrapper::default();
-    titles.begin_stream(&identity);
-    let mut mouse_modes = tmux
-        .get_pane_mouse_tracking_by_id(&pane_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-    while !stop.load(Ordering::SeqCst) {
-        line.clear();
-        // Use a short timed approach: set non-blocking is hard on pipes; instead
-        // poll try_wait on child and read with a deadline via thread interrupt
-        // is not available. Rely on stop + kill of child from outside.
-        // Reader blocks until line or EOF; stop is checked after each line and
-        // via killing the child when stop is set from ensure/stop.
-        // To make stop responsive, spawn a killer side-thread.
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => match parse_control_line_bytes(&line) {
-                Some(ControlModeEvent::Output { pane_id: pid, data })
-                | Some(ControlModeEvent::ExtendedOutput {
-                    pane_id: pid, data, ..
-                }) if pid == pane_id => {
-                    let data = passthrough.push(&data);
-                    if !data.is_empty() {
-                        titles.observe_bytes(&identity, &data);
-                    }
-                    if !data.is_empty() && mouse_modes.observe_bytes(&data) {
-                        if let Err(error) =
-                            tmux.set_pane_mouse_tracking_by_id(&pane_id, &mouse_modes)
-                        {
-                            debug!("mouse-mode watch persist failed for {key}: {error}");
-                        }
-                    }
-                }
-                Some(ControlModeEvent::Exit(_)) => break,
-                _ => {}
-            },
-            Err(_) => break,
-        }
-    }
-
-    let _ = writeln!(stdin, "detach-client");
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    kill_client_session(&socket_path, &client_session);
-    debug!("mouse-mode watch exited for {key}");
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("observer stdout piped");
+    Ok((child, stdout))
 }
 
-/// Poll stop flag and kill the child process so the blocked reader unblocks.
-/// Callers set `stop` then we need the watch thread to exit — the watch thread
-/// itself doesn't have a reference to kill from outside the registry.
-///
-/// We improve stop responsiveness by storing the child pid... For simplicity,
-/// the registry stop only sets the flag; the next %output or process death
-/// unblocks. On attach we also kill the client session which detaches the
-/// control client and unblocks the reader.
-pub fn force_stop_client_session(socket_path: &str, tmux_session: &str, window_index: u32) {
-    kill_client_session(
-        socket_path,
-        &client_session_name(tmux_session, window_index),
+fn start_watch(tmux: Arc<TmuxEngine>, session: &str, panes: Panes) -> io::Result<SessionWatch> {
+    let session = session.to_owned();
+    let (child, mut stdout) = spawn_observer(&tmux, &session)?;
+    let child = Arc::new(Mutex::new(Some(child)));
+    let mut watch = SessionWatch {
+        panes: panes.clone(),
+        child: child.clone(),
+        reader: None,
+    };
+    let (ready, started) = mpsc::sync_channel(1);
+    watch.reader = Some(
+        thread::Builder::new()
+            .name(format!("atmos-pane-observer-{session}"))
+            .spawn(move || {
+                loop {
+                    read_output(&tmux, &session, &panes, stdout, &ready);
+                    // The final window-close may be absent when a master session exits.
+                    let mut registered = panes.lock().unwrap_or_else(|e| e.into_inner());
+                    retire_absent_panes(&tmux, &session, &mut registered);
+                    if registered.is_empty() {
+                        return;
+                    }
+                    for pane in registered.values_mut() {
+                        // Never join a partial OSC or DCS across two control clients.
+                        pane.title.reset_decoder();
+                        pane.passthrough = TmuxPassthroughUnwrapper::default();
+                    }
+                    drop(registered);
+                    loop {
+                        let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(current) = child.as_mut() else {
+                            return;
+                        };
+                        let _ = current.kill();
+                        let _ = current.wait();
+                        if let Ok((next, output)) = spawn_observer(&tmux, &session) {
+                            *current = next;
+                            stdout = output;
+                            break;
+                        }
+                        drop(child);
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })?,
     );
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|e| io::Error::other(format!("tmux observer did not attach: {e}")))?;
+    Ok(watch)
+}
+
+/// A close notification also fires for removing a *link* to a live master
+/// window when a per-browser client session is killed. Only retire a missing
+/// physical pane from the workspace's own inventory.
+fn retire_absent_panes(tmux: &TmuxEngine, session: &str, panes: &mut HashMap<String, PaneWatch>) {
+    let inventory = tmux
+        .run_tmux_pub(&[
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={session}:"),
+            "-F",
+            "#{pane_id}",
+        ])
+        .unwrap_or_default();
+    let current: HashSet<_> = inventory.lines().collect();
+    panes.retain(|id, pane| {
+        if current.contains(id.as_str()) {
+            return true;
+        }
+        pane.title.retire();
+        false
+    });
+}
+
+fn read_output(
+    tmux: &TmuxEngine,
+    session: &str,
+    panes: &Panes,
+    stdout: ChildStdout,
+    ready: &mpsc::SyncSender<()>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            break;
+        }
+        if line.starts_with(b"%session-changed ") {
+            let _ = ready.try_send(());
+        }
+        let (pane_id, data) = match parse_control_line_bytes(&line) {
+            Some(
+                ControlModeEvent::Output { pane_id, data }
+                | ControlModeEvent::ExtendedOutput { pane_id, data, .. },
+            ) => (pane_id, data),
+            Some(ControlModeEvent::Notification(notification)) => {
+                if let Some(window_id) = notification
+                    .strip_prefix("%unlinked-window-close ")
+                    .or_else(|| notification.strip_prefix("%window-close "))
+                {
+                    let mut panes = panes.lock().unwrap_or_else(|e| e.into_inner());
+                    if panes.values().any(|pane| pane.window_id == window_id) {
+                        retire_absent_panes(tmux, session, &mut panes);
+                    }
+                }
+                continue;
+            }
+            Some(ControlModeEvent::Exit(_)) => break,
+            _ => continue,
+        };
+        let mut panes = panes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pane) = panes.get_mut(&pane_id) {
+            let bytes = pane.passthrough.push(&data);
+            pane.title.observe(&bytes);
+            if pane.mouse.observe_bytes(&bytes) {
+                let _ = tmux.set_pane_mouse_tracking_by_id(&pane_id, &pane.mouse);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::terminal::ProgramState;
+    use std::time::Instant;
 
     #[test]
-    fn pane_watch_key_is_stable() {
-        assert_eq!(pane_watch_key("ws_abc", 2), "ws_abc:2");
-    }
+    fn one_observer_tracks_hidden_panes_and_actual_close_on_an_isolated_socket() {
+        if !TmuxEngine::check_installed() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("atms")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let engine = Arc::new(TmuxEngine::with_socket_dir(dir.path().to_owned()));
+        struct ServerGuard(Arc<TmuxEngine>);
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                let _ = self.0.run_tmux_pub(&["kill-server"]);
+            }
+        }
+        let _guard = ServerGuard(engine.clone());
+        engine
+            .run_tmux_pub(&[
+                "new-session",
+                "-d",
+                "-s",
+                "observed",
+                "-n",
+                "visible",
+                "sleep",
+                "30",
+            ])
+            .unwrap();
+        let reporter = r#"
+            BEGIN { system("stty -echo"); printf "\033]2;π - My topic - project\007"; fflush() }
+            NR == 1 { printf "\033]7501;state=working:app=example\007"; fflush() }
+            NR == 2 { printf "\033Ptmux;\033\033]7501;state=blo"; fflush() }
+            NR == 3 { printf "cked:kind=question:app=example\007\033\\"; fflush() }
+        "#;
+        let id = engine
+            .run_tmux_pub(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                "observed",
+                "-n",
+                "hidden",
+                "awk",
+                reporter,
+            ])
+            .unwrap();
+        let start = Instant::now();
+        while engine
+            .run_tmux_pub(&["display-message", "-p", "-t", &id, "#{pane_title}"])
+            .unwrap()
+            != "π - My topic - project"
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "TUI did not set its initial native title"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let index = engine
+            .run_tmux_pub(&["display-message", "-p", "-t", &id, "#{window_index}"])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let registry = MouseModeWatchRegistry::new(hub.clone());
+        let identity = |session: &str| TitleIdentity {
+            workspace_id: "ws".into(),
+            tmux_window_name: "hidden".into(),
+            tmux_window_index: Some(index),
+            session_id: session.into(),
+        };
+        let (_, mut events) = hub.status_feed();
+        let mut next = || {
+            let start = Instant::now();
+            loop {
+                if let Ok(crate::service::terminal::TerminalStatusEvent::Program(event)) =
+                    events.try_recv()
+                {
+                    break event;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "missing metadata edge"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
 
-    #[test]
-    fn client_session_name_is_namespaced() {
-        let name = client_session_name("proj:ws", 3);
-        assert!(name.starts_with("atmos_mousewatch_"));
-        assert!(name.contains("_w3"));
-        assert!(!name.contains(':'));
-    }
-
-    #[test]
-    fn registry_stop_missing_is_noop() {
-        let reg = MouseModeWatchRegistry::new(super::super::title_hub::title_hub());
-        reg.stop_for_pane("missing:0");
-        reg.stop_all();
+        registry
+            .ensure_for_pane(
+                engine.clone(),
+                "observed",
+                index,
+                id.clone(),
+                identity("original"),
+            )
+            .unwrap();
+        engine
+            .run_tmux_pub(&["send-keys", "-t", &id, "Enter"])
+            .unwrap();
+        let working = next();
+        assert_eq!(working.program_status.unwrap().state, ProgramState::Working);
+        assert_eq!(working.session_title.as_deref(), Some("My topic"));
+        registry
+            .ensure_for_pane(
+                engine.clone(),
+                "observed",
+                index,
+                id.clone(),
+                identity("resumed"),
+            )
+            .unwrap();
+        assert_eq!(
+            hub.lookup("ws", "hidden")
+                .unwrap()
+                .program_status
+                .unwrap()
+                .app
+                .as_deref(),
+            Some("example")
+        );
+        assert_eq!(
+            engine
+                .run_tmux_pub(&["list-clients", "-t", "observed", "-F", "#{client_name}"])
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        // Disconnecting Atmos' actual linked browser session emits %window-close
+        // even though its source window remains alive in the master session.
+        engine
+            .create_window_client_session("observed", index, "browser", 80, 24)
+            .unwrap();
+        engine
+            .run_tmux_pub(&["kill-session", "-t", "=browser"])
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            hub.lookup("ws", "hidden").unwrap().session_title.as_deref(),
+            Some("My topic")
+        );
+        // A failed control client must resume observation without a new web attach.
+        let client = engine
+            .run_tmux_pub(&["list-clients", "-t", "observed", "-F", "#{client_name}"])
+            .unwrap();
+        let pid = engine
+            .run_tmux_pub(&["list-clients", "-t", "observed", "-F", "#{client_pid}"])
+            .unwrap();
+        engine
+            .run_tmux_pub(&["detach-client", "-t", &client])
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            let current = engine
+                .run_tmux_pub(&["list-clients", "-t", "observed", "-F", "#{client_pid}"])
+                .unwrap();
+            if !current.is_empty() && current != pid {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "observer did not reconnect"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        engine
+            .run_tmux_pub(&["send-keys", "-t", &id, "Enter"])
+            .unwrap();
+        thread::sleep(Duration::from_millis(10));
+        engine
+            .run_tmux_pub(&["send-keys", "-t", &id, "Enter"])
+            .unwrap();
+        let blocked = next();
+        assert_eq!(blocked.program_status.unwrap().state, ProgramState::Blocked);
+        assert_eq!(blocked.session_id, "resumed");
+        engine.run_tmux_pub(&["kill-window", "-t", &id]).unwrap();
+        assert_eq!(next().program_status, None);
+        assert!(hub.lookup("ws", "hidden").is_none());
     }
 }

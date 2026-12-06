@@ -1,3 +1,4 @@
+import type { TerminalTitleUpdatedNotification } from "@atmos/api-types/ws/dto/events";
 import type { TerminalWorkspaceCandidate } from "@/api/types";
 import type { MobileTerminalEntry } from "@/stores/terminal-store";
 
@@ -71,6 +72,7 @@ export function mergeTerminalCandidateEntries(
       dynamicTitle: cleanTitle(candidate.dynamic_title) ?? existingEntry?.dynamicTitle,
       oscTitle: cleanTitle(candidate.osc_title) ?? existingEntry?.oscTitle,
       sessionOscTitle: cleanTitle(candidate.session_title) ?? existingEntry?.sessionOscTitle,
+      programStatus: candidate.program_status ?? undefined,
       isNew: false,
     };
   });
@@ -183,13 +185,7 @@ export function serverTitleMatchesEntry(
 
 export function applyServerTerminalTitle(
   entries: MobileTerminalEntry[],
-  update: {
-    dynamic_title?: string | null;
-    osc_title?: string | null;
-    session_title?: string | null;
-    tmux_window_name?: string | null;
-    workspace_id?: string | null;
-  },
+  update: Partial<TerminalTitleUpdatedNotification>,
 ): MobileTerminalEntry[] {
   return entries.map((entry) => {
     if (!serverTitleMatchesEntry(entry, update)) return entry;
@@ -198,6 +194,10 @@ export function applyServerTerminalTitle(
       dynamicTitle: cleanTitle(update.dynamic_title),
       oscTitle: cleanTitle(update.osc_title),
       sessionOscTitle: cleanTitle(update.session_title),
+      programStatus:
+        update.program_status === undefined
+          ? entry.programStatus
+          : (update.program_status ?? undefined),
     };
   });
 }

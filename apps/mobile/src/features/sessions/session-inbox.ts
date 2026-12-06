@@ -1,3 +1,5 @@
+import { reportedAgentLabel } from "@atmos/shared/terminal";
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
 import type { SessionPrState } from "./pick-branch-pr";
 
 export const SESSION_BUCKETS = ["permission", "attention", "running", "done"] as const;
@@ -33,6 +35,8 @@ export type SessionInboxCandidate = {
 };
 
 export type SessionInboxSnapshot = {
+  program_status?: TerminalProgramStatus | null;
+  provider_id?: string | null;
   session_id: string;
   surface: string;
   group_key: string;
@@ -57,6 +61,7 @@ export type SessionInboxProject = {
 };
 
 export type SessionInboxRow = {
+  programStatus?: TerminalProgramStatus;
   id: string;
   bucket: SessionBucket;
   title: string;
@@ -258,8 +263,18 @@ export function joinSessionRows(input: SessionInboxInput): SessionInboxRow[] {
     const openId = candidate?.id ?? sessionId;
     rows.push({
       id: openId,
+      ...(snapshot.program_status && {
+        programStatus:
+          snapshot.group_key === "permission"
+            ? { ...snapshot.program_status, state: "blocked" as const, kind: "permission" as const }
+            : snapshot.program_status,
+      }),
       bucket: asBucket(snapshot.group_key),
-      title: terminalRowTitle(sessionId, candidate),
+      title: terminalRowTitle(
+        sessionId,
+        candidate,
+        snapshot.program_status ? reportedAgentLabel(snapshot.provider_id) : undefined,
+      ),
       updatedAt: snapshot.updated_at,
       projectName:
         clean(candidate?.projectName) ?? clean(workspace?.projectName) ?? clean(project?.name),
@@ -271,7 +286,7 @@ export function joinSessionRows(input: SessionInboxInput): SessionInboxRow[] {
       workspaceId,
       terminalCandidateId: openId,
       kind: "terminal",
-      agentId: clean(snapshot.tool),
+      agentId: (snapshot.program_status && clean(snapshot.provider_id)) || clean(snapshot.tool),
       chatId: null,
       archiveSessionId: sessionId,
     });
@@ -361,14 +376,18 @@ function asBucket(value: string): SessionBucket {
   return isSessionBucket(value) ? value : "done";
 }
 
-function terminalRowTitle(sessionId: string, candidate: SessionInboxCandidate | undefined): string {
+function terminalRowTitle(
+  sessionId: string,
+  candidate: SessionInboxCandidate | undefined,
+  agentLabel?: string,
+): string {
   if (candidate) {
     const titled = candidateTitle(candidate);
     if (titled !== "Terminal") return titled;
   }
   const windowName = windowNameFromSessionId(sessionId);
   if (windowName && !/^\d+$/.test(windowName)) return windowName;
-  return "Terminal";
+  return agentLabel || "Terminal";
 }
 
 function windowNameFromSessionId(sessionId: string): string {

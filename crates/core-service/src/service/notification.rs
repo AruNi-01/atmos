@@ -492,6 +492,8 @@ fn tool_display_name(tool: &AgentToolType) -> &'static str {
         AgentToolType::Antigravity => "Antigravity",
         AgentToolType::FactoryDroid => "Factory Droid",
         AgentToolType::Kiro => "Kiro",
+        AgentToolType::Devin => "Devin",
+        AgentToolType::Kilocode => "Kilo Code",
         AgentToolType::Opencode => "OpenCode",
         AgentToolType::Ampcode => "AMP",
         AgentToolType::Pi => "Pi",

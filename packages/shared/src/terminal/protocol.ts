@@ -1,3 +1,10 @@
+/** OSC 7501 projection on the terminal stream's opening frame. */
+type TerminalStreamProgramStatus = {
+  app?: string | null;
+  state: "idle" | "working" | "blocked" | "done" | "error";
+  kind?: "permission" | "question" | "auth" | null;
+};
+
 export type TerminalSize = {
   cols: number;
   rows: number;
@@ -54,12 +61,14 @@ export type TerminalServerMessage =
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      program_status?: TerminalStreamProgramStatus | null;
     }
   | {
       type: "terminal_attached";
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      program_status?: TerminalStreamProgramStatus | null;
     }
   | { type: "terminal_output"; session_id: string; data_b64: string }
   | { type: "terminal_closed"; session_id: string }

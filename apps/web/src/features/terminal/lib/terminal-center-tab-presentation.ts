@@ -3,6 +3,7 @@ import {
   isPathLikeTitle,
   isTmuxIndexTitle,
   nextCenterTabSessionOscTitle,
+  resolveAgentForTitle,
   shortenPath,
   type ContestedOwnersMap,
   type TerminalTitleAgent,
@@ -16,7 +17,7 @@ export type TerminalCenterTabPresentation = {
   /** Text shown on the center-stage terminal tab. */
   displayTitle: string;
   /**
-   * Agent for the tab icon when auto-titled (no custom tab title).
+   * Agent for the selected pane, including when the user renames the tab.
    * `undefined` → keep the default terminal icon.
    */
   toolbarAgent: TerminalPaneAgent | undefined;
@@ -68,6 +69,7 @@ export function pickRepresentativeTerminalPaneId(options: {
 export function resolvePaneTitleForCenterTab(
   pane: TerminalPaneProps,
   options?: {
+    reportedApp?: string | null;
     configuredAgents?: TerminalTitleAgent[];
     contestedOwners?: ContestedOwnersMap;
     /**
@@ -96,7 +98,10 @@ export function resolvePaneTitleForCenterTab(
     ? undefined
     : nextCenterTabSessionOscTitle(options?.previousSessionOsc ?? undefined, pane.oscTitle, {
         dynamicTitle: pane.dynamicTitle,
-        toolbarAgent: shapeAgent,
+        toolbarAgent:
+          resolveAgentForTitle(pane.dynamicTitle, configuredAgents, {
+            contestedOwners: options?.contestedOwners,
+          }) ?? shapeAgent,
       });
 
   const auto = getTerminalDisplayMeta({
@@ -104,6 +109,7 @@ export function resolvePaneTitleForCenterTab(
     dynamicTitle: pane.dynamicTitle,
     configuredAgents,
     agent: shapeAgent,
+    reportedApp: options?.reportedApp,
     contestedOwners: options?.contestedOwners,
     // Center tab: stable session only. Live OSC stays on the pane toolbar.
     oscTitle: sessionOscTitle,
@@ -124,6 +130,7 @@ export function resolvePaneTitleForCenterTab(
 export function resolvePaneToolbarTitle(
   pane: TerminalPaneProps,
   options?: {
+    reportedApp?: string | null;
     configuredAgents?: TerminalTitleAgent[];
     contestedOwners?: ContestedOwnersMap;
   },
@@ -144,6 +151,7 @@ export function resolvePaneToolbarTitle(
     dynamicTitle: pane.dynamicTitle,
     configuredAgents,
     agent: shapeAgent,
+    reportedApp: options?.reportedApp,
     contestedOwners: options?.contestedOwners,
     oscTitle: pane.oscTitle,
     suppressOscTitle: hasCustom,
@@ -160,22 +168,7 @@ function composePaneDisplayTitle(
 ): string {
   const customLabel = pane.customLabel?.trim();
   if (!customLabel) {
-    const primary = (auto.primaryTitle || "").trim();
-    const osc = (auto.oscSuffix || "").trim();
-    // A tmux window index is an attach id. The window title is the OSC topic.
-    if (isTmuxIndexTitle(primary)) {
-      if (osc) return osc;
-    } else {
-      const displayTitle = (auto.displayTitle || primary).trim();
-      if (displayTitle && !isTmuxIndexTitle(displayTitle)) return displayTitle;
-    }
-    // No session/cwd/command title yet — keep the agent name so the tab is
-    // not icon-only (hover would otherwise replace the icon with close).
-    const agentLabel = auto.toolbarAgent?.label?.trim();
-    if (agentLabel) return agentLabel;
-    const label = pane.label?.trim();
-    if (label && !isTmuxIndexTitle(label)) return label;
-    return "Terminal";
+    return auto.displayTitle.trim() || "Terminal";
   }
 
   const wantAgent = pane.keepAgentName !== false;
@@ -209,7 +202,7 @@ function toPaneAgent(agent: TerminalTitleAgent | undefined): TerminalPaneAgent |
 /**
  * Resolve what a center-stage terminal tab should show.
  *
- * - User `customTitle` wins for text and keeps the default terminal icon.
+ * - User `customTitle` wins for text. The selected pane's agent still supplies the tab icon.
  * - Otherwise use the representative pane's agent icon + **stable** session
  *   topic (not live OSC spinner/activity — those stay on the pane toolbar).
  * - If there is no session/cwd/command title yet, show the agent name so the
@@ -217,6 +210,7 @@ function toPaneAgent(agent: TerminalTitleAgent | undefined): TerminalPaneAgent |
  */
 export function resolveTerminalCenterTabPresentation(options: {
   fallbackTitle: string;
+  reportedApp?: string | null;
   customTitle?: string | null;
   panes: Record<string, TerminalPaneProps>;
   layout?: TerminalLayoutNode<string> | null;
@@ -232,15 +226,6 @@ export function resolveTerminalCenterTabPresentation(options: {
   previousSessionOscByPaneId?: ReadonlyMap<string, string> | Record<string, string | undefined>;
 }): TerminalCenterTabPresentation {
   const custom = options.customTitle?.trim();
-  if (custom) {
-    return {
-      displayTitle: custom,
-      toolbarAgent: undefined,
-      sourcePaneId: null,
-      sessionOscTitle: undefined,
-    };
-  }
-
   const sourcePaneId = pickRepresentativeTerminalPaneId({
     panes: options.panes,
     layout: options.layout,
@@ -250,7 +235,7 @@ export function resolveTerminalCenterTabPresentation(options: {
 
   if (!sourcePaneId) {
     return {
-      displayTitle: firstVisibleTabTitle(options.fallbackTitle),
+      displayTitle: custom || firstVisibleTabTitle(options.fallbackTitle),
       toolbarAgent: undefined,
       sourcePaneId: null,
       sessionOscTitle: undefined,
@@ -265,18 +250,13 @@ export function resolveTerminalCenterTabPresentation(options: {
   const pane = options.panes[sourcePaneId]!;
   const resolved = resolvePaneTitleForCenterTab(pane, {
     configuredAgents: options.configuredAgents,
+    reportedApp: options.reportedApp,
     contestedOwners: options.contestedOwners,
     previousSessionOsc,
   });
 
-  const displayTitle = firstVisibleTabTitle(
-    resolved.displayTitle,
-    resolved.toolbarAgent?.label,
-    options.fallbackTitle,
-  );
-
   return {
-    displayTitle,
+    displayTitle: custom || resolved.displayTitle,
     toolbarAgent: resolved.toolbarAgent,
     sourcePaneId,
     sessionOscTitle: resolved.sessionOscTitle,

@@ -14,7 +14,9 @@ fn hooks_json_path() -> Option<std::path::PathBuf> {
 }
 
 fn hook_url(port: u16) -> String {
-    format!("http://localhost:{}/hooks/cursor", port)
+    // Cursor strips double-slash comments even inside JSON strings.
+    // curl uses HTTP for this loopback address without a scheme.
+    format!("127.0.0.1:{port}/hooks/cursor")
 }
 
 fn hook_path_marker() -> &'static str {
@@ -29,12 +31,12 @@ fn is_atmos_hook(hook_entry: &Value) -> bool {
     false
 }
 
-fn build_stdin_cmd(port: u16, _event_name: &str) -> String {
+fn build_stdin_cmd(port: u16, event_name: &str) -> String {
     let url = hook_url(port);
     let hook_version = hook_version_assignment();
     let hook_version_header = hook_version_header_shell();
     format!(
-        r#"{guard} && {hook_version} && cat | curl -sf -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -d @- '{url}' >/dev/null 2>&1 || true"#,
+        r#"sh -c '{guard} && {hook_version} && curl -sf --max-time 4 -H "Content-Type: application/json" {context_headers} {hook_version_header} -H "X-Atmos-Hook-Event: {event_name}" --data-binary @- "{url}" >/dev/null 2>&1; printf "{{}}"'"#,
         guard = atmos_managed_guard(),
         hook_version = hook_version,
         context_headers = atmos_context_curl_headers(),
@@ -87,7 +89,7 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
 
     let cursor_dir = path.parent().unwrap();
 
-    let detected = cursor_dir.exists() || which_exists("cursor");
+    let detected = cursor_dir.exists() || which_exists("cursor-agent") || which_exists("cursor");
     if !detected {
         debug!("Cursor not detected (no config dir, not in PATH), skipping");
         return AgentHookToolStatus::not_detected();
@@ -103,7 +105,10 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
 
     let mut settings: Value = if path.exists() {
         match std::fs::read_to_string(&path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| json!({})),
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(settings) => settings,
+                Err(error) => return AgentHookToolStatus::failed(&path_str, error.to_string()),
+            },
             Err(e) => return AgentHookToolStatus::failed(&path_str, e.to_string()),
         }
     } else {
@@ -111,12 +116,17 @@ pub(super) fn install(port: u16) -> AgentHookToolStatus {
     };
 
     let new_hooks = build_hook_entries(port);
-    let hooks_obj = settings
-        .as_object_mut()
-        .unwrap()
-        .entry("hooks")
-        .or_insert_with(|| json!({}));
+    let Some(settings_obj) = settings.as_object_mut() else {
+        return AgentHookToolStatus::failed(
+            &path_str,
+            "Cursor hook configuration must be an object",
+        );
+    };
+    let hooks_obj = settings_obj.entry("hooks").or_insert_with(|| json!({}));
 
+    if !hooks_obj.is_object() {
+        return AgentHookToolStatus::failed(&path_str, "Cursor hooks must be an object");
+    }
     if let Some(hooks_map) = hooks_obj.as_object_mut() {
         if let Some(new_map) = new_hooks.as_object() {
             for (event_name, new_entries) in new_map {
@@ -147,7 +157,10 @@ pub(super) fn uninstall() -> AgentHookToolStatus {
     let path_str = path.display().to_string();
 
     let mut settings: Value = match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| json!({})),
+        Ok(content) => match serde_json::from_str(&content) {
+            Ok(settings) => settings,
+            Err(error) => return AgentHookToolStatus::failed(&path_str, error.to_string()),
+        },
         Err(e) => return AgentHookToolStatus::failed(&path_str, e.to_string()),
     };
 
@@ -182,7 +195,7 @@ pub(super) fn check() -> AgentHookToolStatus {
     };
 
     let cursor_dir = path.parent().unwrap();
-    let detected = cursor_dir.exists() || which_exists("cursor");
+    let detected = cursor_dir.exists() || which_exists("cursor-agent") || which_exists("cursor");
     if !detected {
         return AgentHookToolStatus::not_detected();
     }
@@ -194,7 +207,10 @@ pub(super) fn check() -> AgentHookToolStatus {
     }
 
     let settings: Value = match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| json!({})),
+        Ok(content) => match serde_json::from_str(&content) {
+            Ok(settings) => settings,
+            Err(error) => return AgentHookToolStatus::failed(&path_str, error.to_string()),
+        },
         Err(e) => return AgentHookToolStatus::failed(&path_str, e.to_string()),
     };
 
@@ -232,13 +248,56 @@ fn which_exists(cmd: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn cursor_here_document_is_delivered_to_the_hook_and_returns_neutral_json() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let curl = dir.path().join("curl");
+        std::fs::write(&curl, "#!/bin/sh\ncat > \"$CAPTURED_INPUT\"\n").unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let captured = dir.path().join("input");
+        let json = r#"{"hook_event_name":"stop","status":"completed"}"#;
+        let shell = format!(
+            "{} <<'CURSOR_HOOK_EOF'\n{json}\nCURSOR_HOOK_EOF",
+            build_stdin_cmd(4310, "stop")
+        );
+        let result = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(shell)
+            .env("ATMOS_MANAGED", "1")
+            .env("CAPTURED_INPUT", &captured)
+            .env("PATH", format!("{}:/bin:/usr/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"{}");
+        assert_eq!(std::fs::read_to_string(captured).unwrap().trim_end(), json);
+    }
+
+    #[test]
+    fn all_hooks_survive_cursors_jsonc_comment_stripping() {
+        let config = json!({ "version": 1, "hooks": build_hook_entries(4310) });
+        let raw = serde_json::to_string_pretty(&config).unwrap();
+        let parsed_as_cursor_reads_it = raw
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            serde_json::from_str::<Value>(&parsed_as_cursor_reads_it).unwrap(),
+            config
+        );
+    }
+
     #[test]
     fn prompt_and_tool_hooks_forward_stdin() {
         let entries = build_hook_entries(4310);
         for event in ["beforeSubmitPrompt", "preToolUse", "postToolUse"] {
             let cmd = entries[event][0]["command"].as_str().unwrap();
-            assert!(cmd.contains("cat | curl"), "{event}: {cmd}");
-            assert!(cmd.contains("-d @-"), "{event}: {cmd}");
+            assert!(cmd.starts_with("sh -c "), "{event}: {cmd}");
+            assert!(cmd.contains("--data-binary @-"), "{event}: {cmd}");
             assert!(
                 !cmd.contains(&format!(r#"{{"hook_event_name":"{event}"}}"#)),
                 "{event}: {cmd}"

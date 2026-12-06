@@ -83,6 +83,9 @@ function sameTerminalEntries(left: MobileTerminalEntry[], right: MobileTerminalE
       entry.dynamicTitle === next.dynamicTitle &&
       entry.oscTitle === next.oscTitle &&
       entry.sessionOscTitle === next.sessionOscTitle &&
+      entry.programStatus?.app === next.programStatus?.app &&
+      entry.programStatus?.state === next.programStatus?.state &&
+      entry.programStatus?.kind === next.programStatus?.kind &&
       entry.isNew === next.isNew
     );
   });

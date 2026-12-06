@@ -237,6 +237,9 @@ impl WsMessageService {
                 source_pane_id: session.source_pane_id,
                 source_tmux_window_name: session.source_tmux_window_name,
                 active: true,
+                program_status: stored_title
+                    .as_ref()
+                    .and_then(|title| title.program_status.clone()),
                 session_title: stored_title
                     .as_ref()
                     .and_then(|title| title.session_title.clone()),
@@ -291,6 +294,9 @@ impl WsMessageService {
                     source_pane_id: metadata.source_pane_id,
                     source_tmux_window_name: metadata.source_tmux_window_name,
                     active: false,
+                    program_status: stored_title
+                        .as_ref()
+                        .and_then(|title| title.program_status.clone()),
                     session_title: stored_title
                         .as_ref()
                         .and_then(|title| title.session_title.clone()),

@@ -1,6 +1,8 @@
 /** Minimal session shape for idle dismissal matching (avoids heavy store imports in tests). */
 export type IdleDismissableSession = {
   state: string;
+  program_status?: object | null;
+  hook_completed?: boolean;
   session_id: string;
   pane_id?: string | null;
   source_pane_id?: string | null;
@@ -50,7 +52,8 @@ export function collectSessionIdsForPane(
   const entries = sessions instanceof Map ? sessions.entries() : sessions;
   const toRemove: string[] = [];
   for (const [id, session] of entries) {
-    if (idleOnly && session.state !== "idle") continue;
+    if (idleOnly && (session.state !== "idle" || session.program_status || session.hook_completed))
+      continue;
     if (sessionBelongsToPane(id, session, paneId, includeSource)) {
       toRemove.push(id);
     }
@@ -113,6 +116,15 @@ export function resolveAgentStateForPaneId(
     if (session.state === "running") hasRunning = true;
   }
   return hasRunning ? "running" : "idle";
+}
+
+/** A successful terminal hook can outlive its attention badge after the pane is focused. */
+export function hasCompletedHookForPane(
+  sessions: ReadonlyMap<string, IdleDismissableSession>,
+  paneId: string,
+): boolean {
+  const session = findSessionForPaneId(sessions, paneId);
+  return session?.state === "idle" && session.hook_completed === true;
 }
 
 /** Aggregate live agent state for one Agent Chat id (`chat:{id}` or surface_id). */

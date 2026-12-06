@@ -14,6 +14,7 @@ import {
 import { useWorkspaceAgentGroupingHoldStore } from "@/features/agent/store/workspace-agent-grouping-hold";
 import { contextOccupancyFingerprint } from "@/features/agent/lib/agent-status-fingerprint";
 import {
+  contextProgramStatus,
   parseWorkspaceAgentGroupKey,
   resolveHydratedWorkspaceAgentGroupKey,
   resolveRolledAttentionReason,
@@ -38,6 +39,9 @@ export type WorkspaceAgentStatusSnapshot = {
 export function useWorkspaceAgentStatus(
   contextId: string | null | undefined,
 ): WorkspaceAgentStatusSnapshot {
+  const programStatus = useAgentStatusStore((s) =>
+    contextProgramStatus(s.sessions.values(), [contextId]),
+  );
   const agentState = useAgentStatusStore((s) =>
     contextId ? s.getAgentStateForContextId(contextId) : AGENT_STATE.IDLE,
   );
@@ -54,9 +58,10 @@ export function useWorkspaceAgentStatus(
         agentState,
         attentionReason,
         attentionFilterMode,
+        programStatus,
       }),
     }),
-    [agentState, attentionReason, attentionFilterMode],
+    [agentState, attentionReason, attentionFilterMode, programStatus],
   );
 }
 
@@ -88,6 +93,7 @@ export function useWorkspaceAgentGroupKeyMap(
         agentState: status.getAgentStateForContextId(id),
         attentionReason: attention.getContextReason(id),
         groupingHoldActive: groupingHold.isHoldActive(id),
+        programStatus: contextProgramStatus(status.sessions.values(), [id]),
       });
       const serverRaw = status.serverWorkspaceGroupKeys[id];
       map[id] = resolveHydratedWorkspaceAgentGroupKey({
@@ -117,6 +123,12 @@ export function useProjectAgentStatusRollup(
   options?: { rollupChildren?: boolean },
 ): WorkspaceAgentStatusSnapshot {
   const rollupChildren = options?.rollupChildren === true;
+  const programStatus = useAgentStatusStore((s) =>
+    contextProgramStatus(
+      s.sessions.values(),
+      rollupChildren ? [projectId, ...workspaceIds] : [projectId],
+    ),
+  );
   const agentState = useAgentStatusStore((s) => {
     if (!projectId) return AGENT_STATE.IDLE;
     if (!rollupChildren) return s.getAgentStateForContextId(projectId);
@@ -145,8 +157,9 @@ export function useProjectAgentStatusRollup(
         agentState,
         attentionReason,
         attentionFilterMode,
+        programStatus,
       }),
     }),
-    [agentState, attentionReason, attentionFilterMode],
+    [agentState, attentionReason, attentionFilterMode, programStatus],
   );
 }

@@ -27,8 +27,7 @@ import {
 } from "@/app-shell/center-space/center-space";
 import {
   normalizeStoredDynamicTitle,
-  readCachedDynamicTitle,
-  readCachedOscTitle,
+  readCachedTerminalTitles,
   writeCachedOscTitle,
 } from "@/features/terminal/lib/terminal-dynamic-title-cache";
 import enMessages from "../../../../messages/en.json";
@@ -98,7 +97,11 @@ export function titlesFromServerSnapshot(update: {
  */
 export function mergeServerTerminalTitle(
   previous: { dynamicTitle?: string; oscTitle?: string },
-  update: { dynamic_title?: string | null; session_title?: string | null },
+  update: {
+    dynamic_title?: string | null;
+    session_title?: string | null;
+    osc_title?: string | null;
+  },
 ): { dynamicTitle?: string; oscTitle?: string } {
   const incomingDynamic = normalizeStoredDynamicTitle(update.dynamic_title?.trim() || undefined);
   const incomingOsc = update.session_title?.trim() || undefined;
@@ -109,8 +112,11 @@ export function mergeServerTerminalTitle(
   );
   const idleDirectory = Boolean(incomingDynamic && isPathLikeTitle(incomingDynamic));
   const dynamicTitle = incomingDynamic ?? previousDynamic;
+  const clearedTopic = update.osc_title === null && update.session_title === null;
   const oscTitle =
-    !incomingOsc && (dynamicSwitched || idleDirectory) ? undefined : (incomingOsc ?? previousOsc);
+    !incomingOsc && (clearedTopic || dynamicSwitched || idleDirectory)
+      ? undefined
+      : (incomingOsc ?? previousOsc);
   return {
     ...(dynamicTitle ? { dynamicTitle } : {}),
     ...(oscTitle ? { oscTitle } : {}),
@@ -184,6 +190,7 @@ type TerminalRuntimeEvictState = TerminalLookupState & {
 };
 
 type TerminalPersistenceState = TerminalLookupState & {
+  workspaceActivePaneIds: Record<string, string | null>;
   workspaceActiveTerminalTabIds: Record<string, string>;
   workspaceLayouts: Record<string, TerminalLayoutNode<string> | null>;
   workspaceMaximizedIds: Record<string, string | null>;
@@ -640,6 +647,7 @@ export function hydratePersistedTab(
   panes: Record<string, TerminalPaneProps>;
   layout: TerminalLayoutNode<string> | null;
   maximizedTerminalId: string | null;
+  activePaneId: string | null;
 } | null {
   if (!tab.layout || !tab.panes || Object.keys(tab.panes).length === 0) {
     return null;
@@ -662,20 +670,18 @@ export function hydratePersistedTab(
           )
         : undefined);
 
-    const oscTitle =
-      liveByWindow?.oscTitle ?? pane.oscTitle ?? readCachedOscTitle(workspaceId, windowName);
-    // Copy leftover layout OSC into localStorage so later layout saves
-    // (which no longer include oscTitle) do not drop the topic.
-    if (oscTitle) writeCachedOscTitle(workspaceId, windowName, oscTitle);
+    const tmuxWindowName = namespacedTmuxWindowName(workspaceId, windowName);
+    const hostId = hostIdFromCenterKey(workspaceId);
+    const titles = liveByWindow ?? cachedTitlesForTmuxWindow(workspaceId, tmuxWindowName, pane);
 
     validatedPanes[id] = {
       ...pane,
       // Extra-space paint ids must not become tmux workspace_id; attach uses
       // the host GUID so session resolution matches listTmuxWindows / create.
-      workspaceId: hostIdFromCenterKey(workspaceId),
+      workspaceId: hostId,
       // Ensure label is always set — old data only has `title`, not `label`.
       label: pane.label || legacyTitle || windowName,
-      tmuxWindowName: namespacedTmuxWindowName(workspaceId, windowName),
+      tmuxWindowName,
       // Always mint a new frontend session id (WS attach identity).
       sessionId: uuidv4(),
       // Reconnect strategy: always attach when we have a stored window name.
@@ -684,14 +690,10 @@ export function hydratePersistedTab(
       // orphaned the still-running TUI agent. Missing windows recover via the
       // attach-not-found → create path in Terminal.tsx (same name, attach-if-exists).
       isNewPane: liveByWindow || Boolean(windowName) ? false : true,
-      // Titles: live pane, then leftover layout fields, then localStorage.
+      // A live pane wins, then the replayed cache, then legacy layout fields.
       // Not written to the center layout document (title changes are too chatty).
-      dynamicTitle: normalizeStoredDynamicTitle(
-        liveByWindow?.dynamicTitle ??
-          (pane as { dynamicTitle?: string }).dynamicTitle ??
-          readCachedDynamicTitle(workspaceId, windowName),
-      ),
-      oscTitle,
+      dynamicTitle: normalizeStoredDynamicTitle(titles.dynamicTitle),
+      oscTitle: titles.oscTitle,
       // Prefer live agent, then persisted agent.
       agent: liveByWindow?.agent ?? pane.agent,
       customLabel: liveByWindow?.customLabel ?? pane.customLabel,
@@ -704,6 +706,7 @@ export function hydratePersistedTab(
     panes: validatedPanes,
     layout: tab.layout,
     maximizedTerminalId: tab.maximizedTerminalId || null,
+    activePaneId: tab.activePaneId && validatedPanes[tab.activePaneId] ? tab.activePaneId : null,
   };
 }
 
@@ -738,18 +741,21 @@ export function createInitialLayout(
 function cachedTitlesForTmuxWindow(
   workspaceId: string,
   windowName: string,
+  legacy?: { oscTitle?: string; dynamicTitle?: string },
 ): { oscTitle?: string; dynamicTitle?: string } {
   const hostId = hostIdFromCenterKey(workspaceId);
-  const workspaceIds = hostId === workspaceId ? [workspaceId] : [workspaceId, hostId];
-  let oscTitle: string | undefined;
-  let dynamicTitle: string | undefined;
-  for (const id of workspaceIds) {
-    oscTitle ??= readCachedOscTitle(id, windowName);
-    dynamicTitle ??= readCachedDynamicTitle(id, windowName);
+  const host = readCachedTerminalTitles(hostId, windowName);
+  if (host?.hostSnapshot) {
+    // The host can deliberately clear either or both fields, including while no layout is mounted.
+    return { dynamicTitle: host.dynamicTitle, oscTitle: host.oscTitle };
   }
+  const scoped =
+    hostId === workspaceId ? undefined : readCachedTerminalTitles(workspaceId, windowName);
+  const oscTitle = host?.oscTitle ?? scoped?.oscTitle;
+  if (!oscTitle && legacy?.oscTitle) writeCachedOscTitle(hostId, windowName, legacy.oscTitle);
   return {
-    ...(oscTitle ? { oscTitle } : {}),
-    ...(dynamicTitle ? { dynamicTitle } : {}),
+    dynamicTitle: host?.dynamicTitle ?? scoped?.dynamicTitle ?? legacy?.dynamicTitle,
+    oscTitle: oscTitle ?? legacy?.oscTitle,
   };
 }
 
@@ -1058,6 +1064,7 @@ export function buildPersistedTerminalWorkspaceLayout(
       closable: true,
       layout,
       panes: cleanPanes,
+      activePaneId: state.workspaceActivePaneIds[scopeKey] ?? null,
       maximizedTerminalId: state.workspaceMaximizedIds[scopeKey] || null,
       customTitle: tab.customTitle,
     });

@@ -27,7 +27,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["term"] }
+portable-pty = "0.9.0"
+signal-hook = "0.3"
 libc = "0.2.189"
 
 [dev-dependencies]

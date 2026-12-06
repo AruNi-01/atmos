@@ -1253,9 +1253,7 @@ const Terminal = ({
       });
       // Explicit handlers: return false so xterm default title handling still runs.
       osc0HandlerDisposable = terminal.parser.registerOscHandler(0, (data) => {
-        // OSC 0 is "icon name ; window title" or just title
-        const title = data.includes(";") ? data.slice(data.indexOf(";") + 1) : data;
-        emitOscTitle(title);
+        emitOscTitle(data);
         return false;
       });
       osc2HandlerDisposable = terminal.parser.registerOscHandler(2, (data) => {

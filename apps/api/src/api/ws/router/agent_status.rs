@@ -7,7 +7,7 @@ impl WsMessageService {
         req: AgentSessionStatusListRequest,
     ) -> Result<Value> {
         if req.agents_only {
-            let agents = core_service::enabled_session_agents()?;
+            let agents = self.agent_status_service.session_agent_options()?;
             return Ok(json!({
                 "sessions": [],
                 "next_cursor": null,
@@ -49,7 +49,7 @@ impl WsMessageService {
                 provider_ids: &provider_ids,
             },
         );
-        let agents = core_service::enabled_session_agents()?;
+        let agents = self.agent_status_service.session_agent_options()?;
         Ok(json!({
             "sessions": page.sessions,
             "next_cursor": page.next_cursor,

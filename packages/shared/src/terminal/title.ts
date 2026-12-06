@@ -1,3 +1,5 @@
+import reportedApps from "../../../../resources/terminal-agents/reported_apps.json";
+
 const MULTI_WORD_COMMANDS = new Set([
   "cargo",
   "npm",
@@ -992,6 +994,16 @@ export function resolveDisplayOscTitle(
 ): string {
   const osc = sanitizeNativeOscTitle(oscTitle);
   if (!osc) return "";
+  // Foreground CLIs use a pipe between their name and topic (e.g. "OC | Fix tests").
+  // At a shell prompt the same delimiter can belong to a command pipeline.
+  const separator = osc.indexOf(" | ");
+  if (separator > 0 && separator + 3 < osc.length) {
+    const prefix = osc.slice(0, separator);
+    const foregroundBrand =
+      context.toolbarAgent ||
+      prefix.toLowerCase() === normalizeAgentCommand(context.dynamicTitle ?? "");
+    if (foregroundBrand && !isTransientShellCommandOscTitle(prefix)) return osc;
+  }
   if (isNoisyShellOscTitle(osc)) return "";
   if (isRedundantAgentOscTitle(osc, context)) return "";
   return osc;
@@ -1058,6 +1070,9 @@ export function extractStableCenterTabOscTitle(
       .map((p) => p.trim())
       .filter(Boolean);
 
+    // Pi titles are “π - <session name> - <cwd>”. A session name can itself contain dashes.
+    if (parts[0] === "π" && parts.length >= 3) return parts.slice(1, -1).join(" - ");
+
     // Drop trailing brand / pure realtime tails, then leading realtime heads.
     while (parts.length > 0 && isRealtimeOscTitleSegment(parts[parts.length - 1]!)) {
       parts.pop();
@@ -1123,11 +1138,44 @@ export function appendNativeOscTitle(
   return `${base} | ${osc}`;
 }
 
+/** The service supplies this canonical ID after checking configured agents and OSC wire IDs. */
+export function reportedAgentLabel(providerId?: string | null): string | undefined {
+  return reportedApps.find((entry) => entry.id === providerId)?.label;
+}
+
+type ReportedTitleAgent = { id: string; label: string; command: ""; iconType: "built-in" };
+
+/** Protocol app IDs are literal names. A catalog-only match supplies presentation, never launch argv. */
+export function resolveReportedProgramAgent<TAgent extends TerminalTitleAgent>(
+  app: string,
+  agents: readonly TAgent[],
+): TAgent | ReportedTitleAgent | undefined {
+  const id = app.trim().toLowerCase();
+  const exact = agents.find((candidate) => candidate.id.toLowerCase() === id);
+  if (exact) return exact;
+  const reporter = reportedApps.find((entry) => entry.apps.includes(id));
+  if (reporter) {
+    return (
+      agents.find((candidate) => candidate.id.toLowerCase() === reporter.id) ?? {
+        id: reporter.id,
+        label: reporter.label,
+        command: "",
+        iconType: "built-in",
+      }
+    );
+  }
+  if (isRuntimeWrapperTitle(id) || ["agent", "sh", "bash", "cmd", "zsh"].includes(id))
+    return undefined;
+  const matches = agents.filter((candidate) => agentCliMatchTokens(candidate).has(id));
+  return matches.every((candidate) => candidate.id === matches[0]?.id) ? matches[0] : undefined;
+}
+
 export function getTerminalDisplayTitle<TAgent extends TerminalTitleAgent>(options: {
   baseTitle: string | undefined;
   dynamicTitle: string | undefined;
   configuredAgents?: TAgent[];
   agent?: TAgent;
+  reportedApp?: string | null;
   contestedOwners?: ContestedOwnersMap;
   oscTitle?: string;
   suppressOscTitle?: boolean;
@@ -1140,6 +1188,7 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
   dynamicTitle: string | undefined;
   configuredAgents?: TAgent[];
   agent?: TAgent;
+  reportedApp?: string | null;
   contestedOwners?: ContestedOwnersMap;
   /**
    * Native OSC 0/2 title from the foreground process (Codex/Claude/…).
@@ -1155,17 +1204,13 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
   primaryTitle: string;
   /** Filtered OSC session topic; empty when suppressed or noise. */
   oscSuffix: string;
-  toolbarAgent: TAgent | undefined;
+  toolbarAgent: TAgent | ReportedTitleAgent | undefined;
 } {
-  const {
-    baseTitle,
-    dynamicTitle,
-    configuredAgents = [],
-    agent,
-    contestedOwners,
-    oscTitle,
-    suppressOscTitle,
-  } = options;
+  // Numeric base/shim values are tmux attach identifiers. Native OSC text and
+  // explicit user labels can legitimately be numeric, even for the same pane.
+  const baseTitle = isTmuxIndexTitle(options.baseTitle) ? undefined : options.baseTitle;
+  const dynamicTitle = isTmuxIndexTitle(options.dynamicTitle) ? undefined : options.dynamicTitle;
+  const { configuredAgents = [], agent, contestedOwners, oscTitle, suppressOscTitle } = options;
   const dynamicTitleIsVersion = isVersionLikeTitle(dynamicTitle);
   // Pane leftover `agent` still brands when the live command is that agent
   // (`claude` → Claude Code). It must not brand unrelated CLIs (mole, agy).
@@ -1192,10 +1237,16 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
   // A live cwd or non-agent command is the current title. Do not keep a leftover
   // pane-label brand (e.g. launched as "Claude Code") after the agent exits or
   // the shell returns to a prompt — refresh + typed commands must show cwd.
-  const hasLiveDynamicTitle = Boolean(dynamicTitle?.trim()) && !isTmuxIndexTitle(dynamicTitle);
-  const toolbarAgent = unresolvedContestedDynamic
-    ? undefined
-    : (matchedDynamicAgent ?? fallbackAgent ?? (hasLiveDynamicTitle ? undefined : labelAgent));
+  const hasLiveDynamicTitle = Boolean(dynamicTitle?.trim());
+  const reportedApp = options.reportedApp?.trim();
+  const toolbarAgent =
+    options.reportedApp !== undefined
+      ? reportedApp
+        ? resolveReportedProgramAgent(reportedApp, agentsForTitle)
+        : undefined
+      : unresolvedContestedDynamic
+        ? undefined
+        : (matchedDynamicAgent ?? fallbackAgent ?? (hasLiveDynamicTitle ? undefined : labelAgent));
 
   // When an OSC/cwd/command title is present, hide agent brand text so the icon
   // sits next to that title with no ` | `. If there is no other title yet, fall
@@ -1206,7 +1257,7 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
       : dynamicTitle) ??
     baseTitle ??
     "";
-  const primaryTitle = toolbarAgent ? "" : nonAgentPrimary;
+  const primaryTitle = toolbarAgent ? "" : (reportedApp ?? nonAgentPrimary);
 
   // Redundancy filter still knows the agent brand so bare OSC "claude"
   // does not replace the agent identity.
@@ -1227,13 +1278,17 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
     toolbarAgent,
   });
 
-  const agentLabel = toolbarAgent?.label?.trim() ?? "";
-  if (agentLabel && !displayTitle.trim() && !oscSuffix.trim()) {
+  const fallbackLabel =
+    toolbarAgent?.label?.trim() ||
+    (isTmuxIndexTitle(options.baseTitle) || isTmuxIndexTitle(options.dynamicTitle)
+      ? "Terminal"
+      : "");
+  if (fallbackLabel && !displayTitle.trim() && !oscSuffix.trim()) {
     return {
       toolbarAgent,
-      primaryTitle: agentLabel,
+      primaryTitle: fallbackLabel,
       oscSuffix: "",
-      displayTitle: agentLabel,
+      displayTitle: fallbackLabel,
     };
   }
 

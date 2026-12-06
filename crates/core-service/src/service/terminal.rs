@@ -20,21 +20,25 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, error, info, warn};
 
+mod cursor_shell;
 mod management;
 mod mouse_mode_watch;
+mod program_status;
 mod run_log_tee;
 mod runtime;
 mod text_capture;
 mod title_hub;
 mod types;
 
-use mouse_mode_watch::{pane_watch_key, MouseModeWatchRegistry};
+use mouse_mode_watch::MouseModeWatchRegistry;
+pub use program_status::{ProgramBlockKind, ProgramState, TerminalProgramStatus};
 use run_log_tee::is_run_window_name as run_window_name_matches;
 pub use run_log_tee::{is_run_window_name, latest_log_path, RunLogTee};
 use runtime::{run_control_mode_tmux_session, run_simple_pty_session};
 pub use text_capture::{
     process_captured_pane_text, select_transcript, strip_ansi_and_controls, TranscriptBudget,
 };
+pub(crate) use title_hub::TerminalStatusEvent;
 pub use title_hub::TerminalTitleUpdate;
 use title_hub::{title_hub, TitleHub, TitleIdentity};
 pub use types::{
@@ -105,7 +109,7 @@ pub struct TerminalService {
     db: Option<Arc<DatabaseConnection>>,
     /// Optional agent-hooks service so pane destroy can clear hook sessions.
     agent_hooks: std::sync::RwLock<Option<Arc<super::agent_status::AgentStatusService>>>,
-    /// Detached pane watchers that keep DEC mouse modes fresh while no browser is attached (APP-054).
+    /// Session observers for DEC mouse modes, titles and program status, including detached panes.
     mouse_mode_watches: Arc<MouseModeWatchRegistry>,
     /// APP-055: project-local Run terminal log tee (single writer).
     run_log_tee: Arc<RunLogTee>,
@@ -213,9 +217,29 @@ impl TerminalService {
         bridged_tx
     }
 
-    /// Wire agent-hooks cleanup when terminal panes / tmux windows are destroyed.
+    /// Live pane title and program updates for the main WebSocket.
     pub fn subscribe_title_events(&self) -> tokio::sync::broadcast::Receiver<TerminalTitleUpdate> {
         self.titles.subscribe()
+    }
+
+    pub(crate) fn program_status_feed(
+        &self,
+    ) -> (
+        Vec<TerminalTitleUpdate>,
+        tokio::sync::broadcast::Receiver<TerminalStatusEvent>,
+    ) {
+        self.titles.status_feed()
+    }
+
+    pub async fn program_status_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<TerminalProgramStatus> {
+        let sessions = self.sessions.lock().await;
+        let handle = sessions.get(session_id)?;
+        self.titles
+            .lookup(&handle.workspace_id, handle.terminal_name.as_deref()?)?
+            .program_status
     }
 
     pub fn list_terminal_titles(&self) -> Vec<TerminalTitleUpdate> {
@@ -232,6 +256,9 @@ impl TerminalService {
         for title in self.titles.list() {
             let workspace_id = title.workspace_id.trim();
             let window_name = title.tmux_window_name.trim();
+            if title.program_status.is_some() {
+                continue;
+            }
             let Some(dynamic) = title.dynamic_title.as_deref() else {
                 continue;
             };
@@ -327,16 +354,21 @@ impl TerminalService {
         &self,
         output_tx: mpsc::UnboundedSender<Vec<u8>>,
         identity: TitleIdentity,
+        tmux_pane_id: Option<&str>,
     ) -> mpsc::UnboundedSender<Vec<u8>> {
-        let hub = self.titles.clone();
-        hub.begin_stream(&identity);
+        let simple_pty = tmux_pane_id.is_none();
+        let stream_id = tmux_pane_id.unwrap_or(&identity.session_id).to_owned();
+        let mut stream = self.titles.begin_stream(identity, &stream_id);
         let (bridged_tx, mut bridged_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(data) = bridged_rx.recv().await {
-                hub.observe_bytes(&identity, &data);
+                stream.observe(&data);
                 if output_tx.send(data).is_err() {
                     break;
                 }
+            }
+            if simple_pty {
+                stream.retire();
             }
         });
         bridged_tx
@@ -403,50 +435,9 @@ impl TerminalService {
         }
     }
 
-    /// Stop detached mouse-mode watch so a live control client owns observation.
-    pub(super) fn stop_mouse_mode_watch_for_window(&self, tmux_session: &str, window_index: u32) {
-        let key = pane_watch_key(tmux_session, window_index);
-        self.mouse_mode_watches.stop_for_pane(&key);
-    }
-
-    /// When no browser session remains for this master window, keep observing mouse modes.
-    ///
-    /// `remaining` is the sessions map **after** the closing handle was removed.
-    pub(super) async fn ensure_mouse_mode_watch_if_unattached(
-        &self,
-        tmux_session: &str,
-        window_index: u32,
-        identity: TitleIdentity,
-    ) {
-        let still_live = {
-            let sessions = self.sessions.lock().await;
-            sessions.values().any(|h| {
-                h.tmux_session.as_deref() == Some(tmux_session)
-                    && h.tmux_window_index == Some(window_index)
-            })
-        };
-        if still_live {
-            return;
-        }
-        let pane_id = match self.tmux_engine.get_pane_id(tmux_session, window_index) {
-            Ok(id) => id,
-            Err(error) => {
-                debug!(
-                    "Skip mouse-mode watch for {}:{} (no pane id): {}",
-                    tmux_session, window_index, error
-                );
-                return;
-            }
-        };
-        let key = pane_watch_key(tmux_session, window_index);
-        self.mouse_mode_watches.ensure_for_pane(
-            key,
-            tmux_session.to_string(),
-            window_index,
-            pane_id,
-            self.tmux_engine.socket_file_path(),
-            identity,
-        );
+    fn stop_mouse_mode_watch_for_window(&self, tmux_session: &str, window_index: u32) {
+        self.mouse_mode_watches
+            .stop_for_pane(tmux_session, window_index);
     }
 
     /// Get the TmuxEngine reference
@@ -985,6 +976,7 @@ impl TerminalService {
                 tmux_window_index: None,
                 session_id: session_id.clone(),
             },
+            None,
         );
         let output_tx =
             self.maybe_bridge_run_log_output(output_tx, cwd.clone(), terminal_name.clone());
@@ -1264,8 +1256,34 @@ impl TerminalService {
             .tmux_engine
             .get_pane_id(&tmux_session, window_index)
             .map_err(|e| ServiceError::Processing(format!("Failed to get tmux pane id: {}", e)))?;
-        // Live browser client takes over observation from any detached watcher.
-        self.stop_mouse_mode_watch_for_window(&tmux_session, window_index);
+        let terminal_name = terminal_name.or_else(|| {
+            self.tmux_engine
+                .run_tmux_pub(&["display-message", "-p", "-t", &pane_id, "#{window_name}"])
+                .ok()
+                .filter(|name| !name.is_empty())
+        });
+        let identity = TitleIdentity {
+            workspace_id: workspace_id.clone(),
+            tmux_window_name: terminal_name.clone().unwrap_or_default(),
+            tmux_window_index: Some(window_index),
+            session_id: session_id.clone(),
+        };
+        let watches = self.mouse_mode_watches.clone();
+        let engine = self.tmux_engine.clone();
+        let watch_session = tmux_session.clone();
+        let watch_pane = pane_id.clone();
+        let watch_identity = identity.clone();
+        let observing = tokio::task::spawn_blocking(move || {
+            watches.ensure_for_pane(
+                engine,
+                &watch_session,
+                window_index,
+                watch_pane,
+                watch_identity,
+            )
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
         let (control_cols, control_rows) = if is_usable_browser_size(cols, rows) {
             (cols, rows)
         } else {
@@ -1315,15 +1333,12 @@ impl TerminalService {
         // Channel for receiving PTY output
         let (raw_output_tx, output_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         // APP-055: bridge live output into project-local run logs for run-* windows.
-        let output_tx = self.observe_terminal_output(
-            raw_output_tx,
-            TitleIdentity {
-                workspace_id: workspace_id.clone(),
-                tmux_window_name: terminal_name.clone().unwrap_or_default(),
-                tmux_window_index: Some(window_index),
-                session_id: session_id.clone(),
-            },
-        );
+        let output_tx = if observing {
+            raw_output_tx
+        } else {
+            warn!("Using attached terminal stream for metadata in {tmux_session}:{window_index}");
+            self.observe_terminal_output(raw_output_tx, identity.clone(), Some(&pane_id))
+        };
         let output_tx =
             self.maybe_bridge_run_log_output(output_tx, cwd.clone(), terminal_name.clone());
         // Keep a clone so we can inject a synthetic title OSC after init
@@ -1335,6 +1350,7 @@ impl TerminalService {
         let session_id_clone = session_id.clone();
         let client_session_clone = client_session_name.clone();
         let pane_id_clone = pane_id.clone();
+        let mouse_fallback = (!observing).then(|| self.tmux_engine.clone());
 
         // Spawn a dedicated thread for tmux control mode I/O.
         thread::spawn(move || {
@@ -1342,6 +1358,7 @@ impl TerminalService {
                 session_id_clone,
                 client_session_clone,
                 pane_id_clone,
+                mouse_fallback,
                 socket_path,
                 control_cols,
                 control_rows,
@@ -1356,7 +1373,13 @@ impl TerminalService {
             Ok(Ok(control_client_name)) => {
                 // Inject synthetic OSC 9998 (reattach title only — not shell 9999).
                 // Query tmux for the current pane state (command + cwd).
-                self.inject_initial_title(&tmux_session, window_index, &title_tx);
+                self.inject_initial_title(
+                    &tmux_session,
+                    window_index,
+                    &pane_id,
+                    &title_tx,
+                    &identity,
+                );
 
                 // Store session handle with metadata
                 let handle = SessionHandle {
@@ -1415,7 +1438,9 @@ impl TerminalService {
         &self,
         tmux_session: &str,
         window_index: u32,
+        pane_id: &str,
         output_tx: &mpsc::UnboundedSender<Vec<u8>>,
+        identity: &TitleIdentity,
     ) {
         let current_cmd = match self
             .tmux_engine
@@ -1429,21 +1454,26 @@ impl TerminalService {
         };
 
         // OSC 9998 = reattach synthetic title (must not share 9999 with shell shim).
-        let osc = if core_engine::is_shell_command(&current_cmd) {
+        let running = !core_engine::is_shell_command(&current_cmd);
+        let fallback = if running {
+            current_cmd
+        } else {
             // Shell is idle at prompt — show the current working directory
             match self
                 .tmux_engine
                 .get_pane_current_path(tmux_session, window_index)
             {
-                Ok(path) if !path.is_empty() => format!("\x1b]9998;CMD_END:{}\x07", path),
+                Ok(path) if !path.is_empty() => path,
                 _ => return, // Can't determine path, skip
             }
-        } else {
-            // A foreground program is running — show its name
-            format!("\x1b]9998;CMD_START:{}\x07", current_cmd)
         };
-
-        if let Err(e) = output_tx.send(osc.into_bytes()) {
+        let Some(osc) = self
+            .titles
+            .reattach_title(identity, pane_id, running, &fallback)
+        else {
+            return;
+        };
+        if let Err(e) = output_tx.send(osc) {
             debug!("Failed to inject initial title OSC: {}", e);
         } else {
             debug!(

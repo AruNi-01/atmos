@@ -14,6 +14,8 @@ export function normalizeStoredDynamicTitle(value: string | undefined): string |
 }
 
 type PaneTitleCacheEntry = {
+  /** A full host snapshot owns both fields, including explicit clears. */
+  hostSnapshot?: true;
   dynamicTitle?: string;
   oscTitle?: string;
 };
@@ -22,6 +24,18 @@ type PaneTitleCacheEntry = {
 type TitleCache = Record<string, Record<string, PaneTitleCacheEntry>>;
 
 let memory: TitleCache | null = null;
+const listeners = new Set<() => void>();
+
+export function subscribeToCachedTerminalTitles(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function readCachedTerminalTitles(workspaceId: string, windowName: string | undefined) {
+  return windowName ? loadCache()[workspaceId]?.[windowName] : undefined;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -39,8 +53,10 @@ function normalizeEntry(value: unknown): PaneTitleCacheEntry | null {
   );
   const oscTitle =
     typeof value.oscTitle === "string" && value.oscTitle.trim() ? value.oscTitle.trim() : undefined;
-  if (!dynamicTitle && !oscTitle) return null;
+  const hostSnapshot = value.hostSnapshot === true;
+  if (!dynamicTitle && !oscTitle && !hostSnapshot) return null;
   return {
+    ...(hostSnapshot ? { hostSnapshot: true } : {}),
     ...(dynamicTitle ? { dynamicTitle } : {}),
     ...(oscTitle ? { oscTitle } : {}),
   };
@@ -73,6 +89,7 @@ function loadCache(): TitleCache {
 function saveCache(next: TitleCache): void {
   memory = next;
   writeJson(STORAGE_KEY, next);
+  for (const listener of listeners) listener();
 }
 
 function patchWindow(
@@ -84,12 +101,13 @@ function patchWindow(
   const current = all[workspaceId]?.[tmuxWindowName] ?? {};
   const nextEntry = patch(current);
   const same =
+    current.hostSnapshot === nextEntry.hostSnapshot &&
     (current.dynamicTitle ?? undefined) === (nextEntry.dynamicTitle ?? undefined) &&
     (current.oscTitle ?? undefined) === (nextEntry.oscTitle ?? undefined);
   if (same) return;
 
   const nextWs = { ...all[workspaceId] };
-  if (!nextEntry.dynamicTitle && !nextEntry.oscTitle) {
+  if (!nextEntry.dynamicTitle && !nextEntry.oscTitle && !nextEntry.hostSnapshot) {
     delete nextWs[tmuxWindowName];
   } else {
     nextWs[tmuxWindowName] = nextEntry;
@@ -132,6 +150,19 @@ export function writeCachedDynamicTitle(
   patchWindow(workspaceId, tmuxWindowName, (entry) => ({
     ...entry,
     dynamicTitle: next,
+  }));
+}
+
+/** Update both fields atomically so an unmounted tab observes one host snapshot. */
+export function writeCachedServerTitles(
+  workspaceId: string,
+  tmuxWindowName: string,
+  titles: { dynamicTitle?: string; oscTitle?: string },
+  fullSnapshot: boolean,
+): void {
+  patchWindow(workspaceId, tmuxWindowName, (previous) => ({
+    ...titles,
+    hostSnapshot: fullSnapshot || previous.hostSnapshot ? true : undefined,
   }));
 }
 

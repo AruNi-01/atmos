@@ -1,9 +1,7 @@
 //! Server-owned terminal titles.
 //!
-//! The computer watches pane output for shell-shim OSC (9999 / 9998) and native
-//! window-title OSC (0 / 2), keeps the latest title per tmux window, and pushes
-//! it after a short quiet period. Clients render that snapshot; they do not
-//! detect titles themselves.
+//! Observe shell and window titles and OSC 7501 in the pane byte stream. Title
+//! changes are debounced; program status transitions are published immediately.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,9 +10,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::program_status::{ProgramRecords, ProgramReport};
+use super::TerminalProgramStatus;
 use runtime_manager::state_dir;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::debug;
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
@@ -35,6 +35,17 @@ pub struct TerminalTitleUpdate {
     pub dynamic_title: Option<String>,
     #[serde(default)]
     pub session_title: Option<String>,
+    #[serde(default)]
+    pub program_status: Option<TerminalProgramStatus>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TerminalStatusEvent {
+    Program(TerminalTitleUpdate),
+    ForegroundEnded {
+        pane: String,
+        at: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -64,12 +75,169 @@ pub struct TitleHub {
 
 struct HubInner {
     records: Mutex<HashMap<String, TerminalTitleUpdate>>,
-    scanners: Mutex<HashMap<String, OscScanner>>,
-    pending: Mutex<HashMap<String, (TerminalTitleUpdate, Instant)>>,
+    panes: Mutex<HashMap<String, ObservedPane>>,
+    pending: Mutex<HashMap<String, Instant>>,
     started: Mutex<bool>,
     wake: Condvar,
     events: broadcast::Sender<TerminalTitleUpdate>,
+    status_events: broadcast::Sender<TerminalStatusEvent>,
     path: PathBuf,
+}
+
+struct ObservedPane {
+    /// tmux's %pane_id, independent of the visible window name and connection.
+    pane_id: String,
+    owner: Arc<()>,
+    programs: ProgramRecords,
+    /// A real shell preexec identifies script launchers that tmux sees as node or python.
+    shell_command: Option<String>,
+    cursor_screen: CursorScreenSignal,
+}
+
+type CursorScreenSignal = Arc<parking_lot::Mutex<Option<watch::Sender<()>>>>;
+
+impl Drop for ObservedPane {
+    fn drop(&mut self) {
+        self.cursor_screen.lock().take();
+    }
+}
+
+pub(super) struct TitleStream {
+    hub: TitleHub,
+    identity: TitleIdentity,
+    owner: Arc<()>,
+    scanner: OscScanner,
+    cursor_screen: CursorScreenSignal,
+}
+
+impl TitleStream {
+    pub fn observe(&mut self, data: &[u8]) {
+        // Only an armed Shell tool has a listener. A burst of PTY writes becomes
+        // one pending viewport change; no terminal content enters this channel.
+        if let Some(tx) = self.cursor_screen.lock().as_ref() {
+            tx.send_replace(());
+        }
+        let hits = self.scanner.push(data);
+        if hits.is_empty() {
+            return;
+        }
+        let mut panes = self
+            .hub
+            .inner
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pane) = panes.get_mut(&self.identity.key()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&self.owner, &pane.owner) {
+            return;
+        }
+        for hit in hits {
+            if matches!(
+                &hit,
+                OscHit::Program(_)
+                    | OscHit::Prompt
+                    | OscHit::Reset
+                    | OscHit::Shim {
+                        kind: ShimKind::Shell,
+                        ..
+                    }
+            ) {
+                pane.cursor_screen.lock().take();
+            }
+            match hit {
+                OscHit::Program(report) => pane.programs.apply(report),
+                OscHit::Reset => pane.programs.clear(),
+                OscHit::Prompt => {
+                    pane.shell_command = None;
+                    pane.programs.prompt();
+                }
+                OscHit::Shim {
+                    kind: ShimKind::Shell,
+                    start,
+                    ref payload,
+                } => {
+                    if pane.programs.current().is_none() && (!start || pane.shell_command.is_some())
+                    {
+                        self.hub.foreground_ended(
+                            &self.identity.workspace_id,
+                            &self.identity.tmux_window_name,
+                        );
+                    }
+                    pane.shell_command = start
+                        .then(|| extract_command_name(payload))
+                        .filter(|command| !command.is_empty() && !is_tmux_index(command));
+                    if start {
+                        pane.programs.clear();
+                    } else {
+                        pane.programs.prompt();
+                    }
+                    self.hub.apply(&self.identity, hit);
+                }
+                // The host applies its own reattach hint before forwarding it to the
+                // client. An attached-stream fallback may also see the forwarded bytes.
+                OscHit::Shim {
+                    kind: ShimKind::Reattach,
+                    ..
+                } => continue,
+                title => {
+                    self.hub.apply(&self.identity, title);
+                    continue;
+                }
+            }
+            self.hub.apply(
+                &self.identity,
+                OscHit::ProgramProjection(pane.programs.current()),
+            );
+        }
+    }
+
+    pub fn restore_native_title(&self, raw: &str) {
+        let panes = self
+            .hub
+            .inner
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if panes
+            .get(&self.identity.key())
+            .is_some_and(|pane| Arc::ptr_eq(&pane.owner, &self.owner))
+            && self
+                .hub
+                .lookup(&self.identity.workspace_id, &self.identity.tmux_window_name)
+                .is_none_or(|row| row.osc_title.is_none() && row.session_title.is_none())
+        {
+            self.hub
+                .apply(&self.identity, OscHit::WindowTitle(raw.to_owned()));
+        }
+    }
+
+    pub fn reset_decoder(&mut self) {
+        self.scanner = OscScanner::default();
+    }
+
+    pub fn set_session_id(&mut self, session_id: String) {
+        self.identity.session_id = session_id;
+    }
+
+    /// Late notifications from a replaced observer must not retire a new pane.
+    pub fn retire(&self) {
+        let key = self.identity.key();
+        let mut panes = self
+            .hub
+            .inner
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if panes
+            .get(&key)
+            .is_some_and(|pane| Arc::ptr_eq(&self.owner, &pane.owner))
+        {
+            panes.remove(&key);
+            self.hub.remove_record(&key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +250,10 @@ enum ShimKind {
 
 #[derive(Debug)]
 enum OscHit {
+    Program(ProgramReport),
+    ProgramProjection(Option<TerminalProgramStatus>),
+    Reset,
+    Prompt,
     WindowTitle(String),
     Shim {
         kind: ShimKind,
@@ -95,16 +267,17 @@ pub fn title_hub() -> TitleHub {
 }
 
 impl TitleHub {
-    fn start(path: PathBuf) -> Self {
+    pub(super) fn start(path: PathBuf) -> Self {
         let (events, _) = broadcast::channel(64);
         let records = load_records(&path);
         let inner = Arc::new(HubInner {
             records: Mutex::new(records),
-            scanners: Mutex::new(HashMap::new()),
+            panes: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             started: Mutex::new(false),
             wake: Condvar::new(),
             events,
+            status_events: broadcast::channel(256).0,
             path,
         });
         Self { inner }
@@ -132,6 +305,31 @@ impl TitleHub {
         self.inner.events.subscribe()
     }
 
+    /// Status sends hold the same lock. The receiver starts exactly after the
+    /// snapshot, including when rebuilding after a lagged broadcast receiver.
+    fn foreground_ended(&self, workspace: &str, window: &str) {
+        if !workspace.is_empty() && !window.is_empty() {
+            let _ = self
+                .inner
+                .status_events
+                .send(TerminalStatusEvent::ForegroundEnded {
+                    pane: format!("{workspace}:{window}"),
+                    at: chrono::Utc::now(),
+                });
+        }
+    }
+
+    pub(super) fn status_feed(
+        &self,
+    ) -> (
+        Vec<TerminalTitleUpdate>,
+        broadcast::Receiver<TerminalStatusEvent>,
+    ) {
+        let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = self.inner.status_events.subscribe();
+        (records.values().cloned().collect(), rx)
+    }
+
     pub fn list(&self) -> Vec<TerminalTitleUpdate> {
         let guard = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().cloned().collect()
@@ -143,22 +341,33 @@ impl TitleHub {
             return;
         }
         let key = format!("{workspace_id}\0{window_name}");
-        {
-            let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-            if records.remove(&key).is_none() {
-                return;
-            }
+        let mut panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        panes.remove(&key);
+        self.remove_record(&key);
+    }
+
+    fn remove_record(&self, key: &str) {
+        let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut previous) = records.remove(key) else {
+            return;
+        };
+        previous.osc_title = None;
+        previous.dynamic_title = None;
+        previous.session_title = None;
+        if previous.program_status.take().is_some() {
+            let _ = self
+                .inner
+                .status_events
+                .send(TerminalStatusEvent::Program(previous.clone()));
         }
-        self.inner
-            .scanners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        self.foreground_ended(&previous.workspace_id, &previous.tmux_window_name);
+        let _ = self.inner.events.send(previous);
+        drop(records);
         self.inner
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .remove(key);
         persist_records(&self.inner);
     }
 
@@ -171,36 +380,99 @@ impl TitleHub {
         guard.get(&key).cloned()
     }
 
-    pub fn begin_stream(&self, identity: &TitleIdentity) {
-        let mut scanners = self
-            .inner
-            .scanners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        scanners.insert(identity.key(), OscScanner::default());
+    pub fn begin_stream(&self, identity: TitleIdentity, pane_id: &str) -> TitleStream {
+        let mut panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let key = identity.key();
+        let owner = Arc::new(());
+        if panes.get(&key).is_some_and(|pane| pane.pane_id != pane_id) {
+            panes.remove(&key);
+            self.remove_record(&key);
+        }
+        let pane = panes.entry(key).or_insert_with(|| ObservedPane {
+            pane_id: pane_id.to_owned(),
+            owner: owner.clone(),
+            programs: ProgramRecords::default(),
+            shell_command: None,
+            cursor_screen: Default::default(),
+        });
+        pane.owner = owner.clone();
+        TitleStream {
+            hub: self.clone(),
+            identity,
+            owner,
+            scanner: OscScanner::default(),
+            cursor_screen: pane.cursor_screen.clone(),
+        }
     }
 
-    pub fn observe_bytes(&self, identity: &TitleIdentity, data: &[u8]) {
-        if data.is_empty() || identity.workspace_id.is_empty() {
-            return;
+    /// Replace any previous tool watch for this logical pane. Only the shell's
+    /// observed launcher may vouch for Cursor (the tmux process may be a PTY proxy).
+    pub(super) fn cursor_screen_watch(
+        &self,
+        workspace: &str,
+        window: &str,
+        arm: bool,
+    ) -> Option<(String, watch::Receiver<()>)> {
+        let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let pane = panes.get(&format!("{workspace}\0{window}"))?;
+        let mut slot = pane.cursor_screen.lock();
+        slot.take();
+        if !arm || pane.programs.current().is_some() {
+            return None;
         }
-        let hits = {
-            let mut scanners = self
-                .inner
-                .scanners
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let scanner = scanners.entry(identity.key()).or_default();
-            scanner.push(data)
+        let command = std::path::Path::new(pane.shell_command.as_deref()?)
+            .file_name()?
+            .to_str()?;
+        if !matches!(command, "cursor-agent" | "agent") {
+            return None;
+        }
+        let (tx, rx) = watch::channel(());
+        *slot = Some(tx);
+        Some((pane.pane_id.clone(), rx))
+    }
+
+    /// Restore the same command to the host snapshot and to the attached terminal.
+    /// Only a real preexec from this physical pane outranks a foreground-process probe.
+    pub(super) fn reattach_title(
+        &self,
+        identity: &TitleIdentity,
+        pane_id: &str,
+        start: bool,
+        fallback: &str,
+    ) -> Option<Vec<u8>> {
+        let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let pane = panes.get(&identity.key())?;
+        if pane.pane_id != pane_id {
+            return None;
+        }
+        let (start, payload) = match pane.shell_command.as_deref() {
+            Some(command) => (true, command),
+            None => (start, fallback),
         };
-        for hit in hits {
-            self.apply(identity, hit);
+        if payload.is_empty()
+            || payload.chars().any(char::is_control)
+            || (start && is_tmux_index(payload))
+        {
+            return None;
         }
+        self.apply(
+            identity,
+            OscHit::Shim {
+                kind: ShimKind::Reattach,
+                start,
+                payload: payload.to_owned(),
+            },
+        );
+        let kind = if start { "CMD_START" } else { "CMD_END" };
+        Some(format!("\x1b]9998;{kind}:{payload}\x07").into_bytes())
     }
 
     fn apply(&self, identity: &TitleIdentity, hit: OscHit) {
         let key = identity.key();
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(hit, OscHit::ProgramProjection(None)) && !records.contains_key(&key) {
+            return;
+        }
         let current = records.get(&key).cloned().unwrap_or(TerminalTitleUpdate {
             workspace_id: identity.workspace_id.clone(),
             tmux_window_name: identity.tmux_window_name.clone(),
@@ -209,16 +481,28 @@ impl TitleHub {
             osc_title: None,
             dynamic_title: None,
             session_title: None,
+            program_status: None,
         });
+        let current_status = current.program_status.clone();
         let next = reduce_title(current, identity, hit);
         if records.get(&key) == Some(&next) {
             return;
         }
+        let status_changed = current_status != next.program_status;
         records.insert(key.clone(), next.clone());
+        if status_changed {
+            // State edges drive occupancy and must not pass through title debounce.
+            let _ = self
+                .inner
+                .status_events
+                .send(TerminalStatusEvent::Program(next.clone()));
+            let _ = self.inner.events.send(next);
+            return;
+        }
         drop(records);
 
         let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.insert(key, (next, Instant::now() + DEBOUNCE));
+        pending.insert(key, Instant::now() + DEBOUNCE);
         drop(pending);
         self.ensure_debounce_thread();
         self.inner.wake.notify_one();
@@ -242,6 +526,8 @@ fn reduce_title(
     }
 
     match hit {
+        OscHit::ProgramProjection(value) => current.program_status = value,
+        OscHit::Program(_) | OscHit::Reset | OscHit::Prompt => {}
         OscHit::WindowTitle(raw) => {
             let cleaned = sanitize_title(&raw);
             if cleaned.is_empty() {
@@ -258,7 +544,10 @@ fn reduce_title(
             payload,
         } => {
             if start {
-                let command = extract_command_name(&payload);
+                let command = match kind {
+                    ShimKind::Shell => extract_command_name(&payload),
+                    ShimKind::Reattach => payload,
+                };
                 let allow = match kind {
                     ShimKind::Shell => true,
                     ShimKind::Reattach => {
@@ -302,7 +591,7 @@ fn debounce_loop(inner: Arc<HubInner>) {
             pending = inner.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
             continue;
         }
-        let next_deadline = pending.values().map(|(_, deadline)| *deadline).min();
+        let next_deadline = pending.values().copied().min();
         let Some(deadline) = next_deadline else {
             continue;
         };
@@ -320,18 +609,20 @@ fn debounce_loop(inner: Arc<HubInner>) {
         let now = Instant::now();
         let due: Vec<String> = pending
             .iter()
-            .filter(|(_, (_, deadline))| *deadline <= now)
+            .filter(|(_, deadline)| **deadline <= now)
             .map(|(key, _)| key.clone())
             .collect();
-        let batch: Vec<TerminalTitleUpdate> = due
-            .into_iter()
-            .filter_map(|key| pending.remove(&key).map(|(update, _)| update))
-            .collect();
+        for key in &due {
+            pending.remove(key);
+        }
         drop(pending);
-        if !batch.is_empty() {
+        if !due.is_empty() {
             persist_records(&inner);
-            for update in batch {
-                let _ = inner.events.send(update);
+            let records = inner.records.lock().unwrap_or_else(|e| e.into_inner());
+            for key in due {
+                if let Some(latest) = records.get(&key) {
+                    let _ = inner.events.send(latest.clone());
+                }
             }
         }
         pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -359,7 +650,8 @@ fn load_records(path: &PathBuf) -> HashMap<String, TerminalTitleUpdate> {
     };
     file.titles
         .into_iter()
-        .map(|title| {
+        .map(|mut title| {
+            title.program_status = None;
             let key = TitleIdentity {
                 workspace_id: title.workspace_id.clone(),
                 tmux_window_name: title.tmux_window_name.clone(),
@@ -376,7 +668,16 @@ fn persist_records(inner: &HubInner) {
     let records = inner.records.lock().unwrap_or_else(|e| e.into_inner());
     let file = TitleFile {
         version: 1,
-        titles: records.values().cloned().collect(),
+        // Reconnecting clients reuse live pane records. A restarted host cannot
+        // vouch for the occupancy of a former tmux process.
+        titles: records
+            .values()
+            .cloned()
+            .map(|mut title| {
+                title.program_status = None;
+                title
+            })
+            .collect(),
     };
     drop(records);
     let Ok(bytes) = serde_json::to_vec_pretty(&file) else {
@@ -399,6 +700,7 @@ struct OscScanner {
     code: u32,
     digits: u8,
     body: Vec<u8>,
+    overflow: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -409,6 +711,9 @@ enum Scan {
     Code,
     Body,
     BodyEsc,
+    // Opaque APC, DCS, PM and SOS payloads end at ST or cancellation.
+    ControlString,
+    ControlStringEsc,
 }
 
 impl OscScanner {
@@ -427,7 +732,13 @@ impl OscScanner {
                         self.code = 0;
                         self.digits = 0;
                         self.body.clear();
+                        self.overflow = false;
+                    } else if matches!(byte, b'P' | b'_' | b'^' | b'X') {
+                        self.state = Scan::ControlString;
                     } else {
+                        if byte == b'c' {
+                            hits.push(OscHit::Reset);
+                        }
                         self.state = Scan::Ground;
                     }
                 }
@@ -448,17 +759,38 @@ impl OscScanner {
                     }
                 }
                 Scan::Body => {
-                    if byte == 0x07 {
-                        self.finish(&mut hits);
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.reset();
+                    } else if byte == 0x07 {
+                        self.finish(&mut hits, 1);
                     } else if byte == 0x1b {
                         self.state = Scan::BodyEsc;
-                    } else if self.body.len() < MAX_OSC_BODY {
-                        self.body.push(byte);
+                    } else {
+                        let limit = if self.code == 7501 {
+                            4096 - 8
+                        } else {
+                            MAX_OSC_BODY
+                        };
+                        if self.body.len() < limit {
+                            self.body.push(byte);
+                        } else {
+                            self.overflow = true;
+                        }
                     }
                 }
+                Scan::ControlString => match byte {
+                    0x1b => self.state = Scan::ControlStringEsc,
+                    0x18 | 0x1a => self.reset(),
+                    _ => {}
+                },
+                Scan::ControlStringEsc => match byte {
+                    b'\\' | 0x18 | 0x1a => self.reset(),
+                    0x1b => {}
+                    _ => self.state = Scan::ControlString,
+                },
                 Scan::BodyEsc => {
                     if byte == b'\\' {
-                        self.finish(&mut hits);
+                        self.finish(&mut hits, 2);
                     } else {
                         self.reset();
                     }
@@ -468,8 +800,16 @@ impl OscScanner {
         hits
     }
 
-    fn finish(&mut self, hits: &mut Vec<OscHit>) {
+    fn finish(&mut self, hits: &mut Vec<OscHit>, terminator_len: usize) {
         let code = self.code;
+        if code == 7501
+            && (self.overflow
+                || 3 + self.digits as usize + self.body.len() + terminator_len > 4096
+                || !self.body.is_ascii())
+        {
+            self.reset();
+            return;
+        }
         let body = String::from_utf8_lossy(&self.body).to_string();
         self.reset();
         if let Some(hit) = decode_osc(code, &body) {
@@ -487,14 +827,9 @@ impl OscScanner {
 
 fn decode_osc(code: u32, body: &str) -> Option<OscHit> {
     match code {
-        0 | 2 => {
-            let title = if let Some((_, rest)) = body.split_once(';') {
-                rest
-            } else {
-                body
-            };
-            Some(OscHit::WindowTitle(title.to_string()))
-        }
+        0 | 2 => Some(OscHit::WindowTitle(body.to_owned())),
+        7501 => ProgramReport::parse(body).map(OscHit::Program),
+        133 if body.split(';').next() == Some("A") => Some(OscHit::Prompt),
         9998 | 9999 => {
             let (kind_name, payload) = body.split_once(':')?;
             let start = match kind_name {
@@ -565,6 +900,9 @@ fn extract_stable_topic(osc: &str) -> Option<String> {
             .map(str::trim)
             .filter(|part| !part.is_empty())
             .collect();
+        if parts.first() == Some(&"π") && parts.len() >= 3 {
+            return Some(parts[1..parts.len() - 1].join(" - "));
+        }
         while parts.last().is_some_and(|part| is_realtime_segment(part)) {
             parts.pop();
         }
@@ -621,7 +959,7 @@ fn is_turn_timer(value: &str) -> bool {
 
 fn is_noisy_shell_title(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.is_empty() || is_tmux_index(trimmed) {
+    if trimmed.is_empty() {
         return true;
     }
     if trimmed.split_whitespace().count() == 1
@@ -696,20 +1034,18 @@ fn is_dynamic_downgrade(existing: Option<&str>, next: &str) -> bool {
 }
 
 fn extract_command_name(full: &str) -> String {
-    let mut parts = full.split_whitespace();
-    let prefixes = ["sudo", "command", "env"];
-    let mut token = parts.next().unwrap_or("");
-    while prefixes.contains(&token) {
-        token = parts.next().unwrap_or("");
-    }
-    if token.contains('=') && !token.starts_with('=') && !token.ends_with('=') {
-        if let Some(next) = parts.next() {
-            token = next;
-        }
-    }
-    if token.is_empty() {
-        return full.trim().to_string();
-    }
+    // Shell preexec supplies the entire invocation, including quoted environment
+    // values. Tokenize without expanding variables or executing substitutions.
+    let words = shell_words::split(full).unwrap_or_else(|_| {
+        // An OSC truncated inside a long quoted argument can still name its launcher.
+        full.split_whitespace().take(1).map(str::to_owned).collect()
+    });
+    let mut parts = words.iter().map(String::as_str);
+    let Some(token) =
+        parts.find(|word| !matches!(*word, "sudo" | "command" | "env") && !is_env_assignment(word))
+    else {
+        return String::new();
+    };
     const MULTI: &[&str] = &[
         "cargo", "npm", "yarn", "pnpm", "bun", "docker", "git", "kubectl", "go", "just", "make",
         "python", "ruby", "node",
@@ -720,6 +1056,16 @@ fn extract_command_name(full: &str) -> String {
         }
     }
     token.to_string()
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+    })
 }
 
 fn shorten_path(full: &str) -> String {
@@ -738,6 +1084,64 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    fn next_report(events: &mut broadcast::Receiver<TerminalStatusEvent>) -> TerminalTitleUpdate {
+        match events.try_recv().unwrap() {
+            TerminalStatusEvent::Program(row) => row,
+            other => panic!("expected program update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cursor_screen_follows_only_the_physical_foreground_and_expires_on_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let mut cursor = hub.begin_stream(identity(), "%6");
+        let mut other = hub.begin_stream(
+            TitleIdentity {
+                tmux_window_name: "4".into(),
+                ..identity()
+            },
+            "%7",
+        );
+        cursor.observe(b"\x1b]0;Cursor Agent\x07");
+        assert!(hub.cursor_screen_watch("ws", "3", true).is_none());
+        cursor.observe(b"\x1b]9999;CMD_START:/bin/cursor-agent\x07");
+        let (physical, mut wake) = hub.cursor_screen_watch("ws", "3", true).unwrap();
+        assert_eq!(physical, "%6");
+        other.observe(b"printed options");
+        assert!(!wake.has_changed().unwrap());
+        cursor.observe(b"redraw");
+        assert!(wake.has_changed().unwrap());
+        wake.borrow_and_update();
+        let mut reattached = hub.begin_stream(identity(), "%6");
+        reattached.observe(b"more");
+        assert!(wake.has_changed().unwrap());
+        reattached.observe(b"\x1b]9999;CMD_END:/work\x07");
+        assert!(wake.has_changed().is_err());
+        assert!(hub.cursor_screen_watch("ws", "3", true).is_none());
+        reattached.observe(b"\x1b]9999;CMD_START:cursor-agent\x07");
+        let (_, wake) = hub.cursor_screen_watch("ws", "3", true).unwrap();
+        hub.begin_stream(identity(), "%8");
+        assert!(wake.has_changed().is_err());
+    }
+
+    #[test]
+    fn foreground_exit_for_hook_only_turns_requires_an_actual_shell_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let (_, mut updates) = hub.status_feed();
+        let mut stream = hub.begin_stream(identity(), "%6");
+        stream.observe(b"\x1b]9999;CMD_START:kilo\x07");
+        let mut resumed = hub.begin_stream(identity(), "%6");
+        hub.reattach_title(&identity(), "%6", true, "node");
+        stream.observe(b"\x1b]9999;CMD_END:/stale\x07");
+        assert!(updates.try_recv().is_err());
+        resumed.observe(b"\x1b]9999;CMD_END:/project\x07");
+        assert!(
+            matches!(updates.try_recv(), Ok(TerminalStatusEvent::ForegroundEnded{pane,..}) if pane == "ws:3")
+        );
+    }
 
     #[test]
     fn forget_drops_a_destroyed_window_title() {
@@ -801,6 +1205,99 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_program_and_title_stream_has_immediate_edges_and_replay() {
+        use super::super::ProgramState;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let (_, mut events) = hub.status_feed();
+        let mut stream = hub.begin_stream(identity(), "%1");
+        stream.observe(b"\x1b]7501;?\x07\x1b]2;My topic\x1b\\\x1b]7501;state=work");
+        stream.observe(b"ing:app=pi\x1b");
+        assert!(events.try_recv().is_err());
+        stream.observe(b"\\\x1b]7501;state=blocked:app=pi:kind=permission\x07");
+        stream.observe(b"\x1b]7501;state=done:app=pi\x07");
+        for state in [
+            ProgramState::Working,
+            ProgramState::Blocked,
+            ProgramState::Done,
+        ] {
+            let update = next_report(&mut events);
+            assert_eq!(update.program_status.unwrap().state, state);
+            assert_eq!(update.osc_title.as_deref(), Some("My topic"));
+        }
+        stream.observe(b"\x1b]9999;CMD_END:/home/test\x07\x1b]133;A\x07");
+        let mut resumed = hub.begin_stream(identity(), "%1");
+        hub.reattach_title(&identity(), "%1", true, "python");
+        // An old observer cannot reinterpret fragments or clobber the replacement.
+        stream.observe(b"\x1bc");
+        stream.retire();
+        assert_eq!(
+            hub.lookup("ws", "3").unwrap().program_status.unwrap().state,
+            ProgramState::Done
+        );
+        resumed.observe(b"\x1b]9999;CMD_START:git status\x07");
+        assert_eq!(next_report(&mut events).program_status, None);
+        resumed.observe(b"\x1b]7501;state=blocked:app=second\x07\x1b]133;A\x07");
+        assert_eq!(
+            next_report(&mut events).program_status.unwrap().state,
+            ProgramState::Blocked
+        );
+        assert_eq!(next_report(&mut events).program_status, None);
+        resumed.observe(b"\x1b]7501;state=error:app=second\x07\x1bc");
+        assert_eq!(
+            next_report(&mut events).program_status.unwrap().state,
+            ProgramState::Error
+        );
+        assert_eq!(next_report(&mut events).program_status, None);
+        resumed.observe(b"\x1b]7501;state=working:app=second\x07");
+        let _replacement = hub.begin_stream(identity(), "%2");
+        assert!(hub.lookup("ws", "3").is_none());
+        resumed.observe(b"\x1b]7501;state=done:app=second\x07");
+        assert!(hub.lookup("ws", "3").is_none());
+    }
+
+    #[test]
+    fn oversized_report_is_discarded_without_truncating_or_losing_next_title() {
+        let mut scanner = OscScanner::default();
+        for (terminator, limit) in [("\x07", 4088), ("\x1b\\", 4087)] {
+            let mut body = String::from("state=working:future=");
+            body.push_str(&"A".repeat(limit - body.len()));
+            assert!(matches!(
+                scanner
+                    .push(format!("\x1b]7501;{body}{terminator}").as_bytes())
+                    .as_slice(),
+                [OscHit::Program(_)]
+            ));
+            assert!(
+                matches!(scanner.push(format!("\x1b]7501;{body}x{terminator}\x1b]0;Next\x07").as_bytes()).as_slice(), [OscHit::WindowTitle(title)] if title == "Next")
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_and_cancelled_controls_cannot_change_the_pane_report() {
+        let mut scanner = OscScanner::default();
+        for kind in ['P', '_', 'X', '^'] {
+            let wrapped = format!("\x1b{kind}payload\x1b]7501;state=done\x07\x1bc\x1b\\");
+            assert!(scanner.push(wrapped.as_bytes()).is_empty());
+        }
+        assert!(scanner
+            .push(b"\x1b]7501;state=working\x18:app=pi\x07")
+            .is_empty());
+        assert!(matches!(
+            scanner.push(b"\x1b]7501;state=done\x07").as_slice(),
+            [OscHit::Program(_)]
+        ));
+    }
+    #[test]
+    fn pi_named_session_title_excludes_brand_and_cwd() {
+        assert_eq!(
+            extract_stable_topic("π - OSC - replay check - myrepo").as_deref(),
+            Some("OSC - replay check")
+        );
+    }
+
+    #[test]
     fn grok_topic_survives_activity_osc() {
         let mut current = TerminalTitleUpdate {
             workspace_id: "ws".into(),
@@ -810,6 +1307,7 @@ mod tests {
             osc_title: None,
             dynamic_title: None,
             session_title: None,
+            program_status: None,
         };
         current = reduce_title(
             current,
@@ -842,6 +1340,7 @@ mod tests {
                 osc_title: None,
                 dynamic_title: None,
                 session_title: None,
+                program_status: None,
             },
             &identity(),
             OscHit::WindowTitle("debugging auth".into()),
@@ -883,6 +1382,7 @@ mod tests {
                 osc_title: None,
                 dynamic_title: None,
                 session_title: None,
+                program_status: None,
             },
             &identity(),
             OscHit::Shim {
@@ -966,5 +1466,58 @@ mod tests {
             "git status"
         );
         assert_eq!(shorten_path("/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn quoted_environment_assignments_are_not_a_launcher() {
+        assert_eq!(
+            extract_command_name(
+                r#"env A= OPENCODE_CONFIG_CONTENT='{"permission": {"bash": "ask"}}' opencode -m example"#
+            ),
+            "opencode"
+        );
+        assert_eq!(extract_command_name("ONLY='a b'"), "");
+    }
+
+    #[test]
+    fn reattach_replays_the_shell_launcher_and_preserves_the_native_topic_for_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let id = identity();
+        let mut stream = hub.begin_stream(id.clone(), "%1");
+        for (launcher, runtime) in [("gemini", "node"), ("hermes", "python3")] {
+            stream.observe(
+                format!("\x1b]9999;CMD_START:{launcher} --help\x07\x1b]2;Review; notes\x07")
+                    .as_bytes(),
+            );
+            let hint = hub.reattach_title(&id, "%1", true, runtime).unwrap();
+            assert_eq!(
+                hint,
+                format!("\x1b]9998;CMD_START:{launcher}\x07").as_bytes()
+            );
+            let record = hub.lookup("ws", "3").unwrap();
+            assert_eq!(record.dynamic_title.as_deref(), Some(launcher));
+            assert_eq!(record.osc_title.as_deref(), Some("Review; notes"));
+            assert_eq!(record.session_title, record.osc_title);
+        }
+        stream.observe(b"\x1b]0;3\x07");
+        assert_eq!(
+            hub.lookup("ws", "3").unwrap().session_title.as_deref(),
+            Some("3")
+        );
+        stream.observe(b"\x1b]9999;CMD_END:/tmp\x07");
+        assert_eq!(
+            hub.reattach_title(&id, "%1", false, "/tmp").unwrap(),
+            b"\x1b]9998;CMD_END:/tmp\x07"
+        );
+        assert_eq!(hub.lookup("ws", "3").unwrap().osc_title, None);
+        stream.observe(b"\x1b]9999;CMD_START:cursor-agent\x07");
+        let _replacement = hub.begin_stream(id.clone(), "%2");
+        assert!(hub.reattach_title(&id, "%1", true, "node").is_none());
+        assert!(hub.reattach_title(&id, "%2", true, "3").is_none());
+        assert_eq!(
+            hub.reattach_title(&id, "%2", true, "vim").unwrap(),
+            b"\x1b]9998;CMD_START:vim\x07"
+        );
     }
 }

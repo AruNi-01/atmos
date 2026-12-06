@@ -1,5 +1,6 @@
 "use client";
 
+import { mergeBuiltinTerminalTitleAgents } from "../lib/builtin-terminal-title-agents";
 import { useCallback, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -20,6 +21,7 @@ import {
   shortenPath,
 } from "@atmos/shared/terminal";
 import type { TerminalPaneAgent } from "@/features/terminal/types/index";
+import { useTerminalProgramStatuses } from "../store/terminal-program-status-store";
 import { useContestedCliOwners } from "./use-contested-cli-owners";
 
 /** Where OSC title updates should be persisted (center terminal pane vs canvas pin). */
@@ -39,6 +41,7 @@ export type TerminalToolbarStoreWrite =
  * and emit onTitleChange / onOscTitleChange that persist display state like {@link TerminalGrid}.
  */
 export function useTerminalToolbarTitle(options: {
+  stablePaneId: string;
   baseTitle: string;
   configuredAgents: TerminalPaneAgent[];
   pinnedAgent?: TerminalPaneAgent;
@@ -60,6 +63,10 @@ export function useTerminalToolbarTitle(options: {
     keepAgentName,
     keepCwd,
   } = options;
+  const reportedApp = useTerminalProgramStatuses((statuses) => {
+    const program = statuses.get(options.stablePaneId);
+    return program ? (program.app ?? null) : undefined;
+  });
   const contestedOwners = useContestedCliOwners();
 
   const storeLive = useTerminalStore(
@@ -187,8 +194,9 @@ export function useTerminalToolbarTitle(options: {
     const auto = getTerminalDisplayMeta({
       baseTitle,
       dynamicTitle: mergedDynamic,
-      configuredAgents,
+      configuredAgents: mergeBuiltinTerminalTitleAgents(configuredAgents),
       agent: mergedAgent,
+      reportedApp,
       contestedOwners,
       oscTitle: mergedNativeOsc,
       suppressOscTitle: hasCustom,
@@ -229,6 +237,7 @@ export function useTerminalToolbarTitle(options: {
     baseTitle,
     configuredAgents,
     pinnedAgent,
+    reportedApp,
     storeLive.agent,
     storeLive.dynamicTitle,
     storeLive.oscTitle,

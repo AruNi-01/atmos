@@ -171,6 +171,16 @@ impl TmuxEngine {
         self.create_session_internal(session_name, cwd, shell_command, env_vars)
     }
 
+    fn append_pane_command(args: &mut Vec<String>, command: Option<&[String]>) {
+        #[cfg(unix)]
+        if let Some(bridge) = super::program_status::pane_command_prefix() {
+            args.extend(bridge);
+        }
+        if let Some(command) = command {
+            args.extend_from_slice(command);
+        }
+    }
+
     /// Internal function to create tmux session
     fn create_session_internal(
         &self,
@@ -210,15 +220,7 @@ impl TmuxEngine {
             }
         }
 
-        if let Some(cmd) = shell_command {
-            for part in cmd {
-                args.push(part.clone());
-            }
-            debug!(
-                "Tmux new-session with shim-injected shell for window 1: {:?}",
-                cmd
-            );
-        }
+        Self::append_pane_command(&mut args, shell_command);
 
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         self.run_tmux(&args_refs)?;
@@ -330,11 +332,7 @@ impl TmuxEngine {
                 session_args.push("-c".to_string());
                 session_args.push(dir.to_string());
             }
-            if let Some(cmd) = shell_command {
-                for part in cmd {
-                    session_args.push(part.clone());
-                }
-            }
+            Self::append_pane_command(&mut session_args, shell_command);
             let session_args_refs: Vec<&str> = session_args.iter().map(|s| s.as_str()).collect();
             self.run_tmux(&session_args_refs)?;
             self.ensure_standard_config();
@@ -368,12 +366,7 @@ impl TmuxEngine {
                     .collect::<Vec<_>>()
             );
         }
-        if let Some(cmd) = shell_command {
-            for part in cmd {
-                args.push(part.clone());
-            }
-            debug!("Tmux new-window with shim-injected shell: {:?}", cmd);
-        }
+        Self::append_pane_command(&mut args, shell_command);
 
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let output = self.run_tmux(&args_refs)?;

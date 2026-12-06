@@ -1,3 +1,4 @@
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
 import { create } from "zustand";
 import { nextActiveTerminalEntryId } from "@/features/terminal/terminal-selection";
 
@@ -9,6 +10,7 @@ export type MobileTerminalEntry = {
   tmuxWindowIndex?: number;
   sessionId?: string;
   agentLabel?: string;
+  programStatus?: TerminalProgramStatus;
   dynamicTitle?: string;
   /** Native OSC 0/2 title; transient display-only (APP-047). */
   oscTitle?: string;

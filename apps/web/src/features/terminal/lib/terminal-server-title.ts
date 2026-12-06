@@ -3,10 +3,17 @@ import { useWebSocketStore } from "@/features/connection/hooks/use-websocket";
 import {
   readCachedDynamicTitle,
   readCachedOscTitle,
-  writeCachedDynamicTitle,
-  writeCachedOscTitle,
+  writeCachedServerTitles,
 } from "@/features/terminal/lib/terminal-dynamic-title-cache";
-import { mergeServerTerminalTitle } from "@/features/terminal/store/terminal-store-helpers";
+import {
+  setTerminalProgramStatus,
+  useTerminalProgramStatuses,
+} from "@/features/terminal/store/terminal-program-status-store";
+import {
+  mergeServerTerminalTitle,
+  titlesFromServerSnapshot,
+  stableAgentPaneId,
+} from "@/features/terminal/store/terminal-store-helpers";
 import { useTerminalStore } from "@/features/terminal/store/use-terminal-store";
 
 function windowMatches(paneWindow: string, serverWindow: string): boolean {
@@ -51,27 +58,34 @@ export function applyServerTerminalTitle(update: TerminalTitleUpdatedNotificatio
   const windowName = update.tmux_window_name?.trim() ?? "";
   if (!workspaceId || !windowName) return;
 
+  const fullSnapshot =
+    update.dynamic_title !== undefined &&
+    update.osc_title !== undefined &&
+    update.session_title !== undefined;
+  const snapshot = fullSnapshot ? titlesFromServerSnapshot(update) : undefined;
   const cachedPrevious = {
     dynamicTitle: readCachedDynamicTitle(workspaceId, windowName),
     oscTitle: readCachedOscTitle(workspaceId, windowName),
   };
-  const livePanes = matchingPaneTitles(useTerminalStore.getState().workspacePanes, update);
-  // Prefer a pane that still has the previous command. The cache may already
-  // show the new path from an earlier partial write, and merging against that
-  // would keep the old OSC topic.
-  const cacheBase =
-    livePanes.find((pane) => {
-      const next = mergeServerTerminalTitle(pane, update);
-      return Boolean(pane.oscTitle) && !next.oscTitle;
-    }) ??
+  const livePanes = snapshot
+    ? []
+    : matchingPaneTitles(useTerminalStore.getState().workspacePanes, update);
+  // A sparse legacy update may arrive while only the cache knows the new command.
+  const legacyBase =
+    livePanes.find((pane) => pane.oscTitle && !mergeServerTerminalTitle(pane, update).oscTitle) ??
     livePanes[0] ??
     cachedPrevious;
-  const cached = mergeServerTerminalTitle(cacheBase, update);
-  // A dynamic-title switch with no session topic clears the cached OSC.
-  // A replay that does not change the dynamic title must not wipe a topic
-  // the PTY still has — that made Observer show "Terminal".
-  if (cached.dynamicTitle) writeCachedDynamicTitle(workspaceId, windowName, cached.dynamicTitle);
-  writeCachedOscTitle(workspaceId, windowName, cached.oscTitle);
+  const cached = snapshot ?? mergeServerTerminalTitle(legacyBase, update);
+  if (update.program_status !== undefined) {
+    setTerminalProgramStatus(
+      stableAgentPaneId(workspaceId, windowName),
+      update.program_status && {
+        ...update.program_status,
+        oscTitle: cached.oscTitle,
+      },
+    );
+  }
+  writeCachedServerTitles(workspaceId, windowName, cached, fullSnapshot);
 
   useTerminalStore.setState((state) => {
     let changed = false;
@@ -84,7 +98,7 @@ export function applyServerTerminalTitle(update: TerminalTitleUpdatedNotificatio
         if (pane.workspaceId !== workspaceId) continue;
         const paneWindow = pane.tmuxWindowName || pane.label || "";
         if (!windowMatches(paneWindow, windowName)) continue;
-        const next = mergeServerTerminalTitle(pane, update);
+        const next = snapshot ?? mergeServerTerminalTitle(pane, update);
         if (pane.dynamicTitle === next.dynamicTitle && pane.oscTitle === next.oscTitle) continue;
         nextPanes[paneId] = {
           ...pane,
@@ -105,6 +119,11 @@ let unsubscribe: (() => void) | null = null;
 
 export function initServerTerminalTitles() {
   if (unsubscribe) return;
+  useWebSocketStore.subscribe((next, previous) => {
+    if (previous.connectionState === "connected" && next.connectionState !== "connected") {
+      useTerminalProgramStatuses.setState(new Map(), true);
+    }
+  });
   unsubscribe = useWebSocketStore.getState().onEvent("terminal_title_updated", (payload) => {
     applyServerTerminalTitle(payload);
   });
