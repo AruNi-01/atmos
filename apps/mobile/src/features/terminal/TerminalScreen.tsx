@@ -106,7 +106,7 @@ export function TerminalScreen({
   }, [entries]);
 
   const activeEntry = resolveActiveTerminalEntry(ensuredEntries, activeEntryId);
-  const configuredAgents = useTerminalLaunchAgents(Boolean(activeEntry?.programStatus?.app));
+  const configuredAgents = useTerminalLaunchAgents(Boolean(activeEntry?.programStatus));
   const activeEntryIdForTitle = activeEntry?.id;
   const activeSessionId = activeEntry ? (activeEntry.sessionId ?? activeEntry.id) : null;
   const activeDisplayMeta = activeEntry
@@ -115,7 +115,7 @@ export function TerminalScreen({
         reportedApp: activeEntry.programStatus
           ? (activeEntry.programStatus.app ?? null)
           : undefined,
-        configuredAgents: activeEntry.programStatus?.app ? configuredAgents : undefined,
+        configuredAgents: activeEntry.programStatus ? configuredAgents : undefined,
         contestedOwners,
         dynamicTitle: activeEntry.dynamicTitle,
         oscTitle: activeEntry.oscTitle,
@@ -124,9 +124,7 @@ export function TerminalScreen({
     : null;
   const pendingHook = usePaneHookPermission(
     workspaceId,
-    activeEntry?.programStatus && activeEntry.tmuxWindowName
-      ? `${workspaceId}:${activeEntry.tmuxWindowName}`
-      : null,
+    activeEntry?.tmuxWindowName ? `${workspaceId}:${activeEntry.tmuxWindowName}` : null,
   );
   const statusLabel = mobileProgramStatusLabel(
     pendingHook ? { state: "blocked", kind: "permission" } : activeEntry?.programStatus,

@@ -30,7 +30,7 @@ export function TerminalHeadingTitle({
         {title}
       </Text>
       {statusLabel ? (
-        <Text style={{ color: colors.terminalFg, fontSize: 12 }} numberOfLines={1}>
+        <Text style={{ color: colors.terminalFg, flexShrink: 1, fontSize: 12 }} numberOfLines={1}>
           {statusLabel}
         </Text>
       ) : null}

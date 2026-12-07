@@ -444,13 +444,7 @@ pub(super) fn check() -> AgentHookToolStatus {
 }
 
 pub(super) fn which_exists(cmd: &str) -> bool {
-    std::process::Command::new("which")
-        .arg(cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    which::which(cmd).is_ok()
 }
 
 #[cfg(test)]

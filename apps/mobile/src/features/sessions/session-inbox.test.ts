@@ -37,6 +37,7 @@ describe("session inbox", () => {
         snapshot({
           session_id: "ws:3",
           group_key: "permission",
+          state: "permission_request",
           program_status: { app: "kilo", state: "working" },
           provider_id: "kilocode",
         }),
@@ -45,6 +46,23 @@ describe("session inbox", () => {
     });
     expect(model[0]?.programStatus?.kind).toBe("permission");
     expect(model[0]?.agentId).toBe("kilocode");
+    expect(model[0]?.title).toBe("Kilo Code");
+  });
+
+  test("an unread permission after approval preserves the current reported state", () => {
+    const [row] = joinSessionRows({
+      snapshots: [
+        snapshot({
+          session_id: "ws:3",
+          group_key: "permission",
+          state: "running",
+          program_status: { app: "kilo", state: "working" },
+        }),
+      ],
+      candidates: [{ id: "3", workspaceId: "ws", tmuxWindowName: "3" }],
+    });
+    expect(row?.bucket).toBe("permission");
+    expect(row?.programStatus).toEqual({ app: "kilo", state: "working" });
   });
 
   test("presents a catalog reporter's agent name and resolved identity for an untitled window", () => {
@@ -61,6 +79,26 @@ describe("session inbox", () => {
     });
     expect(row?.title).toBe("MiniMax Code");
     expect(row?.agentId).toBe("minimax-code");
+  });
+
+  test("uses the reported app when a numeric pane has an unlisted provider", () => {
+    for (const [provider, app, label] of [
+      ["devin", "devin", "Devin"],
+      ["team-reviewer", "Review CLI", "Review CLI"],
+    ]) {
+      const [row] = joinSessionRows({
+        snapshots: [
+          snapshot({
+            session_id: "ws:7",
+            group_key: "running",
+            provider_id: provider,
+            program_status: { app, state: "working" },
+          }),
+        ],
+        candidates: [{ id: "7", workspaceId: "ws", tmuxWindowName: "7" }],
+      });
+      expect(row?.title).toBe(label);
+    }
   });
 
   test("card order and counts", () => {

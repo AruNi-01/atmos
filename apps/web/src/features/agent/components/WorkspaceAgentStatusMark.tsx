@@ -46,7 +46,8 @@ function renderStatusView(
   className: string | undefined,
 ): React.ReactNode {
   if (view.kind === "none") return null;
-  if (view.kind === "program") return <TerminalProgramIndicator status={view.status} compact />;
+  if (view.kind === "program")
+    return <TerminalProgramIndicator status={view.status} compact className={className} />;
 
   if (view.kind === "attention") {
     return (

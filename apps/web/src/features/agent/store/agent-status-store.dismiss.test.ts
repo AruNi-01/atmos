@@ -96,6 +96,11 @@ test("successful hook turns restore on their pane and survive focus until the se
   expect(collectSessionIdsForPane(sessions, pane, { includeSource: false })).toEqual([pane]);
   sessions.set(pane, idleSession({ session_id: pane }));
   expect(hasCompletedHookForPane(sessions, pane)).toBe(false);
+  sessions.set(
+    "another",
+    idleSession({ session_id: "another", pane_id: pane, hook_completed: true }),
+  );
+  expect(hasCompletedHookForPane(sessions, pane)).toBe(true);
 });
 
 describe("findSessionForPaneId", () => {

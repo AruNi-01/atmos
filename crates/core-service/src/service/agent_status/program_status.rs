@@ -15,7 +15,7 @@ use crate::service::automation::{
 };
 use crate::service::terminal::{
     ProgramBlockKind, ProgramState, TerminalProgramStatus, TerminalService, TerminalStatusEvent,
-    TerminalTitleUpdate,
+    TerminalStatusSnapshot, TerminalTitleUpdate,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,24 +131,33 @@ impl AgentStatusService {
     /// the snapshot, so a change during initial hydration is still observed.
     pub fn observe_terminal_programs(self: &Arc<Self>, terminal: Arc<TerminalService>) {
         let (snapshot, mut rx) = terminal.program_status_feed();
-        self.restore_programs(snapshot);
+        self.restore_status_snapshot(snapshot);
         let service = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(TerminalStatusEvent::Program(row)) => service.apply_program(&row, true),
+                    Ok(TerminalStatusEvent::Rebound(row)) => service.apply_program(&row, false),
                     Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) => {
-                        service.retire_hook_foreground(&pane, at)
+                        service.retire_hook_foreground(&pane, at);
+                        terminal.acknowledge_foreground_end(&pane, at);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let (snapshot, fresh) = terminal.program_status_feed();
                         rx = fresh;
-                        service.restore_programs(snapshot);
+                        service.restore_status_snapshot(snapshot);
                     }
                 }
             }
         });
+    }
+
+    fn restore_status_snapshot(&self, snapshot: TerminalStatusSnapshot) {
+        self.restore_programs(snapshot.titles);
+        for (pane, at) in snapshot.foreground_ends {
+            self.retire_hook_foreground(&pane, at);
+        }
     }
 
     fn restore_programs(&self, snapshot: Vec<TerminalTitleUpdate>) {
@@ -258,29 +267,24 @@ impl AgentStatusService {
             return;
         }
         let pane = format!("{}:{}", row.workspace_id, row.tmux_window_name);
-        let Some((app, report)) = row
-            .program_status
-            .as_ref()
-            .and_then(|r| Some((r.app.as_deref()?, r)))
-        else {
-            self.release_program(
-                &pane,
-                if row.program_status.is_some() {
-                    Release::NonAgent
-                } else {
-                    Release::Cleared
-                },
-            );
+        let Some(report) = row.program_status.as_ref() else {
+            self.release_program(&pane, Release::Cleared);
             return;
         };
-        // A state transition for the same program needs no disk or registry lookup.
+        // Records are whole replacements. Keep a known foreground provider for an
+        // anonymous report without adding an app field to the protocol record.
+        let app = report.app.as_deref();
         let provider = self.sessions.read().get(&pane).and_then(|session| {
-            (session.program_status.as_ref()?.app.as_deref() == Some(app))
+            let previous = session.program_status.as_ref()?;
+            (app.is_none() || previous.app.as_deref() == app)
                 .then(|| session.provider_id.clone())
                 .flatten()
         });
-        let Some(provider) = provider.or_else(|| reported_terminal_agent_id(app)) else {
-            self.release_program(&pane, Release::NonAgent);
+        let Some(provider) = provider.or_else(|| app.and_then(reported_terminal_agent_id)) else {
+            // Only an explicit foreign identity can suppress native hooks.
+            if app.is_some() {
+                self.release_program(&pane, Release::NonAgent);
+            }
             return;
         };
         self.non_agent_programs.write().remove(&pane);
@@ -319,7 +323,7 @@ impl AgentStatusService {
                 hook_version: same.and_then(|s| s.hook_version),
                 surface: AgentSurface::Terminal,
                 surface_id: None,
-                space_id: None,
+                space_id: same.and_then(|s| s.space_id.clone()),
             };
             (sessions.insert(pane.clone(), next.clone()), next)
         };
@@ -330,7 +334,13 @@ impl AgentStatusService {
             self.clear_attention_for_pane(&pane);
             self.drop_activity(std::slice::from_ref(&pane));
         }
-        self.publish_program(&next, same_agent.map(|s| s.state), live);
+        let done_edge = report.state == ProgramState::Done
+            && same_agent.is_some_and(|s| {
+                s.program_status
+                    .as_ref()
+                    .is_some_and(|r| r.state != ProgramState::Done)
+            });
+        self.publish_program(&next, same_agent.map(|s| s.state), live, done_edge);
     }
 
     pub(super) fn has_hook_wait(&self, pane: &str) -> bool {
@@ -387,7 +397,7 @@ impl AgentStatusService {
             row.timestamp = Utc::now().to_rfc3339();
             (previous, row.clone())
         };
-        self.publish_program(&next, Some(previous), true);
+        self.publish_program(&next, Some(previous), true, false);
     }
 
     fn publish_program(
@@ -395,12 +405,16 @@ impl AgentStatusService {
         next: &AgentStatusRecord,
         previous: Option<AgentOccupancy>,
         live: bool,
+        done_edge: bool,
     ) {
         self.broadcast_state_update(next.clone());
         // Only an explicit done edge means completion. Idle, input, auth,
         // error and initial snapshots must never produce a task-complete ping.
         let kind = match (next.state, next.program_status.as_ref().map(|r| r.state)) {
             (AgentOccupancy::PermissionRequest, _) => OccupancyUpdateKind::Permission,
+            (AgentOccupancy::Idle, Some(ProgramState::Done)) if done_edge => {
+                OccupancyUpdateKind::ProgramDone
+            }
             (AgentOccupancy::Idle, Some(ProgramState::Done)) => OccupancyUpdateKind::TerminalIdle,
             (AgentOccupancy::Idle, _) => OccupancyUpdateKind::QuietIdle,
             _ => OccupancyUpdateKind::Progress,
@@ -411,7 +425,7 @@ impl AgentStatusService {
         {
             self.clear_attention_for_pane(&next.session_id);
         }
-        if live && previous != Some(next.state) {
+        if live && (previous != Some(next.state) || kind == OccupancyUpdateKind::ProgramDone) {
             self.maybe_raise_attention(previous, next, kind);
             if let Some(reason) = agent_notify_intent(previous, next.state, kind) {
                 let notification = self.notification_service.read().clone();
@@ -648,6 +662,48 @@ mod tests {
             service.get_all_attention()[0].reason,
             AgentAttentionReason::TaskComplete
         );
+    }
+
+    #[test]
+    fn anonymous_completion_keeps_known_provider_and_alerts_once_on_a_live_edge() {
+        for (state, kind) in [
+            (ProgramState::Idle, None),
+            (ProgramState::Blocked, Some(ProgramBlockKind::Question)),
+            (ProgramState::Blocked, Some(ProgramBlockKind::Auth)),
+        ] {
+            let service = AgentStatusService::new();
+            let active = report("pi", state, kind);
+            service.apply_program(&active, false);
+            let ctx = AgentStatusContext {
+                space_id: Some("space".into()),
+                ..Default::default()
+            };
+            assert!(service.bind_program_hook(PANE, AgentToolType::Pi, None, &ctx));
+            let mut done = report("pi", ProgramState::Done, None);
+            done.program_status.as_mut().unwrap().app = None;
+            service.apply_program(&done, true);
+            let row = &service.get_all_sessions()[0];
+            assert_eq!(row.provider_id.as_deref(), Some("pi"));
+            assert_eq!(row.space_id.as_deref(), Some("space"));
+            assert!(row.program_status.as_ref().unwrap().app.is_none());
+            assert_eq!(
+                service.get_all_attention()[0].reason,
+                AgentAttentionReason::TaskComplete
+            );
+            service.clear_attention_for_pane(PANE);
+            service.apply_program(&done, true);
+            service.apply_program(&active, false);
+            service.apply_program(&done, false);
+            assert!(service.get_all_attention().is_empty());
+            done.program_status = None;
+            service.apply_program(&done, true);
+            let mut anonymous = active;
+            anonymous.program_status.as_mut().unwrap().app = None;
+            service.apply_program(&anonymous, true);
+            assert!(service.get_all_sessions().is_empty());
+            hook(&service, AgentToolType::Cursor);
+            assert_eq!(service.get_all_sessions()[0].tool, AgentToolType::Cursor);
+        }
     }
 
     #[test]

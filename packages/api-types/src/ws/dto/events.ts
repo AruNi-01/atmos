@@ -163,6 +163,8 @@ export type AgentToolType =
   | "antigravity"
   | "factory-droid"
   | "kiro"
+  | "devin"
+  | "kilocode"
   | "opencode"
   | "ampcode"
   | "pi"

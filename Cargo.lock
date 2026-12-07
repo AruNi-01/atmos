@@ -1413,6 +1413,7 @@ dependencies = [
  "fs4",
  "hex",
  "ignore",
+ "jsonc-parser",
  "jwalk",
  "libc",
  "nix 0.28.0",
@@ -1430,6 +1431,7 @@ dependencies = [
  "tracing",
  "trash",
  "uuid",
+ "which",
  "windows-sys 0.59.0",
 ]
 
@@ -3753,6 +3755,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

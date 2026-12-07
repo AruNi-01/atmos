@@ -32,9 +32,11 @@ export function terminalProgramStatusKey(status: TerminalProgramStatus) {
 export function TerminalProgramIndicator({
   status,
   compact,
+  className,
 }: {
   status: TerminalProgramStatus;
   compact?: boolean;
+  className?: string;
 }) {
   const t = useTranslations("Terminal.chrome.programStatus");
   const key = terminalProgramStatusKey(status);
@@ -52,6 +54,7 @@ export function TerminalProgramIndicator({
         "inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground",
         status.state === "error" && "text-destructive",
         status.state === "blocked" && "text-amber-600 dark:text-amber-400",
+        className,
       )}
     >
       <Icon

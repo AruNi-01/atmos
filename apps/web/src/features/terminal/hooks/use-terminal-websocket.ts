@@ -8,7 +8,10 @@ import type {
   TerminalSnapshot,
 } from "../types/index";
 
+import { beginTerminalProgramAttach } from "../store/terminal-program-status-store";
+
 interface UseTerminalWebSocketOptions {
+  programPaneId?: string;
   url: string;
   sessionId: string;
   onOutput: (data: string | Uint8Array) => void;
@@ -39,6 +42,7 @@ interface UseTerminalWebSocketReturn {
 export function useTerminalWebSocket({
   url,
   sessionId,
+  programPaneId,
   onOutput,
   onConnected,
   onDisconnected,
@@ -190,6 +194,7 @@ export function useTerminalWebSocket({
         const ws = new WebSocket(connectUrl);
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
+        const finishAttach = programPaneId ? beginTerminalProgramAttach(programPaneId) : undefined;
 
         ws.onopen = () => {
           setIsConnected(true);
@@ -224,13 +229,9 @@ export function useTerminalWebSocket({
                 }
                 break;
               case "terminal_created":
-                if (message.session_id === sessionId) {
-                  onAttached?.(message.snapshot);
-                }
-                break;
               case "terminal_attached":
-                // Session attached (reconnected)
-                if (message.session_id === sessionId) {
+                if (wsRef.current === ws && message.session_id === sessionId) {
+                  finishAttach?.(message.program_status);
                   onAttached?.(message.snapshot);
                 }
                 break;
@@ -264,6 +265,7 @@ export function useTerminalWebSocket({
         };
 
         ws.onclose = () => {
+          finishAttach?.();
           setIsConnected(false);
           onDisconnected?.();
 
@@ -300,6 +302,7 @@ export function useTerminalWebSocket({
     },
     [
       url,
+      programPaneId,
       sessionId,
       onOutput,
       onConnected,

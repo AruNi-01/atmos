@@ -1,14 +1,10 @@
 import type { TerminalTitleUpdatedNotification } from "@atmos/api-types/ws/dto/events";
-import { useWebSocketStore } from "@/features/connection/hooks/use-websocket";
 import {
   readCachedDynamicTitle,
   readCachedOscTitle,
   writeCachedServerTitles,
 } from "@/features/terminal/lib/terminal-dynamic-title-cache";
-import {
-  setTerminalProgramStatus,
-  useTerminalProgramStatuses,
-} from "@/features/terminal/store/terminal-program-status-store";
+import { setTerminalProgramStatus } from "@/features/terminal/store/terminal-program-status-store";
 import {
   mergeServerTerminalTitle,
   titlesFromServerSnapshot,
@@ -112,19 +108,5 @@ export function applyServerTerminalTitle(update: TerminalTitleUpdatedNotificatio
       changed = true;
     }
     return changed ? { workspacePanes } : state;
-  });
-}
-
-let unsubscribe: (() => void) | null = null;
-
-export function initServerTerminalTitles() {
-  if (unsubscribe) return;
-  useWebSocketStore.subscribe((next, previous) => {
-    if (previous.connectionState === "connected" && next.connectionState !== "connected") {
-      useTerminalProgramStatuses.setState(new Map(), true);
-    }
-  });
-  unsubscribe = useWebSocketStore.getState().onEvent("terminal_title_updated", (payload) => {
-    applyServerTerminalTitle(payload);
   });
 }

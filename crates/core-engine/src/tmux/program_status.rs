@@ -144,6 +144,8 @@ fn run_pane(mut argv: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn std
     Ok(child.wait()?.exit_code() as i32)
 }
 
+// The protocol defines OSC as ESC ] and ST as BEL or ESC \. Raw C1 bytes
+// overlap UTF-8 continuation bytes and cannot introduce a query in a UTF-8 PTY.
 // The fixed-size alternatives also recognize a tmux DCS passthrough envelope.
 // Consuming the probe keeps newer tmux versions from answering it a second time.
 const QUERIES: &[(&[u8], &[u8])] = &[
@@ -279,7 +281,8 @@ mod tests {
 
     #[test]
     fn opaque_strings_do_not_inject_a_terminal_reply() {
-        let other = b"\x1b_action\x1b]7501;?\x07\x1b\\\x1b]2;Title\x07";
+        let other =
+            b"\x9d7501;?\x9c\xc3\x9d7501;?\x07\x1b_action\x1b]7501;?\x07\x1b\\\x1b]2;Title\x07";
         let mut out = Vec::new();
         let mut replies = Vec::new();
         QueryFilter::default()

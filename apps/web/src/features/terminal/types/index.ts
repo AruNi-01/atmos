@@ -1,3 +1,5 @@
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
+
 // Terminal component types
 
 export interface TerminalSession {
@@ -258,6 +260,7 @@ export interface WsTerminalCreated {
   session_id: string;
   workspace_id: string;
   snapshot?: TerminalSnapshot | null;
+  program_status?: TerminalProgramStatus | null;
 }
 
 export interface WsTerminalAttached {
@@ -265,6 +268,7 @@ export interface WsTerminalAttached {
   session_id: string;
   workspace_id: string;
   snapshot?: TerminalSnapshot | null;
+  program_status?: TerminalProgramStatus | null;
 }
 
 export interface WsTerminalOutput {

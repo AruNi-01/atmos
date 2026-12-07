@@ -32,7 +32,7 @@ pub fn prepare_gemini_hook(mut payload: Value) -> Value {
     if matches!(
         hook_event_key(&payload).as_str(),
         "beforetool" | "pretooluse"
-    ) && explicit_call_id(&payload).is_none()
+    ) && extracted_tool_call_id(&payload).is_none()
     {
         payload["tool_use_id"] = Value::String(new_id());
     }
@@ -1217,6 +1217,18 @@ fn tool_input(payload: &Value) -> Option<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_keeps_nested_vendor_ids_when_arming_a_permission_request() {
+        for mut payload in [
+            json!({"tool_input":{"tool_call_id":"a"}}),
+            json!({"toolCall":{"id":"a"}}),
+        ] {
+            payload["hook_event_name"] = json!("BeforeTool");
+            assert_eq!(prepare_gemini_hook(payload.clone()), payload);
+            assert_eq!(hook_permission_request_id(&payload), "a");
+        }
+    }
 
     #[test]
     fn grok_subagent_start_becomes_subagent_tool() {

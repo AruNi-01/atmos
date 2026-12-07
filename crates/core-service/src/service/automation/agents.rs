@@ -718,7 +718,7 @@ fn resolve_reported_id<'a>(
         return None;
     }
     let mut matches = agents.filter(|(_, cmd)| {
-        command_name(cmd).is_some_and(|name| executable_stem(name).eq_ignore_ascii_case(app))
+        command_name(cmd).is_some_and(|name| executable_stem(name).eq_ignore_ascii_case(runtime))
     });
     let (id, _) = matches.next()?;
     matches.next().is_none().then(|| id.to_owned())
@@ -2159,6 +2159,9 @@ mod tests {
         assert!(lookup("python3.12").is_none());
         assert!(lookup("node-v20").is_none());
         assert_eq!(lookup("helper").as_deref(), Some("script"));
+        assert_eq!(lookup("helper.SH").as_deref(), Some("script"));
+        assert_eq!(lookup("robot.exe").as_deref(), Some("my-agent"));
+        assert!(resolve_reported_id("cmd.exe", [("commandcode", "cmd")].into_iter()).is_none());
         assert!(lookup("not-a-robot").is_none());
         for (app, id) in [
             ("crush", "crush"),

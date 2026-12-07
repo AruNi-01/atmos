@@ -47,6 +47,8 @@ export const AGENT_TOOL = {
   ANTIGRAVITY: "antigravity",
   FACTORY_DROID: "factory-droid",
   KIRO: "kiro",
+  DEVIN: "devin",
+  KILOCODE: "kilocode",
   OPENCODE: "opencode",
   AMPCODE: "ampcode",
   PI: "pi",
@@ -55,7 +57,7 @@ export const AGENT_TOOL = {
   AGENT: "agent",
 } as const;
 
-export type AgentToolType = (typeof AGENT_TOOL)[keyof typeof AGENT_TOOL];
+export type AgentToolType = AgentStatusChangedNotification["tool"];
 
 export const AGENT_TOOL_LABELS: Record<AgentToolType, string> = {
   [AGENT_TOOL.CLAUDE_CODE]: "Claude Code",
@@ -65,6 +67,8 @@ export const AGENT_TOOL_LABELS: Record<AgentToolType, string> = {
   [AGENT_TOOL.ANTIGRAVITY]: "Antigravity",
   [AGENT_TOOL.FACTORY_DROID]: "Factory Droid",
   [AGENT_TOOL.KIRO]: "Kiro",
+  [AGENT_TOOL.DEVIN]: "Devin",
+  [AGENT_TOOL.KILOCODE]: "Kilo Code",
   [AGENT_TOOL.OPENCODE]: "OpenCode",
   [AGENT_TOOL.AMPCODE]: "AMP",
   [AGENT_TOOL.PI]: "Pi",
@@ -81,6 +85,8 @@ export const AGENT_TOOL_ICON_IDS: Record<AgentToolType, string> = {
   [AGENT_TOOL.ANTIGRAVITY]: "antigravity",
   [AGENT_TOOL.FACTORY_DROID]: "factory-droid",
   [AGENT_TOOL.KIRO]: "kiro",
+  [AGENT_TOOL.DEVIN]: "devin",
+  [AGENT_TOOL.KILOCODE]: "kilocode",
   [AGENT_TOOL.OPENCODE]: "opencode",
   [AGENT_TOOL.AMPCODE]: "amp",
   [AGENT_TOOL.PI]: "pi",

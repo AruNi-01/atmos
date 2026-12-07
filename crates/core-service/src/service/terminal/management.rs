@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Result, ServiceError};
 
+use super::mouse_mode_watch::WindowTarget;
 use super::runtime::apply_utf8_env_to_tmux_command;
 use super::text_capture::{
     count_lines, process_captured_pane_text, TranscriptBudget, DEFAULT_CAPTURE_APPROX_LINES,
@@ -583,46 +584,38 @@ impl TerminalService {
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-            // Step 2: Kill the tmux window in the master session.
-            if let (Some(ts), Some(twi)) = (&handle.tmux_session, handle.tmux_window_index) {
-                self.stop_mouse_mode_watch_for_window(ts, twi);
-                if handle.terminal_kind != super::TerminalKind::SideChat {
-                    let source_name = handle.terminal_name.clone().or_else(|| {
-                        self.tmux_engine.list_windows(ts).ok().and_then(|windows| {
-                            windows
-                                .into_iter()
-                                .find(|window| window.index == twi)
-                                .map(|window| window.name)
-                        })
-                    });
-                    if let Some(source_name) = source_name {
-                        if let Err(error) = self
-                            .cleanup_side_chats_for_source(&handle.workspace_id, &source_name)
-                            .await
-                        {
-                            warn!(
-                                "Failed to cleanup child side chats for source {}: {}",
-                                source_name, error
-                            );
-                        }
-                    }
-                }
-
-                if let Err(e) = self.tmux_engine.kill_window(ts, twi) {
+            // Kill only the physical window this client linked at attach time.
+            if let (Some(ts), Some(id)) = (&handle.tmux_session, &handle.tmux_window_id) {
+                let mut destroyed_name = None;
+                if let Err(e) = self.mouse_mode_watches.kill_window(
+                    &self.tmux_engine,
+                    ts,
+                    WindowTarget::Id(id),
+                    |name| {
+                        self.clear_agent_hooks_for_pane(&workspace_id, name);
+                        destroyed_name = Some(name.to_owned());
+                    },
+                ) {
                     warn!("Failed to kill tmux window: {}", e);
                 }
+                if let Some(source) =
+                    destroyed_name.filter(|_| handle.terminal_kind != super::TerminalKind::SideChat)
+                {
+                    if let Err(error) = self
+                        .cleanup_side_chats_for_source(&workspace_id, &source)
+                        .await
+                    {
+                        warn!("Failed to cleanup child side chats for source {source}: {error}");
+                    }
+                }
+            } else if let Some(name) = terminal_name.as_deref() {
+                self.clear_agent_hooks_for_pane(&workspace_id, name);
             }
 
             // Step 3: Best-effort cleanup if the control-mode thread has not
             // already removed the grouped session.
             if let Some(client_session) = &handle.client_session {
                 let _ = self.tmux_engine.kill_session(client_session);
-            }
-
-            // Drop agent-hook rows keyed by the stable ATMOS_PANE_ID so UI
-            // indicators cannot stay "running" after the pane is gone.
-            if let Some(name) = terminal_name.as_deref() {
-                self.clear_agent_hooks_for_pane(&workspace_id, name);
             }
 
             info!(
@@ -671,13 +664,7 @@ impl TerminalService {
 
     /// Kill the "Generate Project Wiki" tmux window in the given session.
     pub fn kill_project_wiki_window(&self, session_name: &str) -> Result<()> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, "Generate Project Wiki")?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-            self.stop_mouse_mode_watch_for_window(session_name, index);
-        }
+        self.kill_window_by_name(session_name, "Generate Project Wiki")?;
         Ok(())
     }
 
@@ -710,15 +697,12 @@ impl TerminalService {
 
     /// Kill a tmux window by its user-visible window name in the given session.
     pub fn kill_window_by_name(&self, session_name: &str, tmux_window_name: &str) -> Result<bool> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, tmux_window_name)?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-            self.stop_mouse_mode_watch_for_window(session_name, index);
-            return Ok(true);
-        }
-        Ok(false)
+        self.mouse_mode_watches.kill_window(
+            &self.tmux_engine,
+            session_name,
+            WindowTarget::Name(tmux_window_name),
+            |_| {},
+        )
     }
 
     /// Kill a tmux window and clear matching agent-hook sessions for the stable pane id.
@@ -728,11 +712,12 @@ impl TerminalService {
         session_name: &str,
         tmux_window_name: &str,
     ) -> Result<bool> {
-        let killed = self.kill_window_by_name(session_name, tmux_window_name)?;
-        if killed {
-            self.clear_agent_hooks_for_pane(workspace_id, tmux_window_name);
-        }
-        Ok(killed)
+        self.mouse_mode_watches.kill_window(
+            &self.tmux_engine,
+            session_name,
+            WindowTarget::Name(tmux_window_name),
+            |name| self.clear_agent_hooks_for_pane(workspace_id, name),
+        )
     }
 
     /// Check if a "Code Review" tmux window exists in the given session.
@@ -745,13 +730,7 @@ impl TerminalService {
 
     /// Kill the "Code Review" tmux window in the given session.
     pub fn kill_code_review_window(&self, session_name: &str) -> Result<()> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, "Code Review")?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-            self.stop_mouse_mode_watch_for_window(session_name, index);
-        }
+        self.kill_window_by_name(session_name, "Code Review")?;
         Ok(())
     }
 

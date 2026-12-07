@@ -38,9 +38,9 @@ use runtime::{run_control_mode_tmux_session, run_simple_pty_session};
 pub use text_capture::{
     process_captured_pane_text, select_transcript, strip_ansi_and_controls, TranscriptBudget,
 };
-pub(crate) use title_hub::TerminalStatusEvent;
 pub use title_hub::TerminalTitleUpdate;
 use title_hub::{title_hub, TitleHub, TitleIdentity};
+pub(crate) use title_hub::{TerminalStatusEvent, TerminalStatusSnapshot};
 pub use types::{
     AttachSessionParams, CapturePanePlainTextParams, CaptureSideContextParams,
     CapturedPanePlainText, CapturedSideContext, CreateSessionParams, CreateSimpleSessionParams,
@@ -225,10 +225,14 @@ impl TerminalService {
     pub(crate) fn program_status_feed(
         &self,
     ) -> (
-        Vec<TerminalTitleUpdate>,
+        TerminalStatusSnapshot,
         tokio::sync::broadcast::Receiver<TerminalStatusEvent>,
     ) {
         self.titles.status_feed()
+    }
+
+    pub(crate) fn acknowledge_foreground_end(&self, pane: &str, at: chrono::DateTime<chrono::Utc>) {
+        self.titles.acknowledge_foreground_end(pane, at);
     }
 
     pub async fn program_status_for_session(
@@ -433,11 +437,6 @@ impl TerminalService {
             run_log_tee: Arc::new(RunLogTee::new()),
             titles,
         }
-    }
-
-    fn stop_mouse_mode_watch_for_window(&self, tmux_session: &str, window_index: u32) {
-        self.mouse_mode_watches
-            .stop_for_pane(tmux_session, window_index);
     }
 
     /// Get the TmuxEngine reference
@@ -1012,6 +1011,7 @@ impl TerminalService {
                     workspace_id: workspace_id.clone(),
                     tmux_session: None,
                     tmux_window_index: None,
+                    tmux_window_id: None,
                     client_session: None,
                     session_type: SessionType::Simple,
                     project_name,
@@ -1309,14 +1309,31 @@ impl TerminalService {
                 ServiceError::Processing(format!("Failed to create tmux client session: {}", e))
             })?;
 
-        let target_window = format!("{}:{}", tmux_session, window_index);
+        // Read the physical window from the client's actual link. Refuse an
+        // index that was recycled between selecting the pane and linking it.
+        let linked = self.tmux_engine.run_tmux_pub(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={client_session_name}:0.0"),
+            "#{pane_id}\t#{window_id}",
+        ]);
+        let window_id = match linked.as_deref().ok().and_then(|ids| ids.split_once('\t')) {
+            Some((pane, window)) if pane == pane_id && !window.is_empty() => window.to_owned(),
+            _ => {
+                let _ = self.tmux_engine.kill_session(&client_session_name);
+                return Err(ServiceError::NotFound(format!(
+                    "tmux pane {pane_id} is no longer linked"
+                )));
+            }
+        };
         let cols_string = control_cols.to_string();
         let rows_string = control_rows.to_string();
         self.tmux_engine
             .run_tmux_pub(&[
                 "resize-window",
                 "-t",
-                &target_window,
+                &window_id,
                 "-x",
                 &cols_string,
                 "-y",
@@ -1387,6 +1404,7 @@ impl TerminalService {
                     workspace_id: workspace_id.clone(),
                     tmux_session: Some(tmux_session),
                     tmux_window_index: Some(window_index),
+                    tmux_window_id: Some(window_id),
                     client_session: Some(client_session_name),
                     session_type: SessionType::Tmux,
                     project_name,

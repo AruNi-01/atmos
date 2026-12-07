@@ -999,9 +999,16 @@ export function resolveDisplayOscTitle(
   const separator = osc.indexOf(" | ");
   if (separator > 0 && separator + 3 < osc.length) {
     const prefix = osc.slice(0, separator);
+    const brand = prefix.trim().toLowerCase();
+    const agent = context.toolbarAgent;
     const foregroundBrand =
-      context.toolbarAgent ||
-      prefix.toLowerCase() === normalizeAgentCommand(context.dynamicTitle ?? "");
+      (agent &&
+        (brand === agent.label.toLowerCase() ||
+          brand === agent.id?.toLowerCase() ||
+          agentCliMatchTokens(agent).has(brand) ||
+          (brand === "oc" && agent.id === "opencode") ||
+          (brand === "kilo cli" && agent.id === "kilocode"))) ||
+      brand === normalizeAgentCommand(context.dynamicTitle ?? "");
     if (foregroundBrand && !isTransientShellCommandOscTitle(prefix)) return osc;
   }
   if (isNoisyShellOscTitle(osc)) return "";
@@ -1164,9 +1171,13 @@ export function resolveReportedProgramAgent<TAgent extends TerminalTitleAgent>(
       }
     );
   }
-  if (isRuntimeWrapperTitle(id) || ["agent", "sh", "bash", "cmd", "zsh"].includes(id))
+  const executable = id.replace(EXECUTABLE_SUFFIX_RE, "");
+  if (
+    isRuntimeWrapperTitle(executable) ||
+    ["agent", "sh", "bash", "cmd", "zsh"].includes(executable)
+  )
     return undefined;
-  const matches = agents.filter((candidate) => agentCliMatchTokens(candidate).has(id));
+  const matches = agents.filter((candidate) => agentCliMatchTokens(candidate).has(executable));
   return matches.every((candidate) => candidate.id === matches[0]?.id) ? matches[0] : undefined;
 }
 
@@ -1243,7 +1254,9 @@ export function getTerminalDisplayMeta<TAgent extends TerminalTitleAgent>(option
     options.reportedApp !== undefined
       ? reportedApp
         ? resolveReportedProgramAgent(reportedApp, agentsForTitle)
-        : undefined
+        : // An anonymous report can retain a positively identified foreground command.
+          // A generic runtime or a previous launch label does not establish ownership.
+          matchedDynamicAgent
       : unresolvedContestedDynamic
         ? undefined
         : (matchedDynamicAgent ?? fallbackAgent ?? (hasLiveDynamicTitle ? undefined : labelAgent));

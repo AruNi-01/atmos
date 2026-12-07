@@ -69,7 +69,7 @@ fn merge(settings: &mut Value, port: Option<u16>) -> Result<(), String> {
         if let Some(port) = port {
             // Return no output, including for PermissionRequest, so Devin's native prompt owns its answer.
             let command = format!(
-                "{} && {} && curl -fsS --max-time 3 -H 'Content-Type: application/json' {} {} --data-binary @- 'http://localhost:{port}/hooks/devin' >/dev/null 2>&1 || true",
+                "{} && {} && curl -fsS --max-time 3 -H 'Content-Type: application/json' -H 'X-Atmos-Hook-Event: {event}' {} {} --data-binary @- 'http://localhost:{port}/hooks/devin' >/dev/null 2>&1 || true",
                 atmos_managed_guard(), hook_version_assignment(), atmos_context_curl_headers(), hook_version_header_shell()
             );
             entries.push(json!({"hooks":[{"type":"command","command":command,"timeout":5}]}));
@@ -165,6 +165,10 @@ fn handle(update: Operation) -> AgentHookToolStatus {
             }
         }
     }
+    installed_status(name, &config)
+}
+
+fn installed_status(name: String, config: &Value) -> AgentHookToolStatus {
     let versions = EVENTS
         .iter()
         .map(|event| {
@@ -173,7 +177,16 @@ fn handle(update: Operation) -> AgentHookToolStatus {
                 .iter()
                 .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
                 .find(|hook| is_ours(hook))
-                .map(parse_hook_version_from_json)
+                .map(|hook| {
+                    if hook["command"]
+                        .as_str()?
+                        .contains(&format!("-H 'X-Atmos-Hook-Event: {event}'"))
+                    {
+                        parse_hook_version_from_json(hook)
+                    } else {
+                        Some(super::LEGACY_HOOK_VERSION)
+                    }
+                })
         })
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
@@ -221,9 +234,25 @@ mod tests {
         let cmd = config["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
+        for event in EVENTS {
+            let actions = config["hooks"][event].as_array().unwrap();
+            let managed = actions
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .find(|hook| is_ours(hook))
+                .unwrap();
+            assert!(managed["command"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("X-Atmos-Hook-Event: {event}'")));
+        }
         assert!(cmd.contains("4001/hooks/devin"));
         assert!(cmd.contains("ATMOS_PANE_ID"));
         assert!(cmd.contains(">/dev/null"));
+        assert!(!installed_status("config.json".into(), &config).outdated);
+        let old = cmd.replace("-H 'X-Atmos-Hook-Event: PermissionRequest'", "");
+        config["hooks"]["PermissionRequest"][0]["hooks"][0]["command"] = json!(old);
+        assert!(installed_status("config.json".into(), &config).outdated);
         merge(&mut config, None).unwrap();
         assert_eq!(config, original);
     }

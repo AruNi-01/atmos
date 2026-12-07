@@ -11,7 +11,10 @@ test("child success, idle and error cannot end the active Kilo pane", async () =
     },
   };
   const hooks = kiloSessionHooks(
-    { event: ({ event }) => forwarded.push(event.type) },
+    {
+      event: ({ event }) => forwarded.push(event.type),
+      "chat.message": ({ sessionID }) => forwarded.push(`prompt:${sessionID}`),
+    },
     client,
     (event) => forwarded.push(event.type),
   );
@@ -22,6 +25,7 @@ test("child success, idle and error cannot end the active Kilo pane", async () =
     });
 
   // A resumed lead and child both lack a session.created event in this process.
+  await hooks["chat.message"]({ sessionID: "lead" }, {});
   await finish("child");
   await send("session.idle", { sessionID: "child" });
   await send("session.error", { sessionID: "child" });
@@ -32,6 +36,7 @@ test("child success, idle and error cannot end the active Kilo pane", async () =
   await send("session.created", { sessionID: "next", info: { id: "next" } });
   await finish("lead");
   expect(forwarded).toEqual([
+    "prompt:lead",
     "permission.asked",
     "permission.replied",
     "agent.completed",

@@ -87,7 +87,7 @@ pub(super) fn scope(
         "beforeShellExecution" => Scope::ParallelTool(None),
         "postToolUse" | "postToolUseFailure" => {
             let Some(id) = payload["tool_use_id"].as_str() else {
-                return Scope::Current;
+                return Scope::ParallelTool(None);
             };
             if !tools.commands.contains_key(id) {
                 return Scope::ParallelTool(None);
@@ -233,6 +233,14 @@ mod tests {
         assert!(!service.respond_hook_permission("ws:cursor", "a", "allow"));
         hooks.handle_cursor_event(&event("postToolUse", "parallel", "Read"), &ctx);
         assert_eq!(state(), AgentOccupancy::PermissionRequest);
+        for name in ["postToolUse", "postToolUseFailure"] {
+            hooks.handle_cursor_event(
+                &json!({"hook_event_name":name, "session_id":"session", "tool_name":"Shell"}),
+                &ctx,
+            );
+            assert_eq!(state(), AgentOccupancy::PermissionRequest);
+            assert!(service.project_cursor_shell("ws:cursor", &a, Some("a"), false));
+        }
         for (name, native, turn) in [
             ("postToolUse", "old-session", "old-turn"),
             ("stop", "session", "old-turn"),
@@ -255,6 +263,8 @@ mod tests {
         );
         service.clear_stale_active_older_than(1);
         assert_eq!(state(), AgentOccupancy::PermissionRequest);
+        assert!(service.project_cursor_shell("ws:cursor", &a, None, false));
+        service.test_backdate_session("ws:cursor", "2000-01-01T00:00:00Z");
         assert!(service.project_cursor_shell("ws:cursor", &a, None, false));
         service.clear_stale_active_older_than(1);
         assert_eq!(state(), AgentOccupancy::Running);
@@ -285,6 +295,7 @@ mod tests {
             &ctx,
         );
         assert!(!service.project_cursor_shell("ws:cursor", &b, Some("b"), false));
+        assert!(!service.project_cursor_shell("ws:cursor", &b, None, true));
         assert_eq!(state(), AgentOccupancy::Idle);
         assert!(!service.get_all_sessions()[0].hook_completed);
     }

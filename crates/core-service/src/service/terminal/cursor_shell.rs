@@ -20,6 +20,7 @@ impl TerminalService {
         // Install the token before retiring the old receiver. Its concurrent
         // close must not erase a still-pending call's proof of a native menu.
         let Some(mut watch) = status.arm_cursor_shell(pane, tools.clone()) else {
+            self.titles.cursor_screen_watch(workspace, window, false);
             return;
         };
         let Some((physical, mut output)) = self.titles.cursor_screen_watch(workspace, window, true)

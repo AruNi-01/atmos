@@ -34,7 +34,7 @@ export function contextProgramStatus(
   sessions: Iterable<AgentStatusRecord>,
   contextIds: ReadonlyArray<string | null | undefined>,
 ) {
-  const rank = { idle: 1, done: 2, error: 3, blocked: 4, working: 5 };
+  const rank = { idle: 1, done: 2, working: 3, error: 4, blocked: 5 };
   let best: TerminalProgramStatus | undefined;
   let bestRank = 0;
   for (const session of sessions) {
@@ -161,7 +161,7 @@ export function resolveWorkspaceAgentStatusView(input: {
     status &&
     (agentState !== "permission_request" ||
       (status.state === "blocked" && status.kind === "permission")) &&
-    (agentState !== "running" || status.state === "working") &&
+    (agentState !== "running" || status.state === "working" || needsProgramAttention(status)) &&
     (!attentionReason || needsProgramAttention(status) || status.state === "working")
   ) {
     return { kind: "program", status };

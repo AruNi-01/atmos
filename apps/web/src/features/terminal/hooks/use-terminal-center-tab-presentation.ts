@@ -4,6 +4,7 @@ import { useMemo, useRef, useSyncExternalStore } from "react";
 import { hostIdFromCenterKey } from "@/app-shell/center-space/center-space";
 import {
   readCachedTerminalTitles,
+  resolveCachedPaneTitles,
   subscribeToCachedTerminalTitles,
 } from "../lib/terminal-dynamic-title-cache";
 import { useShallow } from "zustand/react/shallow";
@@ -109,12 +110,18 @@ export function useTerminalCenterTabPresentation(options: {
   const representativeId = pickRepresentativeTerminalPaneId(live);
   const pane = representativeId ? live.panes[representativeId] : undefined;
   const windowName = pane && namespacedTmuxWindowName(contextId, pane.tmuxWindowName || pane.label);
+  const hostId = hostIdFromCenterKey(contextId);
   const cached = useSyncExternalStore(
     subscribeToCachedTerminalTitles,
+    () => (live.hasLivePanes ? undefined : readCachedTerminalTitles(hostId, windowName)),
+    () => undefined,
+  );
+  const scopedCache = useSyncExternalStore(
+    subscribeToCachedTerminalTitles,
     () =>
-      live.hasLivePanes
-        ? undefined
-        : readCachedTerminalTitles(hostIdFromCenterKey(contextId), windowName),
+      !live.hasLivePanes && contextId !== hostId
+        ? readCachedTerminalTitles(contextId, windowName)
+        : undefined,
     () => undefined,
   );
   const program = useTerminalProgramStatuses((statuses) =>
@@ -147,13 +154,12 @@ export function useTerminalCenterTabPresentation(options: {
       fallbackTitle: resolvedFallback,
       customTitle,
       panes:
-        !live.hasLivePanes && cached && representativeId
+        !live.hasLivePanes && (cached || scopedCache) && representativeId
           ? {
               ...live.panes,
               [representativeId]: {
                 ...live.panes[representativeId]!,
-                dynamicTitle: cached.dynamicTitle,
-                oscTitle: cached.oscTitle,
+                ...resolveCachedPaneTitles(cached, scopedCache, live.panes[representativeId]),
               },
             }
           : live.panes,
@@ -186,6 +192,7 @@ export function useTerminalCenterTabPresentation(options: {
     live.hasLivePanes,
     representativeId,
     cached,
+    scopedCache,
     live.layout,
     live.lastActivePaneId,
     live.maximizedPaneId,

@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { makeCenterSpaceKey } from "@/app-shell/center-space/center-space";
-import { useTerminalProgramStatuses } from "../../store/terminal-program-status-store";
+import {
+  beginTerminalProgramAttach,
+  clearTerminalProgramStatuses,
+  paneProgramIndicator,
+  setTerminalProgramStatus,
+  useTerminalProgramStatuses,
+} from "../../store/terminal-program-status-store";
 import { useTerminalStore } from "../../store/use-terminal-store";
 import type { TerminalPaneProps } from "../../types/index";
 import {
@@ -204,4 +210,65 @@ it("keeps host clears authoritative over legacy pane fields during layout hydrat
     expect(hydrate()?.dynamicTitle).toBe(dynamic_title ?? undefined);
     expect(readCachedOscTitle(owner.workspace, windowName)).toBeUndefined();
   }
+});
+
+it("restores a direct attach without replacing newer live reports or explicit clears", () => {
+  const pane = "restore:7";
+  clearTerminalProgramStatuses();
+  const done = { app: "pi", state: "done" } as const;
+  beginTerminalProgramAttach(pane)(done);
+  expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
+  beginTerminalProgramAttach(pane)(undefined);
+  expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
+  const stale = beginTerminalProgramAttach(pane);
+  setTerminalProgramStatus(pane, null);
+  stale(done);
+  expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
+  const previous = beginTerminalProgramAttach(pane);
+  const current = beginTerminalProgramAttach(pane);
+  previous(done);
+  current({ state: "working" });
+  expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("working");
+  beginTerminalProgramAttach(pane)(null);
+  expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
+});
+
+it("keeps live hook decisions and completion attention on the selected pane", () => {
+  const done = { state: "done" } as const;
+  expect(paneProgramIndicator(done, "idle", "task_complete", false, true)).toEqual(done);
+  expect(paneProgramIndicator(done, "idle", "task_complete", false, false)).toBeUndefined();
+  expect(paneProgramIndicator({ state: "error" }, "running", null, false, false)).toBeUndefined();
+  expect(paneProgramIndicator(done, "permission_request", null, false, true)).toBeUndefined();
+  expect(paneProgramIndicator({ state: "idle" }, "idle", null, true, false)).toEqual(done);
+});
+
+it("merges live, extra-space cache and legacy layout titles one field at a time", () => {
+  const owner = owners[0]!;
+  const target = "cs__space-b__8";
+  const saved = {
+    id: "p",
+    label: "8",
+    tmuxWindowName: "8",
+    dynamicTitle: "old",
+    oscTitle: "Saved",
+  };
+  const layout = {
+    id: "terminal",
+    title: "Term",
+    closable: true,
+    layout: "p",
+    panes: { p: saved },
+  };
+  writeCachedOscTitle(owner.scope, target, "Scoped topic");
+  const live = {
+    id: "p",
+    label: "8",
+    workspaceId: owner.workspace,
+    sessionId: "s",
+    dynamicTitle: "new",
+  };
+  expect(hydratePersistedTab(owner.scope, layout, new Set(), { p: live })?.panes.p).toMatchObject({
+    dynamicTitle: "new",
+    oscTitle: "Scoped topic",
+  });
 });

@@ -1,23 +1,11 @@
+import type { AgentOccupancy, AgentToolType } from "./events";
 import type { TerminalProgramStatus } from "./terminal";
 
 export type AgentSessionSurface = "terminal" | "chat";
 
 export type AgentSessionGroupKey = "permission" | "attention" | "running" | "done";
 
-export type AgentSessionTool =
-  | "claude-code"
-  | "codex"
-  | "cursor"
-  | "gemini"
-  | "antigravity"
-  | "factory-droid"
-  | "kiro"
-  | "opencode"
-  | "ampcode"
-  | "pi"
-  | "hermes"
-  | "grok-build"
-  | "agent";
+export type AgentSessionTool = AgentToolType;
 
 export type AgentSessionStatusSnapshot = {
   program_status?: TerminalProgramStatus | null;
@@ -28,6 +16,8 @@ export type AgentSessionStatusSnapshot = {
   tool: AgentSessionTool | null;
   /** Chat provider id or registered terminal agent id for a reporting program. */
   provider_id?: string | null;
+  /** Current live occupancy. An unread permission in the inbox can outlive its request. */
+  state?: AgentOccupancy | null;
   group_key: AgentSessionGroupKey;
   updated_at: string;
   project_path: string | null;

@@ -170,7 +170,7 @@ pub(super) fn uninstall() -> AgentHookToolStatus {
     if let Some(script_file) = hook_script_path() {
         if script_file.exists() {
             let should_remove = std::fs::read_to_string(&script_file)
-                .map(|content| content.contains(SCRIPT_MARKER))
+                .map(|content| content.lines().nth(1) == Some(SCRIPT_MARKER))
                 .unwrap_or(false);
             if should_remove {
                 let _ = std::fs::remove_file(script_file);
@@ -195,20 +195,17 @@ pub(super) fn check() -> AgentHookToolStatus {
     }
 
     let path_str = config_file.display().to_string();
-    let config_installed = config_file
-        .exists()
-        .then(|| std::fs::read_to_string(&config_file).ok())
-        .flatten()
-        .map(|content| {
-            content.contains(CONFIG_MARKER_PREFIX) || content.contains("agent-hooks/atmos-hook.sh")
-        })
-        .unwrap_or(false);
-    let script_content = hook_script_path()
-        .filter(|path| path.exists())
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let Some(script_file) = hook_script_path() else {
+        return AgentHookToolStatus::not_detected();
+    };
+    let config_installed = std::fs::read_to_string(&config_file).is_ok_and(|content| {
+        // Use the same scoped command matcher as uninstall, without writing.
+        edit_config(&content, &script_file, false).is_ok_and(|without| without != content)
+    });
+    let script_content = std::fs::read_to_string(script_file).ok();
     let script_installed = script_content
         .as_deref()
-        .map(|content| content.contains(SCRIPT_MARKER))
+        .map(|content| content.lines().nth(1) == Some(SCRIPT_MARKER))
         .unwrap_or(false);
 
     installed_status_from_content(
@@ -275,6 +272,7 @@ fn edit_config(current: &str, script: &std::path::Path, install: bool) -> Result
         .find(|s| is_content(s))
         .map_or(2, |s| indentation(s));
     let shell_command = shell_quote_str(&script.to_string_lossy());
+    let mut removed_any = false;
     for event in HOOK_EVENTS {
         let prefix = format!("{}{}:", " ".repeat(key_indent), event);
         let Some(key) = section
@@ -315,6 +313,7 @@ fn edit_config(current: &str, script: &std::path::Path, install: bool) -> Result
                     });
                 if owned {
                     removed = true;
+                    removed_any = true;
                     i = command_index + 1;
                     if i < end
                         && indentation(&section[i]) > indentation(line)
@@ -340,6 +339,9 @@ fn edit_config(current: &str, script: &std::path::Path, install: bool) -> Result
         } else {
             section.splice(key + 1..end, entries);
         }
+    }
+    if !install && !removed_any {
+        return Ok(current.to_owned());
     }
     lines.splice(start..start, section);
     let ending = if current.contains("\r\n") {
@@ -504,6 +506,13 @@ other: 7
             std::fs::read_to_string(&foreign).unwrap(),
             "#!/bin/sh\necho mine"
         );
+    }
+
+    #[test]
+    fn stale_script_mentions_outside_registered_hook_commands_are_untouched() {
+        let script = std::path::Path::new("/opt/hermes/agent-hooks/atmos-hook.sh");
+        let config = "# ATMOS_MANAGED hook: pre_tool_call\r\nother: /opt/hermes/agent-hooks/atmos-hook.sh\nhooks:\n  pre_tool_call:\n    - command: echo /opt/hermes/agent-hooks/atmos-hook.sh\n";
+        assert_eq!(edit_config(config, script, false).unwrap(), config);
     }
 
     #[test]

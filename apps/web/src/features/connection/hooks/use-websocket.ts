@@ -304,11 +304,16 @@ export const useWebSocketStore = create<WebSocketStore>((set, get) => ({
 
         // The host replays pane titles and program status immediately on open.
         // Requests can bootstrap this connection before React providers mount.
-        const { initServerTerminalTitles } =
-          await import("@/features/terminal/lib/terminal-server-title");
-        if (generation !== connectGeneration) return;
-        initServerTerminalTitles();
         const s = ensureSession();
+        try {
+          const { observeServerTerminalTitles } =
+            await import("@/features/terminal/public/server-titles");
+          if (generation !== connectGeneration) return;
+          observeServerTerminalTitles(s);
+        } catch (error) {
+          console.warn("[WebSocket] Could not initialize terminal titles:", error);
+        }
+        if (generation !== connectGeneration) return;
         await s.connect();
         if (generation !== connectGeneration) {
           s.disconnect();

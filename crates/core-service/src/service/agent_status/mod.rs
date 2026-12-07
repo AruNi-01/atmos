@@ -82,6 +82,8 @@ pub enum OccupancyUpdateKind {
     Permission,
     /// Agent reported turn/session finished (Stop, SessionEnd, AgentEnd, …).
     TerminalIdle,
+    /// The same reporting program explicitly transitioned into Done.
+    ProgramDone,
     /// A terminal hook confirmed a successfully completed turn.
     CompletedTurn,
     /// Manual force, interrupt inference, stale TTL, or pane teardown.
@@ -110,10 +112,11 @@ pub(crate) fn agent_notify_intent(
         return Some(AgentAttentionReason::PermissionRequest);
     }
     if state == AgentOccupancy::Idle
-        && matches!(
-            previous_state,
-            Some(AgentOccupancy::Running) | Some(AgentOccupancy::PermissionRequest)
-        )
+        && (kind == OccupancyUpdateKind::ProgramDone
+            || matches!(
+                previous_state,
+                Some(AgentOccupancy::Running | AgentOccupancy::PermissionRequest)
+            ))
     {
         return Some(AgentAttentionReason::TaskComplete);
     }

@@ -104,13 +104,13 @@ impl AgentStatusService {
         } else {
             AgentOccupancy::Running
         };
+        // Live output keeps a running tool active. Leave an unchanged approval's
+        // timestamp at the original decision and ignore watcher teardown as activity.
+        if !finished && (next == AgentOccupancy::Running || row.state != next) {
+            row.timestamp = chrono::Utc::now().to_rfc3339();
+        }
         if row.state != next {
             row.state = next;
-            // Closing the observer may race a foreground-ended event with an
-            // earlier timestamp. Only an actual frame is evidence of progress.
-            if !finished {
-                row.timestamp = chrono::Utc::now().to_rfc3339();
-            }
             self.broadcast_state_update(row.clone());
         }
         true

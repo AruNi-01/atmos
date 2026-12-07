@@ -20,6 +20,20 @@ type PaneTitleCacheEntry = {
   oscTitle?: string;
 };
 
+/** Full host snapshots own clears. Older partial entries only supply their recorded fields. */
+export function resolveCachedPaneTitles(
+  host: PaneTitleCacheEntry | undefined,
+  scoped: PaneTitleCacheEntry | undefined,
+  persisted?: { dynamicTitle?: string; oscTitle?: string },
+): { dynamicTitle?: string; oscTitle?: string } {
+  if (host?.hostSnapshot) return { dynamicTitle: host.dynamicTitle, oscTitle: host.oscTitle };
+  const fallback = scoped?.hostSnapshot ? undefined : persisted;
+  return {
+    dynamicTitle: host?.dynamicTitle ?? scoped?.dynamicTitle ?? fallback?.dynamicTitle,
+    oscTitle: host?.oscTitle ?? scoped?.oscTitle ?? fallback?.oscTitle,
+  };
+}
+
 /** workspaceId → tmuxWindowName → titles */
 type TitleCache = Record<string, Record<string, PaneTitleCacheEntry>>;
 

@@ -23,6 +23,7 @@ import { Inbox, List } from "lucide-react";
 import { hasCompletedHookForPane } from "@/features/agent/store/agent-status-idle";
 import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
 import { useTerminalProgramStatuses } from "@/features/terminal/store/terminal-program-status-store";
+import { TerminalPaneAgentStatus } from "@/features/terminal/components/TerminalPaneAgentStatus";
 import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
@@ -252,6 +253,9 @@ export function TerminalTabAgentIndicatorWithPanes({
         .filter((id): id is string => id !== null),
     [contextId, panesRecord, sourcePaneId],
   );
+  if (stablePaneIds.length === 1) {
+    return <TerminalPaneAgentStatus contextId={contextId} paneId={stablePaneIds[0]!} compact />;
+  }
   return <TerminalTabAgentIndicator stablePaneIds={stablePaneIds} />;
 }
 

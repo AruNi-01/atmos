@@ -54,6 +54,9 @@ pub struct AgentSessionStatusSnapshot {
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_status: Option<TerminalProgramStatus>,
+    /// Current occupancy from a live session. An attention latch can outlive it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AgentOccupancy>,
     pub group_key: WorkspaceAgentGroupKey,
     pub updated_at: String,
     pub project_path: Option<String>,
@@ -415,6 +418,7 @@ impl AgentStatusService {
                     tool: row.tool.as_deref().and_then(parse_tool),
                     provider_id: None,
                     program_status: None,
+                    state: None,
                     group_key: WorkspaceAgentGroupKey::Done,
                     updated_at: row.updated_at,
                     project_path: none_if_empty(row.project_path),
@@ -451,7 +455,14 @@ impl AgentStatusService {
                     surface_id: surface_id_for(
                         &session.session_id,
                         surface,
-                        session.surface_id.clone(),
+                        if surface == AgentSurface::Terminal {
+                            session
+                                .pane_id
+                                .clone()
+                                .or_else(|| session.surface_id.clone())
+                        } else {
+                            session.surface_id.clone()
+                        },
                     ),
                     tool,
                     provider_id: session
@@ -459,6 +470,7 @@ impl AgentStatusService {
                         .clone()
                         .or_else(|| previous.as_ref().and_then(|row| row.provider_id.clone())),
                     program_status: session.program_status.clone(),
+                    state: Some(session.state),
                     group_key: session.group_key(latch.map(|item| item.reason)),
                     updated_at: session.timestamp.clone(),
                     project_path,
@@ -510,6 +522,7 @@ impl AgentStatusService {
                     tool,
                     provider_id: previous.as_ref().and_then(|row| row.provider_id.clone()),
                     program_status: None,
+                    state: None,
                     group_key: resolve_workspace_agent_group_key(
                         AgentOccupancy::Idle,
                         Some(latch.reason),
@@ -642,6 +655,7 @@ impl AgentStatusService {
                 tool: Some(super::provider_to_tool(&chat.provider_id)),
                 provider_id: Some(chat.provider_id.clone()),
                 program_status: None,
+                state: None,
                 group_key: WorkspaceAgentGroupKey::Done,
                 updated_at: chat.updated_at.clone(),
                 project_path: none_if_empty(Some(chat.cwd.clone())),
@@ -877,6 +891,61 @@ mod tests {
         assert!(groups
             .iter()
             .all(|row| row.group_key != WorkspaceAgentGroupKey::Done));
+    }
+
+    #[tokio::test]
+    async fn session_agent_permission_bucket_only_restores_a_live_request_at_its_stable_pane() {
+        let service = AgentStatusService::new();
+        let pane = "ws-review:7";
+        let session_id = "hook-session";
+        let ctx = pane_ctx("ws-review", pane);
+        service.update_state(
+            session_id,
+            AgentToolType::Codex,
+            AgentOccupancy::PermissionRequest,
+            None,
+            &ctx,
+            OccupancyUpdateKind::Permission,
+        );
+        let live = AgentSessionLiveSet {
+            open_terminal_panes: Some(HashSet::from([pane.to_string()])),
+            ..AgentSessionLiveSet::default()
+        };
+        let rows = service
+            .list_live_agent_sessions(live.clone())
+            .await
+            .expect("live sessions");
+        let row = session_by_id(&rows, session_id);
+        assert_eq!(row.surface_id.as_deref(), Some(pane));
+        assert_eq!(row.state, Some(AgentOccupancy::PermissionRequest));
+        assert_eq!(row.group_key, WorkspaceAgentGroupKey::Permission);
+
+        // Retiring the live record leaves an independently retained reminder.
+        service.sessions.write().remove(session_id);
+        let rows = service
+            .list_agent_session_statuses()
+            .await
+            .expect("latches");
+        let latch = session_by_id(&rows, pane);
+        assert_eq!(latch.group_key, WorkspaceAgentGroupKey::Permission);
+        assert_eq!(latch.state, None);
+
+        // The next session in this pane has its own live occupancy.
+        service.update_state(
+            "new-hook",
+            AgentToolType::Codex,
+            AgentOccupancy::Running,
+            None,
+            &ctx,
+            OccupancyUpdateKind::Progress,
+        );
+        let rows = service
+            .list_live_agent_sessions(live)
+            .await
+            .expect("new session");
+        let row = session_by_id(&rows, "new-hook");
+        assert_eq!(row.group_key, WorkspaceAgentGroupKey::Permission);
+        assert_eq!(row.state, Some(AgentOccupancy::Running));
     }
 
     #[tokio::test]
@@ -1489,6 +1558,7 @@ mod tests {
             tool: None,
             provider_id: None,
             program_status: None,
+            state: None,
             group_key,
             updated_at: updated_at.to_string(),
             project_path: None,

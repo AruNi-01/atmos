@@ -1,7 +1,10 @@
 "use client";
 
 import { TerminalProgramIndicator } from "./TerminalProgramIndicator";
-import { useTerminalProgramStatuses } from "../store/terminal-program-status-store";
+import {
+  paneProgramIndicator,
+  useTerminalProgramStatuses,
+} from "../store/terminal-program-status-store";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
 import { hasCompletedHookForPane } from "@/features/agent/store/agent-status-idle";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
@@ -15,8 +18,10 @@ import { AGENT_STATE, useAgentStatusStore } from "@/features/agent/store/agent-s
  */
 export function TerminalPaneAgentStatus({
   paneId,
+  compact = false,
 }: {
   paneId: string;
+  compact?: boolean;
   /** Kept for call-site compatibility; status is pane-scoped only. */
   contextId: string;
 }) {
@@ -25,32 +30,40 @@ export function TerminalPaneAgentStatus({
   // whenever any one of them has an agent active.
   const paneState = useAgentStatusStore((s) => s.getAgentStateForPaneId(paneId));
   const hookCompleted = useAgentStatusStore((s) => hasCompletedHookForPane(s.sessions, paneId));
+  const reportedDone = useAgentStatusStore(
+    (s) => s.sessions.get(paneId)?.program_status?.state === "done",
+  );
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(paneId)?.reason ?? null);
 
   const status = useTerminalProgramStatuses((statuses) => statuses.get(paneId));
-  if (
-    status &&
-    (paneState !== AGENT_STATE.PERMISSION_REQUEST ||
-      (status.state === "blocked" && status.kind === "permission"))
-  ) {
-    return <TerminalProgramIndicator status={status} />;
-  }
+  const program = paneProgramIndicator(
+    status,
+    paneState,
+    attentionReason,
+    hookCompleted,
+    reportedDone,
+  );
+  if (program) return <TerminalProgramIndicator status={program} compact={compact} />;
 
   if (paneState !== AGENT_STATE.IDLE) {
     return (
       <AgentStatusIndicator
         state={paneState}
-        variant="full"
-        placement="terminal_panel"
+        variant={compact ? "compact" : "full"}
+        placement={compact ? "center_terminal" : "terminal_panel"}
         className="shrink-0"
       />
     );
   }
 
-  if (hookCompleted) return <TerminalProgramIndicator status={{ state: "done" }} />;
-
   if (attentionReason) {
-    return <AgentAttentionIndicator reason={attentionReason} className="shrink-0" size={14} />;
+    return (
+      <AgentAttentionIndicator
+        reason={attentionReason}
+        className="shrink-0"
+        size={compact ? 12 : 14}
+      />
+    );
   }
 
   return null;

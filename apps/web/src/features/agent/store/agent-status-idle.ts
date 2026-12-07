@@ -123,8 +123,17 @@ export function hasCompletedHookForPane(
   sessions: ReadonlyMap<string, IdleDismissableSession>,
   paneId: string,
 ): boolean {
-  const session = findSessionForPaneId(sessions, paneId);
-  return session?.state === "idle" && session.hook_completed === true;
+  const id = paneId.trim();
+  if (!id) return false;
+  for (const [key, session] of sessions) {
+    if (
+      session.state === "idle" &&
+      session.hook_completed &&
+      sessionBelongsToPane(key, session, id, false)
+    )
+      return true;
+  }
+  return false;
 }
 
 /** Aggregate live agent state for one Agent Chat id (`chat:{id}` or surface_id). */

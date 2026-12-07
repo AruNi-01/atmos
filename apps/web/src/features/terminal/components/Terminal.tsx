@@ -34,6 +34,7 @@ import {
   subscribeVisualActivePaintId,
 } from "@/app-shell/workspace-surface-activity";
 import type { TerminalProps, TerminalSnapshot } from "../types/index";
+import { stableAgentPaneId } from "../store/terminal-store-helpers";
 import { getRuntimeApiConfig, wsBase } from "@/shared/lib/desktop-runtime";
 import { createTerminalLinkProvider } from "../lib/terminal-link-routing";
 import {
@@ -736,6 +737,8 @@ const Terminal = ({
     disconnect,
   } = useTerminalWebSocket({
     url: wsUrl,
+    programPaneId:
+      !noTmux && tmuxWindowName ? stableAgentPaneId(workspaceId, tmuxWindowName) : undefined,
     sessionId,
     workspaceId,
     onOutput: handleOutput,

@@ -20,6 +20,7 @@ export function sessionsOccupancyFingerprint(
         session.session_id,
         session.state,
         session.context_id,
+        session.provider_id,
         session.program_status?.state,
         session.program_status?.kind,
         session.program_status?.app,

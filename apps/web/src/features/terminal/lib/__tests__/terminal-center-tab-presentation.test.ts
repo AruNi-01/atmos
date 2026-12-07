@@ -291,6 +291,17 @@ describe("resolveTerminalCenterTabPresentation", () => {
     }
   });
 
+  it("discards unrelated pipelines even with a persisted agent brand", () => {
+    const current = pane({
+      id: "a",
+      label: "1",
+      agent: claudeAgent,
+      dynamicTitle: "node",
+      oscTitle: "git status | cat",
+    });
+    expect(resolvePaneToolbarTitle(current).displayTitle).not.toContain("git status");
+  });
+
   it("keeps numeric OSC and custom titles without leaking the attach index", () => {
     const options = {
       fallbackTitle: "6",
@@ -552,7 +563,14 @@ describe("reported pane identity", () => {
       command: "/usr/local/bin/internal",
       iconType: "custom" as const,
     };
-    for (const app of ["internal-bot", "internal"]) {
+    for (const app of [
+      "internal-bot",
+      "internal",
+      "internal.exe",
+      "INTERNAL.CMD",
+      "internal.bat",
+      "internal.sh",
+    ]) {
       expect(
         resolveTerminalCenterTabPresentation({
           ...options,
@@ -611,6 +629,13 @@ describe("reported pane identity", () => {
     expect(
       resolveTerminalCenterTabPresentation({ ...options, reportedApp: null }).toolbarAgent,
     ).toBeUndefined();
+    expect(
+      resolveTerminalCenterTabPresentation({
+        ...options,
+        panes: { a: { ...panes.a, dynamicTitle: "claude" } },
+        reportedApp: null,
+      }).toolbarAgent?.id,
+    ).toBe("claude");
     const unknown = resolveTerminalCenterTabPresentation({
       ...options,
       reportedApp: "custom-build-tool",

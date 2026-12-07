@@ -42,10 +42,16 @@ pub struct TerminalTitleUpdate {
 #[derive(Debug, Clone)]
 pub(crate) enum TerminalStatusEvent {
     Program(TerminalTitleUpdate),
+    Rebound(TerminalTitleUpdate),
     ForegroundEnded {
         pane: String,
         at: chrono::DateTime<chrono::Utc>,
     },
+}
+
+pub(crate) struct TerminalStatusSnapshot {
+    pub titles: Vec<TerminalTitleUpdate>,
+    pub foreground_ends: HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +82,7 @@ pub struct TitleHub {
 struct HubInner {
     records: Mutex<HashMap<String, TerminalTitleUpdate>>,
     panes: Mutex<HashMap<String, ObservedPane>>,
+    foreground_ends: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     pending: Mutex<HashMap<String, Instant>>,
     started: Mutex<bool>,
     wake: Condvar,
@@ -217,8 +224,70 @@ impl TitleStream {
         self.scanner = OscScanner::default();
     }
 
-    pub fn set_session_id(&mut self, session_id: String) {
-        self.identity.session_id = session_id;
+    /// Reattach the same physical pane without cutting a fragmented report.
+    pub fn rebind(&mut self, identity: TitleIdentity) {
+        let mut panes = self
+            .hub
+            .inner
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_key = self.identity.key();
+        if !panes
+            .get(&old_key)
+            .is_some_and(|p| Arc::ptr_eq(&p.owner, &self.owner))
+        {
+            return;
+        }
+        let key = identity.key();
+        let mut row = self
+            .hub
+            .inner
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&old_key)
+            .cloned();
+        let moved = key != old_key;
+        if moved {
+            let pane = panes.remove(&old_key).expect("verified pane owner");
+            pane.cursor_screen.lock().take();
+            self.hub.remove_record(&old_key);
+            // A destination key may still have a persisted title from its old pane.
+            self.hub.remove_record(&key);
+            panes.insert(key.clone(), pane);
+        }
+        self.identity = identity;
+        if let Some(ref mut row) = row {
+            if !moved
+                && row.session_id == self.identity.session_id
+                && row.tmux_window_index == self.identity.tmux_window_index
+            {
+                return;
+            }
+            row.workspace_id.clone_from(&self.identity.workspace_id);
+            row.tmux_window_name
+                .clone_from(&self.identity.tmux_window_name);
+            row.tmux_window_index = self.identity.tmux_window_index;
+            row.session_id.clone_from(&self.identity.session_id);
+            let mut records = self
+                .hub
+                .inner
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            records.insert(key, row.clone());
+            if moved && row.program_status.is_some() {
+                let _ = self
+                    .hub
+                    .inner
+                    .status_events
+                    .send(TerminalStatusEvent::Rebound(row.clone()));
+            }
+            let _ = self.hub.inner.events.send(row.clone());
+            drop(records);
+            persist_records(&self.hub.inner);
+        }
     }
 
     /// Late notifications from a replaced observer must not retire a new pane.
@@ -273,6 +342,7 @@ impl TitleHub {
         let inner = Arc::new(HubInner {
             records: Mutex::new(records),
             panes: Mutex::new(HashMap::new()),
+            foreground_ends: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             started: Mutex::new(false),
             wake: Condvar::new(),
@@ -305,29 +375,56 @@ impl TitleHub {
         self.inner.events.subscribe()
     }
 
-    /// Status sends hold the same lock. The receiver starts exactly after the
-    /// snapshot, including when rebuilding after a lagged broadcast receiver.
     fn foreground_ended(&self, workspace: &str, window: &str) {
         if !workspace.is_empty() && !window.is_empty() {
+            let pane = format!("{workspace}:{window}");
+            let at = chrono::Utc::now();
+            let mut ends = self
+                .inner
+                .foreground_ends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ends.insert(pane.clone(), at);
             let _ = self
                 .inner
                 .status_events
-                .send(TerminalStatusEvent::ForegroundEnded {
-                    pane: format!("{workspace}:{window}"),
-                    at: chrono::Utc::now(),
-                });
+                .send(TerminalStatusEvent::ForegroundEnded { pane, at });
         }
     }
 
+    pub(super) fn acknowledge_foreground_end(&self, pane: &str, at: chrono::DateTime<chrono::Utc>) {
+        let mut ends = self
+            .inner
+            .foreground_ends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ends.get(pane) == Some(&at) {
+            ends.remove(pane);
+        }
+    }
+
+    /// The single host status consumer recovers unconsumed shell boundaries
+    /// together with the current program records on startup and receiver lag.
     pub(super) fn status_feed(
         &self,
     ) -> (
-        Vec<TerminalTitleUpdate>,
+        TerminalStatusSnapshot,
         broadcast::Receiver<TerminalStatusEvent>,
     ) {
         let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ends = self
+            .inner
+            .foreground_ends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rx = self.inner.status_events.subscribe();
-        (records.values().cloned().collect(), rx)
+        (
+            TerminalStatusSnapshot {
+                titles: records.values().cloned().collect(),
+                foreground_ends: std::mem::take(&mut *ends),
+            },
+            rx,
+        )
     }
 
     pub fn list(&self) -> Vec<TerminalTitleUpdate> {
@@ -1037,8 +1134,12 @@ fn extract_command_name(full: &str) -> String {
     // Shell preexec supplies the entire invocation, including quoted environment
     // values. Tokenize without expanding variables or executing substitutions.
     let words = shell_words::split(full).unwrap_or_else(|_| {
-        // An OSC truncated inside a long quoted argument can still name its launcher.
-        full.split_whitespace().take(1).map(str::to_owned).collect()
+        // A preexec payload may end inside a quoted argument. Close that quote
+        // before tokenizing so spaces inside earlier assignments stay grouped.
+        ["'", "\"", " \""]
+            .into_iter()
+            .find_map(|end| shell_words::split(&format!("{full}{end}")).ok())
+            .unwrap_or_default()
     });
     let mut parts = words.iter().map(String::as_str);
     let Some(token) =
@@ -1141,6 +1242,27 @@ mod tests {
         assert!(
             matches!(updates.try_recv(), Ok(TerminalStatusEvent::ForegroundEnded{pane,..}) if pane == "ws:3")
         );
+    }
+
+    #[test]
+    fn shell_boundaries_survive_startup_and_lag_until_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        hub.foreground_ended("ws", "3");
+        let (snapshot, mut live) = hub.status_feed();
+        let initial = snapshot.foreground_ends["ws:3"];
+        hub.foreground_ended("ws", "3");
+        let Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) = live.try_recv() else {
+            panic!("missing live boundary")
+        };
+        hub.acknowledge_foreground_end(&pane, initial);
+        assert_eq!(hub.status_feed().0.foreground_ends[&pane], at);
+        hub.foreground_ended("ws", "4");
+        let Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) = live.try_recv() else {
+            panic!("missing second boundary")
+        };
+        hub.acknowledge_foreground_end(&pane, at);
+        assert!(hub.status_feed().0.foreground_ends.is_empty());
     }
 
     #[test]
@@ -1477,6 +1599,11 @@ mod tests {
             "opencode"
         );
         assert_eq!(extract_command_name("ONLY='a b'"), "");
+        assert_eq!(
+            extract_command_name("sudo command env LABEL='two words' cursor-agent 'unfinished"),
+            "cursor-agent"
+        );
+        assert_eq!(extract_command_name(r#"env TEST="unterminated value"#), "");
     }
 
     #[test]

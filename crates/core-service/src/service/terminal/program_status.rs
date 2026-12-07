@@ -206,8 +206,8 @@ impl ProgramRecords {
             .or(root)
             .or_else(|| self.entries.last())?;
         let mut result = status.clone();
-        if let Some((_, root)) = root {
-            result.app.clone_from(&root.app);
+        if let Some(app) = root.and_then(|(_, root)| root.app.as_ref()) {
+            result.app = Some(app.clone());
         } else if result.app.is_none() {
             let mut parent = id.as_str();
             while let Some((ancestor, _)) = parent.rsplit_once('/') {
@@ -292,7 +292,11 @@ mod tests {
         assert_eq!(records.current().unwrap().state, ProgramState::Idle);
         report(&mut records, "state=clear");
         assert!(records.current().is_none());
+        report(&mut records, "state=idle");
         report(&mut records, "id=task:state=idle:app=parent");
+        report(&mut records, "id=task/child:state=working:app=child");
+        assert_eq!(records.current().unwrap().app.as_deref(), Some("child"));
+        report(&mut records, "id=task/child:state=idle");
         report(&mut records, "id=task/child/deeper:state=blocked:kind=auth");
         assert_eq!(records.current().unwrap().app.as_deref(), Some("parent"));
     }

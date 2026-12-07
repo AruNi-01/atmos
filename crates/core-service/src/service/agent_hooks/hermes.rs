@@ -70,7 +70,7 @@ pub(super) fn handle_event(
 
     use AgentOccupancy::{Idle, PermissionRequest, Running};
     use OccupancyUpdateKind::{
-        CompletedTurn, ForcedIdle, NewTurn, Permission, Progress, QuietIdle,
+        CompletedTurn, ForcedIdle, NewTurn, Permission, Progress, TerminalIdle,
     };
     // Parallel tools may complete while a different tool is still awaiting its native answer.
     let mut by_pane = approvals.0.lock();
@@ -109,7 +109,7 @@ pub(super) fn handle_event(
         {
             return
         }
-        "post_llm_call" => (Idle, QuietIdle),
+        "post_llm_call" => (Idle, TerminalIdle),
         "on_session_end" => {
             let request = NativeApproval::from_payload(payload);
             if let Some(pending) = by_pane.get_mut(&session_id) {
@@ -232,21 +232,20 @@ mod tests {
             "cwd": "/tmp/project",
         });
 
-        handle_event(
-            &service,
-            &NativeApprovals::default(),
-            &running,
-            &AgentStatusContext::default(),
-        );
-        handle_event(
-            &service,
-            &NativeApprovals::default(),
-            &idle,
-            &AgentStatusContext::default(),
-        );
+        let ctx = AgentStatusContext {
+            pane_id: Some("ws:hermes".into()),
+            ..Default::default()
+        };
+        handle_event(&service, &NativeApprovals::default(), &running, &ctx);
+        handle_event(&service, &NativeApprovals::default(), &idle, &ctx);
 
         let sessions = service.get_all_sessions();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].state, AgentOccupancy::Idle);
+        assert_eq!(
+            service.get_all_attention()[0].reason,
+            crate::service::agent_status::AgentAttentionReason::TaskComplete
+        );
+        assert!(!sessions[0].hook_completed);
     }
 }

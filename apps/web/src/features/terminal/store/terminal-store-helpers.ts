@@ -28,6 +28,7 @@ import {
 import {
   normalizeStoredDynamicTitle,
   readCachedTerminalTitles,
+  resolveCachedPaneTitles,
   writeCachedOscTitle,
 } from "@/features/terminal/lib/terminal-dynamic-title-cache";
 import enMessages from "../../../../messages/en.json";
@@ -672,7 +673,7 @@ export function hydratePersistedTab(
 
     const tmuxWindowName = namespacedTmuxWindowName(workspaceId, windowName);
     const hostId = hostIdFromCenterKey(workspaceId);
-    const titles = liveByWindow ?? cachedTitlesForTmuxWindow(workspaceId, tmuxWindowName, pane);
+    const titles = cachedTitlesForTmuxWindow(workspaceId, tmuxWindowName, pane);
 
     validatedPanes[id] = {
       ...pane,
@@ -692,8 +693,8 @@ export function hydratePersistedTab(
       isNewPane: liveByWindow || Boolean(windowName) ? false : true,
       // A live pane wins, then the replayed cache, then legacy layout fields.
       // Not written to the center layout document (title changes are too chatty).
-      dynamicTitle: normalizeStoredDynamicTitle(titles.dynamicTitle),
-      oscTitle: titles.oscTitle,
+      dynamicTitle: normalizeStoredDynamicTitle(liveByWindow?.dynamicTitle ?? titles.dynamicTitle),
+      oscTitle: liveByWindow?.oscTitle ?? titles.oscTitle,
       // Prefer live agent, then persisted agent.
       agent: liveByWindow?.agent ?? pane.agent,
       customLabel: liveByWindow?.customLabel ?? pane.customLabel,
@@ -745,18 +746,13 @@ function cachedTitlesForTmuxWindow(
 ): { oscTitle?: string; dynamicTitle?: string } {
   const hostId = hostIdFromCenterKey(workspaceId);
   const host = readCachedTerminalTitles(hostId, windowName);
-  if (host?.hostSnapshot) {
-    // The host can deliberately clear either or both fields, including while no layout is mounted.
-    return { dynamicTitle: host.dynamicTitle, oscTitle: host.oscTitle };
-  }
   const scoped =
     hostId === workspaceId ? undefined : readCachedTerminalTitles(workspaceId, windowName);
-  const oscTitle = host?.oscTitle ?? scoped?.oscTitle;
-  if (!oscTitle && legacy?.oscTitle) writeCachedOscTitle(hostId, windowName, legacy.oscTitle);
-  return {
-    dynamicTitle: host?.dynamicTitle ?? scoped?.dynamicTitle ?? legacy?.dynamicTitle,
-    oscTitle: oscTitle ?? legacy?.oscTitle,
-  };
+  const titles = resolveCachedPaneTitles(host, scoped, legacy);
+  if (titles.oscTitle && !host?.oscTitle && !scoped?.oscTitle) {
+    writeCachedOscTitle(hostId, windowName, titles.oscTitle);
+  }
+  return titles;
 }
 
 export function createLayoutFromTmuxWindows(
