@@ -71,9 +71,10 @@ export function useTerminalWebSocket({
   >(null);
   const bindingView = useRef({});
   const releaseBinding = useRef<(() => void) | undefined>(undefined);
-  const retired = useRef<{ id: string; error: string; scope: ComputerQueryScope } | undefined>(
-    undefined,
-  );
+  // Retry keeps the intended physical window. Only a verified absence permits a new lookup.
+  const recovery = useRef<
+    { id: string; scope: ComputerQueryScope; absentError?: string } | undefined
+  >(undefined);
   const attempt = useRef(0);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   /** Once disconnect() is called, this ref prevents any further reconnection
@@ -173,7 +174,7 @@ export function useTerminalWebSocket({
       if (!retrySameAttachment) {
         releaseBinding.current?.();
         releaseBinding.current = undefined;
-        retired.current = undefined;
+        recovery.current = undefined;
       }
       // Mark as permanently disconnected - prevents all future reconnection
       // attempts, even from stale onclose handlers of previous WebSocket instances
@@ -219,25 +220,33 @@ export function useTerminalWebSocket({
         // The flag only prevents stale onclose handlers from triggering reconnection.
         disconnectedRef.current = false;
         const started = ++attempt.current;
-        const missing = retired.current;
-        if (missing && !target && programWindowName && workspaceId) {
-          void findReplacementTerminalWindow(
-            workspaceId,
-            programWindowName,
-            missing.id,
-            missing.scope,
-          )
-            .catch(() => undefined)
-            .then((id) => {
-              if (started !== attempt.current || disconnectedRef.current) return;
-              if (!isComputerQueryScopeCurrent(missing.scope)) {
-                retired.current = undefined;
-                return;
-              }
-              if (id) connectRef.current?.(undefined, { id });
-              else onError?.(missing.error);
-            });
-          return;
+        const previous = recovery.current;
+        if (urlOverride && !target) recovery.current = undefined;
+        if (previous && !target && !urlOverride) {
+          if (!isComputerQueryScopeCurrent(previous.scope)) {
+            recovery.current = undefined;
+            return;
+          }
+          if (previous.absentError && programWindowName && workspaceId) {
+            void findReplacementTerminalWindow(
+              workspaceId,
+              programWindowName,
+              previous.id,
+              previous.scope,
+            )
+              .catch(() => undefined)
+              .then((id) => {
+                if (started !== attempt.current || disconnectedRef.current) return;
+                if (!isComputerQueryScopeCurrent(previous.scope)) {
+                  recovery.current = undefined;
+                  return;
+                }
+                if (id) connectRef.current?.(undefined, { id });
+                else onError?.(previous.absentError);
+              });
+            return;
+          }
+          target = { id: previous.id, verify: true };
         }
         const ownWindow =
           workspaceId && programWindowName
@@ -251,6 +260,7 @@ export function useTerminalWebSocket({
             programWindowName &&
             getAttachedTerminalWindow(workspaceId, programWindowName));
         const scope = getComputerQueryScope();
+        if (target) recovery.current = { id: target.id, scope };
         const ws = new WebSocket(terminalReattachUrl(connectUrl, boundWindow, !urlOverride));
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
@@ -315,7 +325,6 @@ export function useTerminalWebSocket({
                     ws.close();
                     break;
                   }
-                  retired.current = undefined;
                   const result = finishAttach?.(
                     message.program_status,
                     message.revision,
@@ -325,9 +334,11 @@ export function useTerminalWebSocket({
                     // This socket opened before a physical miss. Its ACK might
                     // be queued from the old tmux server or from a host retry.
                     invalidatedWindow = message.tmux_window_id;
+                    recovery.current = { id: invalidatedWindow, scope };
                     ws.close();
                     break;
                   }
+                  recovery.current = undefined;
                   attached = true;
                   retryCount = 0;
                   onAttached?.(message.snapshot);
@@ -346,21 +357,19 @@ export function useTerminalWebSocket({
                 }
                 break;
               case "terminal_error":
-                if (
-                  (!target || target.verify) &&
-                  boundWindow &&
-                  isRetiredTerminalWindow(message.error, boundWindow)
-                ) {
-                  retired.current = { id: boundWindow, error: message.error, scope };
+                if (boundWindow && isRetiredTerminalWindow(message.error, boundWindow)) {
+                  recovery.current = { id: boundWindow, absentError: message.error, scope };
                   if (workspaceId && programWindowName && isComputerQueryScopeCurrent(scope)) {
                     retireMissingTerminalWindow(workspaceId, programWindowName, boundWindow);
                   }
-                  finishAttach?.();
-                  wsRef.current = null;
-                  ws.close();
-                  setIsConnected(false);
-                  connectRef.current?.();
-                  break;
+                  if (!target || target.verify) {
+                    finishAttach?.();
+                    wsRef.current = null;
+                    ws.close();
+                    setIsConnected(false);
+                    connectRef.current?.();
+                    break;
+                  }
                 }
                 // Host attach/create failures have already exhausted the host's retries.
                 fatal = true;

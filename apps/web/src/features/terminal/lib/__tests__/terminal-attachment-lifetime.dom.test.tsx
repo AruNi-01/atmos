@@ -367,6 +367,10 @@ for (const outcome of [
   "replacement failed",
   "replacement reconnects",
   "replacement retries exhausted",
+  "manual transport retry",
+  "manual confirmed absent",
+  "new after failure",
+  "host switch after failure",
   "different window",
   "scope change",
   "invalidated again",
@@ -379,20 +383,27 @@ for (const outcome of [
     async (root, container) => {
       const before = useConnectionStore.getState();
       const wsBefore = useWebSocketStore.getState();
-      const retryTransport =
-        outcome === "replacement reconnects" || outcome === "replacement retries exhausted";
+      const exhausted =
+        outcome === "replacement retries exhausted" || outcome === "manual transport retry";
+      const retryTransport = outcome === "replacement reconnects" || exhausted;
       const unique =
         outcome === "unique replacement" || outcome === "replacement failed" || retryTransport;
+      const rejected = [
+        "invalidated again",
+        "manual confirmed absent",
+        "new after failure",
+        "host switch after failure",
+      ].includes(outcome);
+      const manualWindow = exhausted ? "@9" : rejected ? "@2" : undefined;
+      let candidates = (unique ? ["@9", "@9"] : ["@8", "@9"]).map((id) => ({
+        workspace_id: "w",
+        tmux_window_name: "pane",
+        tmux_window_id: id,
+      }));
       const requests: unknown[] = [];
       const send = async (action: string, data: unknown) => {
         requests.push([action, data]);
-        return {
-          candidates: (unique ? ["@9", "@9"] : ["@8", "@9"]).map((id) => ({
-            workspace_id: "w",
-            tmux_window_name: "pane",
-            tmux_window_id: id,
-          })),
-        };
+        return { candidates };
       };
       useWebSocketStore.setState({
         connectionState: "connected",
@@ -423,7 +434,7 @@ for (const outcome of [
         useEffect(() => {
           controls = current;
         });
-        if (failed && outcome === "invalidated again") {
+        if (failed && manualWindow) {
           return (
             <NextIntlClientProvider
               locale="zh"
@@ -440,7 +451,13 @@ for (const outcome of [
                   current.disconnect(true);
                   current.connect();
                 }}
-                onCreateNew={() => {}}
+                onCreateNew={() => {
+                  setFailed(false);
+                  current.disconnect();
+                  current.connect(
+                    "ws://localhost/ws/terminal/sess?workspace_id=w&terminal_name=pane",
+                  );
+                }}
                 containerRef={{ current: null }}
                 currentTheme={{}}
                 isDark={false}
@@ -463,10 +480,10 @@ for (const outcome of [
         }
         return null;
       }
-      const row = (id: string, revision: number) =>
+      const row = (id: string, revision: number, name = "pane") =>
         applyServerTerminalTitle({
           workspace_id: "w",
-          tmux_window_name: "pane",
+          tmux_window_name: name,
           tmux_window_id: id,
           session_id: "sess",
           revision,
@@ -505,7 +522,7 @@ for (const outcome of [
         expect(proof.id).toBe("@2");
         await act(async () => {
           if (outcome === "scope change") useConnectionStore.getState().bumpConnectionEpoch();
-          if (outcome === "invalidated again") retireMissingTerminalWindow("w", "pane", "@2");
+          if (rejected) retireMissingTerminalWindow("w", "pane", "@2");
           const absent = () =>
             proof.receive({
               type: "terminal_error",
@@ -527,7 +544,7 @@ for (const outcome of [
               }
               replacement.onopen?.();
             }
-            if (outcome === "replacement retries exhausted") {
+            if (exhausted) {
               replacement.onerror?.();
               replacement.drop();
             } else if (outcome === "replacement failed") {
@@ -554,7 +571,7 @@ for (const outcome of [
             proof.drop();
           } else {
             ack(proof, outcome === "different window" ? "@3" : "@2", 21, "blocked");
-            if (outcome === "invalidated again" || outcome === "different window") proof.drop();
+            if (rejected || outcome === "different window") proof.drop();
           }
         });
         if (outcome === "same revision" || outcome === "new revision") {
@@ -571,12 +588,8 @@ for (const outcome of [
           expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
           expect(views).toBeEmpty();
         }
-        const fallbackError = [
-          "different window",
-          "invalidated again",
-          "early close",
-          "replacement retries exhausted",
-        ].includes(outcome);
+        const fallbackError =
+          rejected || exhausted || outcome === "different window" || outcome === "early close";
         expect(errors).toEqual(
           fallbackError
             ? [undefined]
@@ -586,13 +599,10 @@ for (const outcome of [
                 ? ["tmux window @9 is absent from this workspace"]
                 : [],
         );
-        expect(requests).toEqual(
-          unique || outcome === "absent"
-            ? [["terminal_workspace_candidates", { workspace_id: "w" }]]
-            : [],
-        );
+        const lookup = ["terminal_workspace_candidates", { workspace_id: "w" }];
+        expect(requests).toEqual(unique || outcome === "absent" ? [lookup] : []);
         expect(TestSocket.sockets).toHaveLength(retryTransport ? 5 : unique ? 3 : 2);
-        if (outcome === "invalidated again") {
+        if (manualWindow) {
           const labels = zh.Terminal.chrome;
           const buttons = [...container.querySelectorAll("button")];
           expect(container.textContent).toContain(labels.status.restoreFailed);
@@ -600,15 +610,61 @@ for (const outcome of [
             labels.actions.new,
             labels.actions.retry,
           ]);
+          // The intended window has moved, and another window now owns its old name.
+          row(manualWindow, 33, "renamed");
+          row("@17", 34);
+          candidates = [
+            { workspace_id: "w", tmux_window_name: "renamed", tmux_window_id: manualWindow },
+            { workspace_id: "w", tmux_window_name: "pane", tmux_window_id: "@17" },
+          ];
+          let expectedWindow: string = manualWindow;
+          let extraSockets = 1;
+          if (outcome === "host switch after failure") {
+            useConnectionStore.getState().bumpConnectionEpoch();
+            await act(async () => buttons[1]!.click());
+            expect(TestSocket.sockets).toHaveLength(2);
+            expect(requests).toBeEmpty();
+            expect(views).toBeEmpty();
+            return;
+          }
           await act(async () => {
-            buttons[1]!.click();
-            ack(TestSocket.sockets.at(-1)!, "@2", 27, "working");
+            const create = outcome === "new after failure";
+            await until("socket", () => buttons[create ? 0 : 1]!.click());
+            let fresh = TestSocket.sockets.at(-1)!;
+            expect(fresh.id).toBe(create ? null : manualWindow);
+            if (create) {
+              expect(new URL(fresh.url).searchParams.get("terminal_name")).toBe("pane");
+              expectedWindow = "@20";
+            } else if (outcome === "manual transport retry") {
+              fresh.onopen?.();
+              await until("socket", () => fresh.drop());
+              fresh = TestSocket.sockets.at(-1)!;
+              expect(fresh.id).toBe(manualWindow);
+              extraSockets++;
+            } else if (outcome === "manual confirmed absent") {
+              expect(requests).toBeEmpty();
+              candidates = candidates.filter((row) => row.tmux_window_id !== manualWindow);
+              await until("socket", () =>
+                fresh.receive({
+                  type: "terminal_error",
+                  error: `tmux window ${manualWindow} is absent from this workspace`,
+                }),
+              );
+              fresh = TestSocket.sockets.at(-1)!;
+              expectedWindow = "@17";
+              expect(fresh.id).toBe(expectedWindow);
+              extraSockets++;
+            }
+            ack(fresh, expectedWindow, 37, "working");
           });
-          expect(getAttachedTerminalWindow("w", "pane")).toBe("@2");
+          expect(getAttachedTerminalWindow("w", "pane")).toBe(expectedWindow);
+          expect(useTerminalProgramStatuses.getState().get("w:pane")?.state).toBe("working");
           expect(views).toEqual(["attached"]);
           expect(errors).toHaveLength(1);
-          expect(requests).toBeEmpty();
-          expect(TestSocket.sockets).toHaveLength(3);
+          expect(requests).toEqual(
+            exhausted || outcome === "manual confirmed absent" ? [lookup] : [],
+          );
+          expect(TestSocket.sockets).toHaveLength((exhausted ? 5 : 2) + extraSockets);
         }
       } finally {
         useWebSocketStore.setState(wsBefore, true);
