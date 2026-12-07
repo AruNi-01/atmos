@@ -24,6 +24,7 @@ export const WS_ACTIONS = [
   "md_live_bridge_register",
   "md_live_bridge_unregister",
   "md_live_agent_dispatch_result",
+  "git_discover_repositories",
   "git_get_status",
   "git_get_status_batch",
   "git_get_head_commit",

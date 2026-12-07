@@ -14,6 +14,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -27,6 +29,7 @@ import {
 } from "@workspace/ui";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 
+import type { ChangesRepositoryPicker } from "@/features/git/components/ChangesRepositoryCards";
 import { useGitLogInfinite } from "@/features/git/hooks/use-git-log-infinite";
 import { useSidebarUiPrefs } from "@/shared/stores/use-ui-pref-hooks";
 import { cn } from "@/shared/lib/utils";
@@ -48,7 +51,7 @@ interface ChangesScopeMenuProps {
   onOpenHistory?: () => void;
 }
 
-interface ChangesToolbarProps extends ChangesScopeMenuProps {
+interface ChangesToolbarProps extends ChangesScopeMenuProps, Partial<ChangesRepositoryPicker> {
   className?: string;
   isBusy?: boolean;
   onStageAll?: () => Promise<void> | void;
@@ -225,6 +228,8 @@ export function ChangesToolbar({
   onTrashUntracked,
   open,
   repoPath,
+  repositories = [],
+  onSelectRepository,
   branchKey,
   scope,
   selectedCommitHash,
@@ -306,7 +311,26 @@ export function ChangesToolbar({
               <SlidersHorizontal className="size-3.5" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-40">
+          <DropdownMenuContent align="end" className="w-56">
+            {repositories.length > 0 ? (
+              <>
+                <DropdownMenuLabel className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                  {t("changes.repositories.section")}
+                </DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  className="max-h-48 overflow-y-auto"
+                  value={repoPath ?? ""}
+                  onValueChange={onSelectRepository}
+                >
+                  {repositories.map((repo) => (
+                    <DropdownMenuRadioItem key={repo.path} value={repo.path} title={repo.path}>
+                      <span className="truncate">{repo.relative_path || repo.name}</span>
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+                <DropdownMenuSeparator />
+              </>
+            ) : null}
             <DropdownMenuLabel className="px-2 py-1 text-xs font-medium text-muted-foreground">
               {t("changes.view.section")}
             </DropdownMenuLabel>

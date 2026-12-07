@@ -1,5 +1,6 @@
 "use client";
 
+import { getProjectGitValidation } from "@/features/project/lib/project-git-validation";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import {
@@ -433,6 +434,7 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isGitRepo, setIsGitRepo] = useState<boolean | null>(null);
+  const [hasNestedGitRepo, setHasNestedGitRepo] = useState(false);
   const [showFileBrowser, setShowFileBrowser] = useState(false);
   const [isPickingDirectory, setIsPickingDirectory] = useState(false);
   const pathValidationSeq = useRef(0);
@@ -448,6 +450,7 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
       setIsValidating(false);
       setValidationError(null);
       setIsGitRepo(null);
+      setHasNestedGitRepo(false);
       return;
     }
 
@@ -456,6 +459,7 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
     setIsValidating(true);
     setValidationError(null);
     setIsGitRepo(null);
+    setHasNestedGitRepo(false);
 
     const timeoutId = setTimeout(async () => {
       try {
@@ -465,9 +469,17 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
           if (result.suggested_name) {
             setName((current) => current || result.suggested_name || "");
           }
-          setIsGitRepo(result.is_git_repo);
-          if (!result.is_git_repo) {
-            setValidationError(t("project.validation.notGitRepo"));
+          const gitValidation = getProjectGitValidation(result);
+          setIsGitRepo(gitValidation === "root");
+          setHasNestedGitRepo(gitValidation === "nested");
+          if (gitValidation === "empty" || gitValidation === "incomplete") {
+            setValidationError(
+              t(
+                gitValidation === "incomplete"
+                  ? "project.validation.gitScanIncomplete"
+                  : "project.validation.notGitRepo",
+              ),
+            );
           }
         } else {
           setValidationError(result.error || t("project.validation.invalid"));
@@ -495,6 +507,7 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
         setName(suggestedName);
       }
       setIsGitRepo(null);
+      setHasNestedGitRepo(false);
       setIsValidating(true);
       setValidationError(null);
     },
@@ -1179,7 +1192,11 @@ export default function OnboardingPage({ onComplete }: OnboardingPageProps) {
                         {isGitRepo !== null && !validationError && (
                           <p className="flex items-center gap-1.5 text-[10px] text-emerald-500">
                             <CheckCircle2 className="size-3" />
-                            {t("project.validation.gitRepo")}
+                            {t(
+                              hasNestedGitRepo
+                                ? "project.validation.nestedGitRepo"
+                                : "project.validation.gitRepo",
+                            )}
                           </p>
                         )}
 

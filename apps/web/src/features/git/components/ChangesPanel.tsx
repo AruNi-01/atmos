@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Check, Button, ScrollArea } from "@workspace/ui";
 import { FileDiff, FolderOpen, GitBranch } from "lucide-react";
@@ -15,14 +15,17 @@ import { useGitStatusQuery } from "@/features/git/hooks/use-git-status-query";
 import {
   computeCompareParams,
   selectCompareChangedFiles,
-  isCompareQueryEnabled,
   EMPTY_CHANGED_FILES,
   collectStageAllPaths,
 } from "@/features/git/lib/git-query-options";
 import { useOpenGitHistoryCenterTab } from "@/features/git/hooks/use-open-git-history-center-tab";
 import { useGitHistoryCenterTabStore } from "@/features/git/store/use-git-history-center-tab";
-import { useChangesScopeBridge } from "@/features/git/store/use-changes-scope-bridge";
-import { buildDiffGroupPath } from "@/features/diff/lib/diff-editor-paths";
+import {
+  buildDiffGroupPath,
+  getDiffGroupKind,
+  getDiffGroupRepository,
+} from "@/features/diff/lib/diff-editor-paths";
+import type { ChangesRepositoryPicker } from "@/features/git/components/ChangesRepositoryCards";
 import { useEditorStore } from "@/features/editor/store/use-editor-store";
 import { activateCenterChromeTab } from "@/app-shell/center-stage-activate";
 import type { GitChangedFile } from "@/api/ws-api";
@@ -42,24 +45,6 @@ function sumChangeCounts(files: GitChangedFile[]) {
   );
 }
 
-interface ChangesScopeState {
-  key: string;
-  scope: ChangesDiffScope;
-  selectedCommitHash: string | null;
-  menuOpen: boolean;
-  autoSelectScope: boolean;
-}
-
-function defaultChangesScopeState(key: string): ChangesScopeState {
-  return {
-    key,
-    scope: "branch",
-    selectedCommitHash: null,
-    menuOpen: false,
-    autoSelectScope: true,
-  };
-}
-
 export function ChangesPanel({
   contextId,
   currentProject,
@@ -67,23 +52,24 @@ export function ChangesPanel({
   currentWorkspace,
   projectId,
   workspaceId,
-}: {
+  activeDiffGroupPath,
+  repositories,
+  onSelectRepository,
+}: ChangesRepositoryPicker & {
   contextId: string | null;
   currentProject?: Project;
   currentProjectPath: string | null;
   currentWorkspace?: Workspace;
   projectId: string | null;
   workspaceId: string | null;
+  activeDiffGroupPath?: string;
 }) {
   const t = useTranslations("AppShell.chrome");
   const { openGitHistoryTab } = useOpenGitHistoryCenterTab();
-  const selectHistoryCommit = useGitHistoryCenterTabStore((s) => s.selectCommit);
   const [sidebarUi] = useSidebarUiPrefs();
   const changesFileViewMode = sidebarUi.changesFileViewMode;
 
   const {
-    compareMode,
-    compareBaseRef,
     stageFiles,
     unstageFiles,
     discardUnstagedChanges,
@@ -91,25 +77,36 @@ export function ChangesPanel({
     unstageAll,
     discardAllUnstaged,
     discardAllUntracked,
-    compareAgainstDefaultBranch,
-    compareAgainstRef,
-    compareWorktreeChanges,
-    resetCompareMode,
+    fetchChanges,
     isLoading: isMutating,
   } = useGitStore();
 
   const worktreeQuery = useGitChangedFilesQuery(currentProjectPath, GIT_WORKTREE_PARAMS);
   const statusQuery = useGitStatusQuery(currentProjectPath);
   const defaultBranch = statusQuery.data?.default_branch ?? null;
-  const compareParams = computeCompareParams(compareMode, defaultBranch, compareBaseRef);
-  const compareQuery = useGitChangedFilesQuery(
-    isCompareQueryEnabled(compareMode, defaultBranch) ? currentProjectPath : null,
-    compareParams,
+  const initialGroup = activeDiffGroupPath ? getDiffGroupKind(activeDiffGroupPath) : null;
+  const initialRepository = activeDiffGroupPath
+    ? getDiffGroupRepository(activeDiffGroupPath)
+    : null;
+  const [scope, setScope] = useState<ChangesDiffScope | null>(() => {
+    if (initialGroup === "untracked") return "unstaged";
+    if (initialGroup === "compared") return "branch";
+    if (initialGroup === "commit" && !initialRepository?.commitRef) return null;
+    return initialGroup;
+  });
+  const [selectedCommitHash, setSelectedCommitHash] = useState(
+    initialRepository?.commitRef ?? null,
   );
-  const branchRecommendationQuery = useGitChangedFilesQuery(
-    currentProjectPath,
-    computeCompareParams("branch", defaultBranch, null),
-  );
+  const [baseBranch, setBaseBranch] = useState(initialRepository?.baseBranch ?? null);
+  const [changesScopeMenuOpen, setChangesScopeMenuOpen] = useState(false);
+  const branchParams = computeCompareParams("branch", defaultBranch, null);
+  const compareParams = selectedCommitHash
+    ? computeCompareParams("ref", null, selectedCommitHash)
+    : baseBranch
+      ? computeCompareParams("default-branch", baseBranch, null)
+      : branchParams;
+  const compareQuery = useGitChangedFilesQuery(currentProjectPath, compareParams);
+  const branchRecommendationQuery = useGitChangedFilesQuery(currentProjectPath, branchParams);
 
   const stagedFiles = worktreeQuery.data?.staged_files ?? EMPTY_CHANGED_FILES;
   const unstagedFiles = worktreeQuery.data?.unstaged_files ?? EMPTY_CHANGED_FILES;
@@ -125,43 +122,9 @@ export function ChangesPanel({
     branchRecommendationQuery.data,
   );
   const gitStatus = statusQuery.data ?? null;
-  const isLoading =
-    isMutating ||
-    worktreeQuery.isLoading ||
-    (isCompareQueryEnabled(compareMode, defaultBranch) && compareQuery.isLoading);
-
+  const isLoading = isMutating || worktreeQuery.isLoading || compareQuery.isLoading;
   const currentBranch = statusQuery.data?.current_branch ?? null;
-  const changesScopeKey = `${currentProjectPath ?? ""}:${currentBranch ?? ""}`;
-  const [changesScopeState, setChangesScopeState] = useState<ChangesScopeState>(() =>
-    defaultChangesScopeState(changesScopeKey),
-  );
-  const activeChangesScopeState =
-    changesScopeState.key === changesScopeKey
-      ? changesScopeState
-      : defaultChangesScopeState(changesScopeKey);
-  const changesScope = activeChangesScopeState.autoSelectScope
-    ? preferredChangesScope
-    : activeChangesScopeState.scope;
-  const selectedCommitHash = activeChangesScopeState.selectedCommitHash;
-  const changesScopeMenuOpen = activeChangesScopeState.menuOpen;
-
-  useEffect(() => {
-    resetCompareMode();
-    if (contextId) selectHistoryCommit(contextId, null);
-    if (currentProjectPath) {
-      void invalidateGitQueries(currentProjectPath);
-    }
-  }, [changesScopeKey, contextId, currentProjectPath, resetCompareMode, selectHistoryCommit]);
-
-  const setChangesScopeMenuOpen = useCallback(
-    (open: boolean) => {
-      setChangesScopeState((current) => ({
-        ...(current.key === changesScopeKey ? current : defaultChangesScopeState(changesScopeKey)),
-        menuOpen: open,
-      }));
-    },
-    [changesScopeKey],
-  );
+  const changesScope = scope ?? preferredChangesScope;
 
   const displayedComparedFiles = compareFiles;
   const displayedStagedFiles = stagedFiles;
@@ -207,88 +170,27 @@ export function ChangesPanel({
     isLoading ||
     (changesScope !== "branch" && changesScope !== "commit" && branchRecommendationQuery.isLoading);
 
-  const handleSelectChangesScope = useCallback(
-    (scope: Exclude<ChangesDiffScope, "commit">) => {
-      setChangesScopeState({
-        key: changesScopeKey,
-        scope,
-        selectedCommitHash: null,
-        menuOpen: false,
-        autoSelectScope: false,
-      });
-      if (contextId) selectHistoryCommit(contextId, null);
-
-      if (scope === "branch") {
-        resetCompareMode();
-        if (currentProjectPath) void invalidateGitQueries(currentProjectPath);
-        return;
-      }
-
-      void compareWorktreeChanges();
-    },
-    [
-      changesScopeKey,
-      compareWorktreeChanges,
-      contextId,
-      currentProjectPath,
-      resetCompareMode,
-      selectHistoryCommit,
-    ],
-  );
-
-  const handleSelectCommitScope = useCallback(
-    (commitHash: string) => {
-      const trimmed = commitHash.trim();
-      if (!trimmed) return;
-
-      setChangesScopeState({
-        key: changesScopeKey,
-        scope: "commit",
-        selectedCommitHash: trimmed,
-        menuOpen: false,
-        autoSelectScope: false,
-      });
-      if (contextId) {
-        selectHistoryCommit(contextId, trimmed);
-        const groupPath = buildDiffGroupPath("commit");
-        void useEditorStore.getState().openFile(groupPath, contextId, {
-          preview: false,
-        });
-        activateCenterChromeTab(contextId, groupPath, { placement: "focused" });
-      }
-      void compareAgainstRef(trimmed);
-    },
-    [changesScopeKey, compareAgainstRef, contextId, selectHistoryCommit],
-  );
-
-  const pendingScopeRequest = useChangesScopeBridge((s) => s.request);
-  const consumeScopeRequest = useChangesScopeBridge((s) => s.consumeRequest);
-
-  useEffect(() => {
-    if (!pendingScopeRequest) return;
-    if (pendingScopeRequest.scope === "commit") {
-      handleSelectCommitScope(pendingScopeRequest.commitHash);
-    } else {
-      handleSelectChangesScope(pendingScopeRequest.scope);
+  const handleSelectChangesScope = (nextScope: Exclude<ChangesDiffScope, "commit">) => {
+    setScope(nextScope);
+    setSelectedCommitHash(null);
+    setBaseBranch(null);
+    setChangesScopeMenuOpen(false);
+    if (contextId) useGitHistoryCenterTabStore.getState().selectCommit(contextId, null);
+    if (nextScope === "branch" && currentProjectPath) {
+      void invalidateGitQueries(currentProjectPath);
     }
-    consumeScopeRequest(pendingScopeRequest.token);
-  }, [consumeScopeRequest, handleSelectChangesScope, handleSelectCommitScope, pendingScopeRequest]);
+  };
 
-  const stageAllChangesFn = useCallback(async () => {
-    await stageFiles(collectStageAllPaths(unstagedFiles, untrackedFiles));
-  }, [stageFiles, unstagedFiles, untrackedFiles]);
-
-  const unstageAllFn = useCallback(async () => {
-    await unstageAll(stagedFiles.map((f) => f.path));
-  }, [unstageAll, stagedFiles]);
-
-  const discardAllUnstagedFn = useCallback(async () => {
-    await discardAllUnstaged(unstagedFiles.map((f) => f.path));
-  }, [discardAllUnstaged, unstagedFiles]);
-
-  const discardAllUntrackedFn = useCallback(async () => {
-    await discardAllUntracked(untrackedFiles.map((f) => f.path));
-  }, [discardAllUntracked, untrackedFiles]);
+  const handleSelectCommitScope = (commitHash: string) => {
+    if (!contextId || !currentProjectPath || !commitHash.trim()) return;
+    const groupPath = buildDiffGroupPath("commit", {
+      repoPath: currentProjectPath,
+      commitRef: commitHash.trim(),
+    });
+    setChangesScopeMenuOpen(false);
+    void useEditorStore.getState().openFile(groupPath, contextId, { preview: false });
+    activateCenterChromeTab(contextId, groupPath, { placement: "focused" });
+  };
 
   if (!currentProjectPath) {
     return (
@@ -312,14 +214,33 @@ export function ChangesPanel({
           isBusy={isMutating}
           repoPath={currentProjectPath}
           branchKey={currentBranch}
+          repositories={repositories}
+          onSelectRepository={onSelectRepository}
           onOpenChange={setChangesScopeMenuOpen}
           onSelectScope={handleSelectChangesScope}
           onSelectCommit={handleSelectCommitScope}
-          onOpenHistory={() => openGitHistoryTab(selectedCommitHash)}
-          onStageAll={stageAllChangesFn}
-          onUnstageAll={unstageAllFn}
-          onDiscardTracked={discardAllUnstagedFn}
-          onTrashUntracked={discardAllUntrackedFn}
+          onOpenHistory={() => openGitHistoryTab(selectedCommitHash, currentProjectPath)}
+          onStageAll={() =>
+            stageFiles(collectStageAllPaths(unstagedFiles, untrackedFiles), currentProjectPath)
+          }
+          onUnstageAll={() =>
+            unstageAll(
+              stagedFiles.map((file) => file.path),
+              currentProjectPath,
+            )
+          }
+          onDiscardTracked={() =>
+            discardAllUnstaged(
+              unstagedFiles.map((file) => file.path),
+              currentProjectPath,
+            )
+          }
+          onTrashUntracked={() =>
+            discardAllUntracked(
+              untrackedFiles.map((file) => file.path),
+              currentProjectPath,
+            )
+          }
         />
       </div>
 
@@ -407,7 +328,10 @@ export function ChangesPanel({
                     variant="outline"
                     className="h-7 self-center px-2 text-[11px]"
                     onClick={() => {
-                      void compareAgainstDefaultBranch();
+                      setBaseBranch(gitStatus.default_branch);
+                      void fetchChanges(currentProjectPath).catch(() => {
+                        // Local refs still support comparison when the remote is unavailable.
+                      });
                     }}
                   >
                     {t("changes.compareWithDefaultBranch", {
@@ -427,6 +351,11 @@ export function ChangesPanel({
                     : t("changes.branchChanges")
                 }
                 files={displayedComparedFiles}
+                diffGroupPath={buildDiffGroupPath(changesScope, {
+                  repoPath: currentProjectPath,
+                  commitRef: selectedCommitHash,
+                  baseBranch,
+                })}
                 workspaceId={workspaceId}
                 contextId={contextId}
                 viewMode={changesFileViewMode}
@@ -437,11 +366,12 @@ export function ChangesPanel({
                 kind="staged"
                 title={t("changes.stagedChanges")}
                 files={displayedStagedFiles}
+                diffGroupPath={buildDiffGroupPath("staged", { repoPath: currentProjectPath })}
                 workspaceId={workspaceId}
                 contextId={contextId}
                 viewMode={changesFileViewMode}
                 hideHeader
-                onUnstage={unstageFiles}
+                onUnstage={(files) => unstageFiles(files, currentProjectPath)}
               />
             ) : (
               <>
@@ -449,23 +379,25 @@ export function ChangesPanel({
                   kind="unstaged"
                   title={t("changes.unstagedChanges")}
                   files={displayedUnstagedFiles}
+                  diffGroupPath={buildDiffGroupPath("unstaged", { repoPath: currentProjectPath })}
                   workspaceId={workspaceId}
                   contextId={contextId}
                   viewMode={changesFileViewMode}
                   hideHeader
-                  onStage={stageFiles}
-                  onDiscard={discardUnstagedChanges}
+                  onStage={(files) => stageFiles(files, currentProjectPath)}
+                  onDiscard={(files) => discardUnstagedChanges(files, currentProjectPath)}
                 />
                 <ChangeSection
                   kind="untracked"
                   title={t("changes.untrackedChanges")}
                   files={displayedUntrackedFiles}
+                  diffGroupPath={buildDiffGroupPath("untracked", { repoPath: currentProjectPath })}
                   workspaceId={workspaceId}
                   contextId={contextId}
                   viewMode={changesFileViewMode}
                   hideHeader
-                  onStage={stageFiles}
-                  onDiscard={discardUntrackedFiles}
+                  onStage={(files) => stageFiles(files, currentProjectPath)}
+                  onDiscard={(files) => discardUntrackedFiles(files, currentProjectPath)}
                 />
               </>
             )}

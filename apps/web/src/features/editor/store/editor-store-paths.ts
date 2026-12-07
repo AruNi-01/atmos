@@ -1,5 +1,9 @@
 import { detectCodeLanguage } from "@/shared/lib/code-language";
-import { getDiffGroupTabLabel, isDiffGroupEditorPath } from "@/features/diff/lib/diff-editor-paths";
+import {
+  getDiffGroupRepository,
+  getDiffGroupTabLabel,
+  isDiffGroupEditorPath,
+} from "@/features/diff/lib/diff-editor-paths";
 import { createTranslator } from "next-intl";
 import enMessages from "../../../../messages/en.json";
 import zhMessages from "../../../../messages/zh.json";
@@ -87,6 +91,22 @@ export type ConflictResolvePrRef = {
   prNumber: number;
 };
 
+export const EDITOR_CONFLICT_RESOLVE_REPO_PREFIX = `${EDITOR_CONFLICT_RESOLVE_PREFIX}repo/`;
+
+export function buildConflictResolveRepoPath(repoPath: string): string {
+  return `${EDITOR_CONFLICT_RESOLVE_REPO_PREFIX}${encodeURIComponent(repoPath)}/merge-conflicts`;
+}
+
+export function getConflictResolveRepoPath(path: string): string | null {
+  if (!path.startsWith(EDITOR_CONFLICT_RESOLVE_REPO_PREFIX)) return null;
+  const encoded = path.slice(EDITOR_CONFLICT_RESOLVE_REPO_PREFIX.length).split("/", 1)[0];
+  try {
+    return encoded ? decodeURIComponent(encoded) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Build a conflict-resolve editor path (optional read-only, optional single file, optional PR context). */
 export function buildConflictResolveEditorPath(
   sourcePath: string = "merge-conflicts",
@@ -132,7 +152,11 @@ export function getEditorDisplayPath(path: string): string {
   if (path.startsWith("untitled:")) {
     return path.slice("untitled:".length) || "Untitled.md";
   }
-  return getEditorSourcePath(path);
+  return (
+    getDiffGroupRepository(path)?.repoPath ??
+    getConflictResolveRepoPath(path) ??
+    getEditorSourcePath(path)
+  );
 }
 
 export function getEditorSourcePath(path: string): string {
@@ -151,6 +175,7 @@ export function getEditorSourcePath(path: string): string {
   }
 
   if (isConflictResolveEditorPath(path)) {
+    if (path.startsWith(EDITOR_CONFLICT_RESOLVE_REPO_PREFIX)) return "merge-conflicts";
     let rest = path.slice(EDITOR_CONFLICT_RESOLVE_PREFIX.length);
     if (rest.startsWith(`${EDITOR_CONFLICT_RESOLVE_READONLY_SEGMENT}/`)) {
       rest = rest.slice(EDITOR_CONFLICT_RESOLVE_READONLY_SEGMENT.length + 1);

@@ -1,10 +1,11 @@
 import type { WsEmpty, WsSuccess } from "../dto/common";
-import type { FsValidateGitPathRequest, FsValidateGitPathResponse } from "../dto/fs";
+import type { FsValidateGitPathRequest } from "../dto/fs";
 import type {
   ProjectCheckCanDeleteResponse,
   ProjectCreateRequest,
   ProjectGuidRequest,
   ProjectModel,
+  ProjectValidatePathResponse,
   ProjectScriptTrustRequest,
   ProjectScripts,
   ProjectUpdateOrderRequest,
@@ -31,7 +32,7 @@ export type ProjectContract = {
   project_delete: { input: ProjectGuidRequest; output: WsSuccess };
   project_validate_path: {
     input: FsValidateGitPathRequest;
-    output: FsValidateGitPathResponse;
+    output: ProjectValidatePathResponse;
   };
   project_mark_visited: { input: ProjectGuidRequest; output: WsSuccess };
   project_check_can_delete: {

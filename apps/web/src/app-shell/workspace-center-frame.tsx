@@ -9,6 +9,7 @@
 
 import React from "react";
 import dynamic from "next/dynamic";
+import { useTranslations } from "next-intl";
 import { Loader2 } from "@workspace/ui";
 import { ReviewContextProvider } from "@/features/diff/components/review/ReviewContextProvider";
 import { OverviewTab } from "@/features/workspace/components/OverviewTab";
@@ -28,7 +29,14 @@ import {
   type TerminalCenterTab,
   useTerminalStore,
 } from "@/features/terminal/store/use-terminal-store";
-import { isDiffGroupEditorPath } from "@/features/diff/lib/diff-editor-paths";
+import { getConflictResolveRepoPath } from "@/features/editor/store/editor-store-paths";
+import {
+  getDiffGroupRepository,
+  isDiffGroupEditorPath,
+} from "@/features/diff/lib/diff-editor-paths";
+import { useChangesRepositories } from "@/features/git/hooks/use-changes-repositories";
+import { useGitHistoryCenterTabStore } from "@/features/git/store/use-git-history-center-tab";
+import { activateCenterChromeTab } from "@/app-shell/center-stage-activate";
 import { useGithubCenterTabsStore } from "@/features/github/store/use-github-center-tabs";
 import { useBrowserCenterTabsStore } from "@/features/browser/store/use-browser-center-tabs";
 import {
@@ -297,6 +305,7 @@ function WorkspaceCenterFrameImpl({
   handleCloseGitCommitTab,
   onGithubPullRequestChanged,
 }: WorkspaceCenterFrameProps) {
+  const tChanges = useTranslations("AppShell.chrome.changes.repositories");
   const [explorerLayout, explorerLayoutActions] = useCenterExplorerLayout();
   // The empty launcher lives only in the one live mosaic. A gallery card whose
   // space has no tabs would otherwise be a black slab.
@@ -342,7 +351,6 @@ function WorkspaceCenterFrameImpl({
   const explorerRootPath = paintIdentity
     ? (currentWorkspace?.localPath ?? currentProject?.mainFilePath ?? null)
     : null;
-  const explorerRepoPath = paintIdentity ? (currentRepoPath ?? null) : null;
 
   React.useEffect(() => {
     recordCenterFileRecents(contextId, fileRecentsFromOpenFiles(contextOpenFiles));
@@ -456,6 +464,44 @@ function WorkspaceCenterFrameImpl({
       singlePane: explorerSinglePane,
     }),
     { singlePane: explorerSinglePane },
+  );
+
+  const historyRepository = useGitHistoryCenterTabStore(
+    (state) => state.repositoryByContext[contextId],
+  );
+  const activeConflictRepoPath = [frameActiveTab, ...(multiActiveTabIds ?? [])].some(
+    (tab) => tab && getConflictResolveRepoPath(tab),
+  );
+  const changesRootPath =
+    paintIdentity &&
+    (changesExplorerHostPaneIds.length > 0 || historyRepository || activeConflictRepoPath)
+      ? currentView === "workspace"
+        ? (currentWorkspace?.localPath ?? null)
+        : (currentProject?.mainFilePath ?? null)
+      : null;
+  const discovery = useChangesRepositories(changesRootPath, hostIdFromCenterKey(contextId));
+  const { repositories, selectedRepoPath, selectRepository } = discovery;
+  const pickRepository = (path: string) => {
+    selectRepository(path);
+    if (historyRepository && historyRepository !== path) {
+      useGitHistoryCenterTabStore.getState().setRepository(contextId, path);
+    }
+  };
+  const findRepository = (path: string) =>
+    repositories.find(
+      (repo) => repo.path === path || (path === changesRootPath && !repo.relative_path),
+    )?.path;
+  const repoForDiffGroup = (path: string) => {
+    const repo = getDiffGroupRepository(path);
+    return repo ? (findRepository(repo.repoPath) ?? null) : (currentRepoPath ?? null);
+  };
+  const missingRepository = (
+    <div
+      className="flex flex-1 items-center justify-center text-xs text-muted-foreground"
+      role="status"
+    >
+      {tChanges(discovery.state ?? "notAvailable")}
+    </div>
   );
 
   const explorerInsetForPane = React.useCallback(
@@ -705,6 +751,9 @@ function WorkspaceCenterFrameImpl({
           }
         }
         // Not TabsPanel: mosaic hosts this outside <Tabs.Root> (Base UI #64).
+        const diffRepoPath = isDiffGroupEditorPath(file.path) ? repoForDiffGroup(file.path) : null;
+        const conflictRepoPath = getConflictResolveRepoPath(file.path);
+        const conflictRepository = conflictRepoPath ? findRepository(conflictRepoPath) : undefined;
         return hostedPaneIds(file.path).map((paneId) => {
           const visible = panelVisible(file.path, paneId);
           return (
@@ -722,13 +771,17 @@ function WorkspaceCenterFrameImpl({
                     : panelStyleWithExplorer(file.path, visible, paneId, "files")
               }
             >
-              {isDiffGroupEditorPath(file.path) && currentRepoPath && paintIdentity ? (
-                <KeptChangesCodeView
-                  repoPath={currentRepoPath}
-                  groupPath={file.path}
-                  contextId={contextId}
-                  showChangesExplorerToggle
-                />
+              {isDiffGroupEditorPath(file.path) && paintIdentity ? (
+                diffRepoPath ? (
+                  <KeptChangesCodeView
+                    repoPath={diffRepoPath}
+                    groupPath={file.path}
+                    contextId={contextId}
+                    showChangesExplorerToggle
+                  />
+                ) : (
+                  missingRepository
+                )
               ) : isReviewGroupEditorPath(file.path) && paintIdentity ? (
                 <ReviewContextProvider
                   target={reviewTarget ?? null}
@@ -756,11 +809,16 @@ function WorkspaceCenterFrameImpl({
                   />
                 </ReviewContextProvider>
               ) : isConflictResolveEditorPath(file.path) && paintIdentity ? (
-                <KeptGitConflictResolver
-                  readOnly={isConflictResolveReadOnlyPath(file.path)}
-                  focusPath={getEditorSourcePath(file.path)}
-                  editorPath={file.path}
-                />
+                conflictRepoPath && !conflictRepository ? (
+                  missingRepository
+                ) : (
+                  <KeptGitConflictResolver
+                    repoPath={conflictRepository}
+                    readOnly={isConflictResolveReadOnlyPath(file.path)}
+                    focusPath={getEditorSourcePath(file.path)}
+                    editorPath={file.path}
+                  />
+                )
               ) : (
                 <KeepAliveFileViewer
                   visible={visible}
@@ -976,7 +1034,14 @@ function WorkspaceCenterFrameImpl({
               <DiscardableHeavySurface active={(isActiveContext || galleryPreview) && visible}>
                 <KeptGitHistoryPanel
                   contextId={contextId}
-                  repoPath={paintIdentity ? (currentRepoPath ?? null) : null}
+                  key={historyRepository ?? currentRepoPath}
+                  repoPath={
+                    paintIdentity
+                      ? historyRepository
+                        ? (findRepository(historyRepository) ?? null)
+                        : (currentRepoPath ?? null)
+                      : null
+                  }
                 />
               </DiscardableHeavySurface>
             </div>
@@ -999,7 +1064,13 @@ function WorkspaceCenterFrameImpl({
                 <CenterExplorerLanding
                   kind="changes"
                   contextId={contextId}
-                  repoPath={explorerRepoPath}
+                  repoPath={selectedRepoPath}
+                  repositoryPicker={{
+                    repositories,
+                    onSelectRepository: pickRepository,
+                    state: discovery.state,
+                    refresh: () => void discovery.refresh(),
+                  }}
                 />
               </DiscardableHeavySurface>
             </div>
@@ -1184,6 +1255,11 @@ function WorkspaceCenterFrameImpl({
         const foldScopeId = changesExplorerFoldScopeId(activeTab);
         if (!foldScopeId) return null;
         const showing = activeTab === foldScopeId;
+        const activeDiffGroupPath =
+          activeTab && isDiffGroupEditorPath(activeTab) ? activeTab : undefined;
+        const panelRepoPath = activeDiffGroupPath
+          ? repoForDiffGroup(activeDiffGroupPath)
+          : selectedRepoPath;
         if (!showing) return null;
         const hiddenByFullscreen = paneHiddenByCenterFullscreen(fullscreenPaneId, paneId);
         const surfaceActive = showing && !hiddenByFullscreen;
@@ -1214,9 +1290,18 @@ function WorkspaceCenterFrameImpl({
           >
             <DiscardableHeavySurface active={(isActiveContext || galleryPreview) && showing}>
               <KeptChangesPanel
+                key={JSON.stringify([panelRepoPath, activeDiffGroupPath])}
                 contextId={contextId}
                 currentProject={paintIdentity ? currentProject : undefined}
-                currentProjectPath={paintIdentity ? (currentRepoPath ?? null) : null}
+                currentProjectPath={paintIdentity ? panelRepoPath : null}
+                activeDiffGroupPath={activeDiffGroupPath}
+                repositories={repositories}
+                onSelectRepository={(path) => {
+                  pickRepository(path);
+                  if (activeDiffGroupPath) {
+                    activateCenterChromeTab(contextId, "changes", { placement: "focused" });
+                  }
+                }}
                 currentWorkspace={paintIdentity ? currentWorkspace : undefined}
                 projectId={paintIdentity ? (currentProject?.id ?? null) : null}
                 workspaceId={

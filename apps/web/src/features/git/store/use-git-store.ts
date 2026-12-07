@@ -116,20 +116,20 @@ interface GitStore {
   resetForConnectionChange: () => void;
 
   // Mutation actions — these invalidate Query-owned snapshots after success
-  commitChanges: (message: string) => Promise<void>;
-  pushChanges: () => Promise<void>;
-  stageFiles: (files: string[]) => Promise<void>;
-  unstageFiles: (files: string[]) => Promise<void>;
-  discardUnstagedChanges: (files: string[]) => Promise<void>;
-  discardUntrackedFiles: (files: string[]) => Promise<void>;
-  stageAllUnstaged: (unstagedPaths: string[]) => Promise<void>;
-  stageAllUntracked: (untrackedPaths: string[]) => Promise<void>;
-  unstageAll: (stagedPaths: string[]) => Promise<void>;
-  discardAllUnstaged: (unstagedPaths: string[]) => Promise<void>;
-  discardAllUntracked: (untrackedPaths: string[]) => Promise<void>;
-  pullChanges: () => Promise<void>;
-  fetchChanges: () => Promise<void>;
-  syncChanges: () => Promise<void>;
+  commitChanges: (message: string, repoPath?: string | null) => Promise<void>;
+  pushChanges: (repoPath?: string | null) => Promise<void>;
+  stageFiles: (files: string[], repoPath?: string | null) => Promise<void>;
+  unstageFiles: (files: string[], repoPath?: string | null) => Promise<void>;
+  discardUnstagedChanges: (files: string[], repoPath?: string | null) => Promise<void>;
+  discardUntrackedFiles: (files: string[], repoPath?: string | null) => Promise<void>;
+  stageAllUnstaged: (unstagedPaths: string[], repoPath?: string | null) => Promise<void>;
+  stageAllUntracked: (untrackedPaths: string[], repoPath?: string | null) => Promise<void>;
+  unstageAll: (stagedPaths: string[], repoPath?: string | null) => Promise<void>;
+  discardAllUnstaged: (unstagedPaths: string[], repoPath?: string | null) => Promise<void>;
+  discardAllUntracked: (untrackedPaths: string[], repoPath?: string | null) => Promise<void>;
+  pullChanges: (repoPath?: string | null) => Promise<void>;
+  fetchChanges: (repoPath?: string | null) => Promise<void>;
+  syncChanges: (repoPath?: string | null) => Promise<void>;
 }
 
 export const useGitStore = create<GitStore>((set, get) => ({
@@ -204,14 +204,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     set({ compareMode: "worktree", compareBaseRef: null });
   },
 
-  commitChanges: async (message: string) => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath) return;
+  commitChanges: async (message: string, repoPath = get().currentRepoPath) => {
+    if (!repoPath) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.commit(currentRepoPath, message);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.commit(repoPath, message);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to commit changes:", error);
       throw error;
@@ -220,18 +219,17 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  pushChanges: async () => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath) return;
+  pushChanges: async (repoPath = get().currentRepoPath) => {
+    if (!repoPath) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.push(currentRepoPath);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.push(repoPath);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       try {
-        await gitApi.fetch(currentRepoPath);
-        await invalidateGitQueries(currentRepoPath);
+        await gitApi.fetch(repoPath);
+        await invalidateGitQueries(repoPath);
       } catch (refreshError) {
         console.error("Failed to refresh after push error:", refreshError);
       }
@@ -241,14 +239,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  stageFiles: async (files: string[]) => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath || files.length === 0) return;
+  stageFiles: async (files: string[], repoPath = get().currentRepoPath) => {
+    if (!repoPath || files.length === 0) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.stage(currentRepoPath, files);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.stage(repoPath, files);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to stage files:", error);
       throw error;
@@ -257,14 +254,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  unstageFiles: async (files: string[]) => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath || files.length === 0) return;
+  unstageFiles: async (files: string[], repoPath = get().currentRepoPath) => {
+    if (!repoPath || files.length === 0) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.unstage(currentRepoPath, files);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.unstage(repoPath, files);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to unstage files:", error);
       throw error;
@@ -273,14 +269,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  discardUnstagedChanges: async (files: string[]) => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath || files.length === 0) return;
+  discardUnstagedChanges: async (files: string[], repoPath = get().currentRepoPath) => {
+    if (!repoPath || files.length === 0) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.discardUnstaged(currentRepoPath, files);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.discardUnstaged(repoPath, files);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to discard unstaged changes:", error);
       throw error;
@@ -289,14 +284,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  discardUntrackedFiles: async (files: string[]) => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath || files.length === 0) return;
+  discardUntrackedFiles: async (files: string[], repoPath = get().currentRepoPath) => {
+    if (!repoPath || files.length === 0) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.discardUntracked(currentRepoPath, files);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.discardUntracked(repoPath, files);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to discard untracked files:", error);
       throw error;
@@ -305,37 +299,36 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  stageAllUnstaged: async (unstagedPaths: string[]) => {
-    await get().stageFiles(unstagedPaths);
+  stageAllUnstaged: async (unstagedPaths: string[], repoPath) => {
+    await get().stageFiles(unstagedPaths, repoPath);
   },
 
-  stageAllUntracked: async (untrackedPaths: string[]) => {
-    await get().stageFiles(untrackedPaths);
+  stageAllUntracked: async (untrackedPaths: string[], repoPath) => {
+    await get().stageFiles(untrackedPaths, repoPath);
   },
 
-  unstageAll: async (stagedPaths: string[]) => {
-    await get().unstageFiles(stagedPaths);
+  unstageAll: async (stagedPaths: string[], repoPath) => {
+    await get().unstageFiles(stagedPaths, repoPath);
   },
 
-  discardAllUnstaged: async (unstagedPaths: string[]) => {
-    await get().discardUnstagedChanges(unstagedPaths);
+  discardAllUnstaged: async (unstagedPaths: string[], repoPath) => {
+    await get().discardUnstagedChanges(unstagedPaths, repoPath);
   },
 
-  discardAllUntracked: async (untrackedPaths: string[]) => {
-    await get().discardUntrackedFiles(untrackedPaths);
+  discardAllUntracked: async (untrackedPaths: string[], repoPath) => {
+    await get().discardUntrackedFiles(untrackedPaths, repoPath);
   },
 
-  pullChanges: async () => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath) return;
+  pullChanges: async (repoPath = get().currentRepoPath) => {
+    if (!repoPath) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.pull(currentRepoPath);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.pull(repoPath);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       try {
-        await invalidateGitQueries(currentRepoPath);
+        await invalidateGitQueries(repoPath);
       } catch {
         // ignore
       }
@@ -345,14 +338,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  fetchChanges: async () => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath) return;
+  fetchChanges: async (repoPath = get().currentRepoPath) => {
+    if (!repoPath) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.fetch(currentRepoPath);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.fetch(repoPath);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       console.error("Failed to fetch changes:", error);
       throw error;
@@ -361,17 +353,16 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  syncChanges: async () => {
-    const { currentRepoPath } = get();
-    if (!currentRepoPath) return;
+  syncChanges: async (repoPath = get().currentRepoPath) => {
+    if (!repoPath) return;
 
     try {
       set({ isLoading: true });
-      await gitApi.sync(currentRepoPath);
-      await invalidateGitQueries(currentRepoPath);
+      await gitApi.sync(repoPath);
+      await invalidateGitQueries(repoPath);
     } catch (error) {
       try {
-        await invalidateGitQueries(currentRepoPath);
+        await invalidateGitQueries(repoPath);
       } catch {
         // ignore
       }

@@ -36,6 +36,7 @@ import { useContextParams } from "@/shared/hooks/use-context-params";
 import {
   DIFF_GROUP_TAB_LABELS,
   getDiffGroupKind,
+  getDiffGroupRepository,
   getFilesForDiffGroup,
 } from "@/features/diff/lib/diff-editor-paths";
 import { useDiffWorkerPoolReady } from "@/features/diff/components/DiffWorkerPoolProvider";
@@ -110,12 +111,23 @@ export function ChangesCodeView({
   const groupKind = getDiffGroupKind(groupPath);
   const { effectiveContextId } = useContextParams();
   const activeContextId = contextId ?? effectiveContextId;
-  const compareMode = useGitStore((s) => s.compareMode);
-  const compareBaseRef = useGitStore((s) => s.compareBaseRef);
+  const repository = getDiffGroupRepository(groupPath);
+  const legacyCompareMode = useGitStore((s) => s.compareMode);
+  const legacyCompareBaseRef = useGitStore((s) => s.compareBaseRef);
+  const compareBaseRef = repository ? (repository.commitRef ?? null) : legacyCompareBaseRef;
+  const compareMode = repository
+    ? repository.commitRef
+      ? "ref"
+      : repository.baseBranch
+        ? "default-branch"
+        : groupKind === "branch" || groupKind === "compared"
+          ? "branch"
+          : "worktree"
+    : legacyCompareMode;
   const effectiveGroupKind = groupKind === "compared" && compareBaseRef ? "commit" : groupKind;
 
   const statusQuery = useGitStatusQuery(repoPath);
-  const defaultBranch = statusQuery.data?.default_branch ?? null;
+  const defaultBranch = repository?.baseBranch ?? statusQuery.data?.default_branch ?? null;
   const compareParams = computeCompareParams(compareMode, defaultBranch, compareBaseRef);
 
   const worktreeQuery = useGitChangedFilesQuery(repoPath, GIT_WORKTREE_PARAMS);

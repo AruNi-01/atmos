@@ -540,6 +540,10 @@ impl WsMessageService {
             }
 
             // Git
+            WsAction::GitDiscoverRepositories => {
+                self.handle_git_discover_repositories(parse_request(request.data)?)
+                    .await
+            }
             WsAction::GitGetStatus => self.handle_git_get_status(parse_request(request.data)?),
             WsAction::GitGetStatusBatch => {
                 self.handle_git_get_status_batch(parse_request(request.data)?)
@@ -677,7 +681,8 @@ impl WsMessageService {
                     .await
             }
             WsAction::ProjectValidatePath => {
-                self.handle_fs_validate_git_path(parse_request(request.data)?)
+                self.handle_project_validate_path(parse_request(request.data)?)
+                    .await
             }
             WsAction::ProjectMarkVisited => {
                 self.handle_project_mark_visited(parse_request(request.data)?)

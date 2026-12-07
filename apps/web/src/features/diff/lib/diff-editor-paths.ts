@@ -51,8 +51,29 @@ export const DIFF_GROUP_TAB_LABELS = {
   },
 } as Record<DiffChangeGroupKind, string>;
 
-export function buildDiffGroupPath(kind: DiffChangeGroupKind): string {
-  return `${EDITOR_DIFF_GROUP_PREFIX}${kind}`;
+interface DiffGroupRepository {
+  repoPath: string;
+  commitRef?: string | null;
+  baseBranch?: string | null;
+}
+
+export function buildDiffGroupPath(kind: DiffChangeGroupKind, repo?: DiffGroupRepository): string {
+  const prefix = `${EDITOR_DIFF_GROUP_PREFIX}${kind}`;
+  if (!repo) return prefix;
+  const params = new URLSearchParams({ repo: repo.repoPath });
+  if (repo.commitRef) params.set("commit", repo.commitRef);
+  if (repo.baseBranch) params.set("base", repo.baseBranch);
+  return `${prefix}?${params}`;
+}
+
+export function getDiffGroupRepository(path: string): DiffGroupRepository | null {
+  const separator = path.indexOf("?");
+  if (separator < 0 || !getDiffGroupKind(path)) return null;
+  const params = new URLSearchParams(path.slice(separator + 1));
+  const repoPath = params.get("repo");
+  return repoPath
+    ? { repoPath, commitRef: params.get("commit"), baseBranch: params.get("base") }
+    : null;
 }
 
 export function isDiffGroupEditorPath(path: string): boolean {
@@ -61,7 +82,7 @@ export function isDiffGroupEditorPath(path: string): boolean {
 
 export function getDiffGroupKind(path: string): DiffChangeGroupKind | null {
   if (!isDiffGroupEditorPath(path)) return null;
-  const kind = path.slice(EDITOR_DIFF_GROUP_PREFIX.length) as DiffChangeGroupKind;
+  const kind = path.slice(EDITOR_DIFF_GROUP_PREFIX.length).split("?", 1)[0];
   if (
     kind === "staged" ||
     kind === "unstaged" ||
@@ -77,7 +98,10 @@ export function getDiffGroupKind(path: string): DiffChangeGroupKind | null {
 
 export function getDiffGroupTabLabel(path: string): string {
   const kind = getDiffGroupKind(path);
-  return kind ? DIFF_GROUP_TAB_LABELS[kind] : diffT("diffGroup.changes");
+  const label = kind ? DIFF_GROUP_TAB_LABELS[kind] : diffT("diffGroup.changes");
+  const repository = getDiffGroupRepository(path);
+  const repoName = repository?.repoPath.split(/[\\/]/).filter(Boolean).at(-1);
+  return repoName ? `${label} · ${repoName}` : label;
 }
 
 interface GitFilesForGroupInput {

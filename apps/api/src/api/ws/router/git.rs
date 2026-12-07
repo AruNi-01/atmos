@@ -10,14 +10,15 @@ use core_service::{Result, ServiceError};
 use super::{
     DiffContentKind, DiffPreviewKind, GitBlameCommit, GitBlameRange, GitBlobLocator,
     GitChangedFilesRequest, GitCommitDetailRequest, GitCommitDetailResponse, GitCommitRequest,
-    GitDiscardUnstagedRequest, GitDiscardUntrackedRequest, GitFetchRequest, GitFileBlameKind,
-    GitFileBlameRequest, GitFileBlameResponse, GitFileDiffRequest, GitFileDiffResponse,
-    GitFilesDiffRequest, GitFilesDiffResponse, GitFilesDiffResult, GitGenerateCommitMessageRequest,
-    GitGetCommitCountRequest, GitGetHeadCommitRequest, GitGetStatusBatchRequest,
-    GitGetStatusBatchResponse, GitGetStatusBatchResult, GitGetStatusRequest, GitHistoryRequest,
-    GitListBranchesRequest, GitLogRequest, GitPatchChunkRequest, GitPullRequest, GitPushRequest,
-    GitRenameBranchRequest, GitStageRequest, GitStatusResponse, GitSyncRequest, GitUnstageRequest,
-    WsEvent, WsMessage, WsMessageService,
+    GitDiscardUnstagedRequest, GitDiscardUntrackedRequest, GitDiscoverRepositoriesRequest,
+    GitFetchRequest, GitFileBlameKind, GitFileBlameRequest, GitFileBlameResponse,
+    GitFileDiffRequest, GitFileDiffResponse, GitFilesDiffRequest, GitFilesDiffResponse,
+    GitFilesDiffResult, GitGenerateCommitMessageRequest, GitGetCommitCountRequest,
+    GitGetHeadCommitRequest, GitGetStatusBatchRequest, GitGetStatusBatchResponse,
+    GitGetStatusBatchResult, GitGetStatusRequest, GitHistoryRequest, GitListBranchesRequest,
+    GitLogRequest, GitPatchChunkRequest, GitPullRequest, GitPushRequest, GitRenameBranchRequest,
+    GitStageRequest, GitStatusResponse, GitSyncRequest, GitUnstageRequest, WsEvent, WsMessage,
+    WsMessageService,
 };
 
 const GIT_BATCH_CONCURRENCY: usize = 8;
@@ -56,6 +57,19 @@ fn map_blob_locator(locator: core_engine::GitBlobLocator) -> GitBlobLocator {
 }
 
 impl WsMessageService {
+    pub(super) async fn handle_git_discover_repositories(
+        &self,
+        req: GitDiscoverRepositoriesRequest,
+    ) -> Result<Value> {
+        let root = self.fs_engine.expand_path(&req.root_path)?;
+        let discovery = tokio::task::spawn_blocking(move || {
+            GitEngine::new().discover_repositories(&root, false)
+        })
+        .await
+        .map_err(|err| ServiceError::Processing(err.to_string()))??;
+        Ok(json!(discovery))
+    }
+
     fn get_git_status(
         fs_engine: &FsEngine,
         git_engine: &GitEngine,
@@ -425,7 +439,7 @@ impl WsMessageService {
                     if let Some(ref mgr) = ws_manager {
                         let notification = WsMessage::notification(
                             WsEvent::GitCommitMessageChunk,
-                            json!({ "chunk": chunk }),
+                            json!({ "chunk": chunk, "stream_id": req.stream_id }),
                         );
                         let _ = mgr.send_to(conn_id, &notification).await;
                     }

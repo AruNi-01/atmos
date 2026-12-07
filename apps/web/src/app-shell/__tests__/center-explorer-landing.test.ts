@@ -205,8 +205,7 @@ describe("center explorer landing UI", () => {
     expect(source).toContain("openRecentCommit(commit.hash)");
     expect(source).toContain("tooltip={`${commit.short_hash}  ${commit.subject}`}");
     expect(source).not.toContain("openGitHistoryTab(commit.hash)");
-    expect(source).toContain("requestCommitScope");
-    expect(source).toContain('buildDiffGroupPath("commit")');
+    expect(source).toContain('buildDiffGroupPath("commit", { repoPath, commitRef: commitHash })');
     expect(source).toContain("CENTER_EXPLORER_COMMIT_LIMIT");
     expect(source.match(/data-center-explorer-search/g)?.length).toBe(1);
     expect(source).toContain("data-center-explorer-chrome");
@@ -219,7 +218,7 @@ describe("center explorer landing UI", () => {
     expect(source).toContain("openPullRequestTab");
     expect(source).toContain("openChangeStatus");
     expect(source).toContain("buildDiffGroupPath");
-    expect(source).toContain("requestChangesScope");
+    expect(source).toContain("buildDiffGroupPath(scope, { repoPath })");
     expect(source).toContain('setCenterExplorerCollapsed("changes", false, groupPath)');
     expect(source).toContain('foldScopeId={kind === "changes" ? CHANGES_TAB_VALUE : undefined}');
     const graphIdx = source.indexOf('testId="graph-history"');

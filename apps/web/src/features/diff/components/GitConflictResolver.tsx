@@ -90,6 +90,7 @@ export function GitConflictResolver({
   readOnly = false,
   focusPath,
   editorPath,
+  repoPath,
 }: {
   /** Hide accept/reject actions (view conflict markers only). */
   readOnly?: boolean;
@@ -97,9 +98,11 @@ export function GitConflictResolver({
   focusPath?: string | null;
   /** Full editor path (keeps PR encoding for read-only preview). */
   editorPath?: string | null;
+  repoPath?: string;
 } = {}) {
   const { resolvedTheme } = useTheme();
-  const { currentRepoPath, stageFiles } = useGitStore();
+  const { currentRepoPath: defaultRepoPath, stageFiles } = useGitStore();
+  const currentRepoPath = repoPath ?? defaultRepoPath;
   const worktreeQuery = useGitChangedFilesQuery(currentRepoPath);
   const stagedFiles = worktreeQuery.data?.staged_files ?? [];
   const unstagedFiles = worktreeQuery.data?.unstaged_files ?? [];
@@ -272,7 +275,7 @@ export function GitConflictResolver({
         try {
           const absolutePath = toAbsolutePath(currentRepoPath, relativePath);
           await fsApi.writeFile(absolutePath, resolvedFile.contents);
-          await stageFiles([relativePath]);
+          await stageFiles([relativePath], currentRepoPath);
           if (currentRepoPath) {
             await invalidateGitQueries(currentRepoPath);
           }

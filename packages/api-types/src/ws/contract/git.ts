@@ -10,6 +10,7 @@ import type {
   GitFilesDiffRequest,
   GitFilesDiffResponse,
   GitGenerateCommitMessageRequest,
+  GitRepositoryDiscovery,
   GitGenerateCommitMessageResponse,
   GitGetCommitCountRequest,
   GitGetCommitCountResponse,
@@ -36,6 +37,10 @@ import type {
 } from "../dto/git";
 
 export type GitContract = {
+  git_discover_repositories: {
+    input: { root_path: string };
+    output: GitRepositoryDiscovery;
+  };
   git_get_status: { input: GitGetStatusRequest; output: GitStatusResponse };
   git_get_status_batch: {
     input: GitGetStatusBatchRequest;
