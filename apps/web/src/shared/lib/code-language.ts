@@ -129,7 +129,6 @@ const LANGUAGE_ALIASES: Record<string, string> = {
 };
 
 const languageExtensionCache = new Map<string, Promise<Extension>>();
-const projectLanguageWarmCache = new Set<string>();
 
 function normalizeLanguage(language?: string): string {
   if (!language) return "plaintext";
@@ -305,17 +304,4 @@ export async function preloadCodeLanguages(languages: string[]): Promise<void> {
       .filter((language) => language !== "plaintext")
       .map((language) => loadCodeLanguageSupport(language)),
   );
-}
-
-export function markProjectLanguagesPrewarmed(projectPath: string): boolean {
-  if (projectLanguageWarmCache.has(projectPath)) {
-    return false;
-  }
-
-  projectLanguageWarmCache.add(projectPath);
-  return true;
-}
-
-export function clearProjectLanguagesPrewarmed(projectPath: string): void {
-  projectLanguageWarmCache.delete(projectPath);
 }

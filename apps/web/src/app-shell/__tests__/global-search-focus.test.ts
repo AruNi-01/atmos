@@ -13,6 +13,14 @@ function read(relativePath: string) {
 }
 
 describe("global search focus", () => {
+  it("loads the file tree only while the Files search tab is open", () => {
+    const search = read("../GlobalSearch.tsx");
+    expect(search).toMatch(
+      /const fileSearchPath\s*=\s*isGlobalSearchOpen && subView === null && globalSearchTab === "files"\s*\? \(currentEffectivePath \?\? null\)\s*: null;/,
+    );
+    expect(search).toContain("useFileTreeQuery(fileSearchPath, false)");
+  });
+
   it("keeps navigation keys on the dialog, not the query", () => {
     expect(isGlobalSearchShortcutKey("Tab")).toBe(true);
     expect(isGlobalSearchShortcutKey("Enter")).toBe(true);

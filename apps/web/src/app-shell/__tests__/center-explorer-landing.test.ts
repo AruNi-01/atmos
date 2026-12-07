@@ -78,6 +78,19 @@ describe("center explorer landing helpers", () => {
     expect(CENTER_EXPLORER_COMMIT_LIMIT).toBe(5);
   });
 
+  test("skips ignored build artifacts in file search", () => {
+    const tree = [
+      {
+        ...node("dist", "/app/dist", true, [node("bundle.js", "/app/dist/bundle.js", false)]),
+        is_ignored: true,
+      },
+      { ...node("output.class", "/app/output.class", false), is_ignored: true },
+      node("index.ts", "/app/index.ts", false),
+    ];
+
+    expect(flattenFileTreeEntries(tree).map((entry) => entry.path)).toEqual(["/app/index.ts"]);
+  });
+
   test("relative parent path is the directory under the workspace root", () => {
     expect(relativeParentPath("/repo/.agents/skills/atmos-audio-gen/SKILL.md", "/repo")).toBe(
       ".agents/skills/atmos-audio-gen",

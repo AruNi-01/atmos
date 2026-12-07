@@ -1,6 +1,6 @@
 //! File system operations for project browsing and validation.
 
-use ignore::{gitignore::GitignoreBuilder, WalkBuilder};
+use ignore::{gitignore::Gitignore, WalkBuilder};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,7 +90,7 @@ impl FsEngine {
             )));
         }
 
-        let gitignore = self.load_gitignore(path);
+        let gitignores = self.load_gitignores(path);
 
         let mut entries = Vec::new();
 
@@ -137,7 +137,7 @@ impl FsEngine {
                 false
             };
 
-            let is_ignored = self.is_path_ignored(&gitignore, &entry_path, is_dir);
+            let is_ignored = self.is_path_ignored(&gitignores, &entry_path, is_dir);
 
             entries.push(FsEntry {
                 name,
@@ -419,9 +419,9 @@ impl FsEngine {
             )));
         }
 
-        let gitignore = self.load_gitignore(root_path);
+        let mut gitignores = self.load_gitignores(root_path);
 
-        self.build_file_tree(root_path, show_hidden, 0, &gitignore)
+        self.build_file_tree(root_path, show_hidden, 0, &mut gitignores)
     }
 
     /// Build file tree recursively with depth limit
@@ -430,7 +430,7 @@ impl FsEngine {
         dir_path: &Path,
         show_hidden: bool,
         depth: usize,
-        gitignore: &Option<ignore::gitignore::Gitignore>,
+        gitignores: &mut Vec<Gitignore>,
     ) -> Result<Vec<FileTreeItem>> {
         const MAX_DEPTH: usize = 10;
         if depth >= MAX_DEPTH {
@@ -472,12 +472,24 @@ impl FsEngine {
                 None
             };
 
-            let is_ignored = self.is_path_ignored(gitignore, &path, is_dir);
+            let is_ignored = self.is_path_ignored(gitignores, &path, is_dir);
 
             let should_recurse = is_dir && !is_ignored;
 
             let children = if should_recurse {
-                Some(self.build_file_tree(&path, show_hidden, depth + 1, gitignore)?)
+                // A nested repository starts its own ignore scope.
+                let mut nested_repo_gitignores = Vec::new();
+                let child_gitignores = if path.join(".git").exists() {
+                    &mut nested_repo_gitignores
+                } else {
+                    &mut *gitignores
+                };
+                let inherited_count = child_gitignores.len();
+                child_gitignores.extend(Self::read_gitignore(&path));
+                let children =
+                    self.build_file_tree(&path, show_hidden, depth + 1, child_gitignores);
+                child_gitignores.truncate(inherited_count);
+                Some(children?)
             } else {
                 None
             };
@@ -498,54 +510,36 @@ impl FsEngine {
         Ok(items)
     }
 
-    /// Load .gitignore files from the git repository root and all parent directories
-    fn load_gitignore(&self, root_path: &Path) -> Option<ignore::gitignore::Gitignore> {
-        let mut builder = GitignoreBuilder::new(root_path);
-
-        let mut current = Some(root_path);
-        let mut found_any = false;
-
-        while let Some(path) = current {
-            let gitignore_path = path.join(".gitignore");
-            if gitignore_path.exists() {
-                let _ = builder.add(gitignore_path);
-                found_any = true;
-            }
-
-            if path.join(".git").exists() {
-                break;
-            }
-
-            if path.parent().is_none() {
-                break;
-            }
-
-            current = path.parent();
-        }
-
-        if !found_any {
+    fn read_gitignore(dir: &Path) -> Option<Gitignore> {
+        let path = dir.join(".gitignore");
+        if !path.is_file() {
             return None;
         }
 
-        builder.build().ok()
+        let (gitignore, _) = Gitignore::new(path);
+        (!gitignore.is_empty()).then_some(gitignore)
     }
 
-    /// Check if a path is ignored using .gitignore
-    fn is_path_ignored(
-        &self,
-        gitignore: &Option<ignore::gitignore::Gitignore>,
-        path: &Path,
-        is_dir: bool,
-    ) -> bool {
-        if let Some(gi) = gitignore {
-            let base = gi.path();
-            if let Ok(rel_path) = path.strip_prefix(base) {
-                if gi.matched(rel_path, is_dir).is_ignore() {
-                    return true;
-                }
+    /// Keep each matcher rooted at its own directory so anchored rules work.
+    fn load_gitignores(&self, root_path: &Path) -> Vec<Gitignore> {
+        let mut gitignores = Vec::new();
+        for dir in root_path.ancestors() {
+            gitignores.extend(Self::read_gitignore(dir));
+            if dir.join(".git").exists() {
+                break;
             }
         }
-        false
+        gitignores.reverse();
+        gitignores
+    }
+
+    fn is_path_ignored(&self, gitignores: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+        gitignores
+            .iter()
+            .rev()
+            .map(|gitignore| gitignore.matched(path, is_dir))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore())
     }
 
     fn copy_dir_recursive(&self, from: &Path, to: &Path) -> Result<()> {
@@ -862,4 +856,68 @@ fn copy_symlink(source: &Path, target: &Path) -> Result<()> {
             target, link_target, e
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn entry<'a>(entries: &'a [FileTreeItem], name: &str) -> &'a FileTreeItem {
+        entries.iter().find(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn list_project_files_prunes_ignored_directories_in_nested_repositories() {
+        let root = tempdir().unwrap();
+        let repo = root.path().join("app");
+        for dir in [".git", "node_modules", "dist"] {
+            fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        fs::write(root.path().join(".gitignore"), "*.ts\n").unwrap();
+        fs::write(repo.join(".gitignore"), "node_modules/\n/dist/\n").unwrap();
+        fs::write(repo.join("node_modules/dependency.js"), "").unwrap();
+        fs::write(repo.join("dist/bundle.js"), "").unwrap();
+        fs::write(repo.join("index.ts"), "").unwrap();
+
+        let tree = FsEngine::new()
+            .list_project_files(root.path(), false)
+            .unwrap();
+        let app = entry(&tree, "app").children.as_deref().unwrap();
+        for name in ["node_modules", "dist"] {
+            let dir = entry(app, name);
+            assert!(dir.is_ignored);
+            assert!(dir.children.is_none());
+        }
+        assert!(!entry(app, "index.ts").is_ignored);
+    }
+
+    #[test]
+    fn ignore_rules_keep_directory_anchors_and_nested_exceptions() {
+        let root = tempdir().unwrap();
+        let src = root.path().join("src");
+        fs::create_dir_all(src.join("build")).unwrap();
+        fs::create_dir(root.path().join("build")).unwrap();
+        fs::write(root.path().join(".gitignore"), "/build/\n*.class\n").unwrap();
+        fs::write(src.join(".gitignore"), "!keep.class\n").unwrap();
+        fs::write(src.join("keep.class"), "").unwrap();
+        fs::write(src.join("generated.class"), "").unwrap();
+
+        let engine = FsEngine::new();
+        let tree = engine.list_project_files(root.path(), false).unwrap();
+        assert!(entry(&tree, "build").is_ignored);
+        let src_entries = entry(&tree, "src").children.as_deref().unwrap();
+        assert!(!entry(src_entries, "build").is_ignored);
+        assert!(!entry(src_entries, "keep.class").is_ignored);
+        assert!(entry(src_entries, "generated.class").is_ignored);
+
+        let listed = engine.list_dir(&src, false, false).unwrap();
+        assert!(
+            !listed
+                .iter()
+                .find(|entry| entry.name == "keep.class")
+                .unwrap()
+                .is_ignored
+        );
+    }
 }

@@ -19,13 +19,14 @@ import {
   useWorkspaceCreationStore,
 } from "@/features/workspace/store/workspace-creation-store";
 import { useEditorStore } from "@/features/editor/store/use-editor-store";
-import { fsApi, type SearchMatch, type FileTreeNode } from "@/api/ws-api";
+import { fsApi, type SearchMatch } from "@/api/ws-api";
 import { useFileTreeQuery } from "@/features/files/hooks/use-file-tree-query";
 import { llmProvidersModalParams, centerStageParams } from "@/shared/lib/nuqs/searchParams";
 import { useWorkspaceContext } from "@/features/workspace/hooks/use-workspace-context";
 import { useSidebarLayout } from "@/app-shell/SidebarLayoutContext";
 import { useExperimentSettingsStore } from "@/features/settings/store/experiment-settings-store";
 import { useWorkbenchLocale } from "@/providers/app/workbench-intl-provider";
+import { flattenFileTreeEntries } from "@/app-shell/center-explorer-landing";
 import { useCenterPaintContextId } from "@/app-shell/center-space/use-center-paint-context-id";
 import { type AppSearchItem, type SearchTab } from "@/app-shell/global-search-parts";
 import { buildGlobalSearchItems } from "@/app-shell/global-search-app-items";
@@ -231,10 +232,13 @@ export function GlobalSearch() {
 
   const currentEffectivePath = currentWorkspace?.localPath || currentProject?.mainFilePath;
 
-  // Shared file-tree query — deduplicates with the center Files tab when
-  // both are mounted with the same rootPath + showHidden=false.
-  const fileTreeQuery = useFileTreeQuery(currentEffectivePath ?? null, false);
-  const fileTreeCache = fileTreeQuery.data?.tree ?? [];
+  // Load the recursive tree only when the Files search tab is visible.
+  const fileSearchPath =
+    isGlobalSearchOpen && subView === null && globalSearchTab === "files"
+      ? (currentEffectivePath ?? null)
+      : null;
+  const fileTreeQuery = useFileTreeQuery(fileSearchPath, false);
+  const fileTree = fileTreeQuery.data?.tree;
   const isLoadingFiles = fileTreeQuery.isLoading || fileTreeQuery.isFetching;
 
   // TODO sub-view
@@ -404,23 +408,6 @@ export function GlobalSearch() {
     return () => clearTimeout(timer);
   }, [searchQuery, globalSearchTab, currentEffectivePath, isSettingUp]);
 
-  // Flatten file tree for searching
-  const flattenFileTree = useCallback(
-    (nodes: FileTreeNode[]): { name: string; path: string; isDir: boolean }[] => {
-      const result: { name: string; path: string; isDir: boolean }[] = [];
-
-      for (const node of nodes) {
-        result.push({ name: node.name, path: node.path, isDir: node.is_dir });
-        if (node.children) {
-          result.push(...flattenFileTree(node.children));
-        }
-      }
-
-      return result;
-    },
-    [],
-  );
-
   // Build app search items
   const appSearchItems = useMemo((): AppSearchItem[] => {
     return buildGlobalSearchItems({
@@ -504,8 +491,8 @@ export function GlobalSearch() {
 
   // Flatten file tree for deterministic file search.
   const allFiles = useMemo(() => {
-    return flattenFileTree(fileTreeCache).filter((f) => !f.isDir);
-  }, [fileTreeCache, flattenFileTree]);
+    return flattenFileTreeEntries(fileTree).filter((file) => !file.isDir);
+  }, [fileTree]);
 
   // Filter files with the same deterministic matching as app results.
   const filteredFiles = useMemo(() => {

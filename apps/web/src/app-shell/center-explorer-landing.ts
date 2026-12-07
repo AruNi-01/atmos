@@ -22,6 +22,7 @@ export function flattenFileTreeEntries(
   const result: ExplorerSearchEntry[] = [];
   const walk = (entries: readonly FileTreeNode[]) => {
     for (const node of entries) {
+      if (node.is_ignored) continue;
       result.push({
         name: node.name,
         path: node.path,
