@@ -45,7 +45,7 @@ fn build_event_stdin_cmd(port: u16, event_name: &str) -> String {
     let hook_version = hook_version_assignment();
     let hook_version_header = hook_version_header_shell();
     format!(
-        r#"{guard} && {hook_version} && cat | curl -sf -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -H 'X-Atmos-Hook-Event: {event_name}' -d @- '{url}' >/dev/null 2>&1 || true"#,
+        r#"{guard} && {hook_version} && cat | curl -sf --max-time 4 -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -H 'X-Atmos-Hook-Event: {event_name}' -d @- '{url}' >/dev/null 2>&1 || true"#,
         guard = atmos_managed_guard(),
         hook_version = hook_version,
         context_headers = atmos_context_curl_headers(),
@@ -69,49 +69,33 @@ fn build_decision_stdin_cmd(port: u16) -> String {
     )
 }
 
-fn build_stdin_cmd(port: u16) -> String {
-    let url = hook_url(port);
-    let hook_version = hook_version_assignment();
-    let hook_version_header = hook_version_header_shell();
-    format!(
-        r#"{guard} && {hook_version} && cat | curl -sf -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -d @- '{url}' >/dev/null 2>&1 || true"#,
-        guard = atmos_managed_guard(),
-        hook_version = hook_version,
-        context_headers = atmos_context_curl_headers(),
-        hook_version_header = hook_version_header,
-        url = url,
-    )
-}
-
 fn build_hook_entries(port: u16) -> Value {
-    let stdin = build_stdin_cmd(port);
-    json!({
-        "SessionStart": [{
-            "hooks": [{ "type": "command", "command": build_event_stdin_cmd(port, "SessionStart"), "timeout": 5 }]
-        }],
-        "BeforeAgent": [{
-            "hooks": [{ "type": "command", "command": stdin.clone(), "async": true }]
-        }],
-        "AfterAgent": [{
-            "hooks": [{ "type": "command", "command": stdin.clone(), "async": true }]
-        }],
-        "BeforeToolSelection": [{
-            "hooks": [{ "type": "command", "command": build_event_stdin_cmd(port, "BeforeToolSelection"), "async": true }]
-        }],
-        "BeforeTool": [{
+    let mut entries = json!({});
+    // Gemini waits for these native lifecycle signals. Their timeout is in milliseconds.
+    for event in [
+        "SessionStart",
+        "BeforeAgent",
+        "AfterAgent",
+        "BeforeToolSelection",
+        "AfterTool",
+        "Notification",
+    ] {
+        entries[event] = json!([{
             "hooks": [{
                 "type": "command",
-                "command": build_decision_stdin_cmd(port),
-                "timeout": 600000
+                "command": build_event_stdin_cmd(port, event),
+                "timeout": 5000
             }]
-        }],
-        "AfterTool": [{
-            "hooks": [{ "type": "command", "command": stdin.clone(), "async": true }]
-        }],
-        "Notification": [{
-            "hooks": [{ "type": "command", "command": stdin, "async": true }]
+        }]);
+    }
+    entries["BeforeTool"] = json!([{
+        "hooks": [{
+            "type": "command",
+            "command": build_decision_stdin_cmd(port),
+            "timeout": 600000
         }]
-    })
+    }]);
+    entries
 }
 
 pub(super) fn install(port: u16) -> AgentHookToolStatus {
@@ -270,7 +254,14 @@ mod tests {
     #[test]
     fn lifecycle_and_selection_hooks_preserve_payload_and_event_fallback() {
         let entries = build_hook_entries(4310);
-        for event in ["SessionStart", "BeforeToolSelection"] {
+        for event in [
+            "SessionStart",
+            "BeforeToolSelection",
+            "Notification",
+            "AfterTool",
+            "AfterAgent",
+        ] {
+            assert_eq!(entries[event][0]["hooks"][0]["timeout"], 5000);
             let cmd = entries[event][0]["hooks"][0]["command"].as_str().unwrap();
             assert!(cmd.contains("cat | curl"), "{event}: {cmd}");
             assert!(cmd.contains("-d @-"), "{event}: {cmd}");

@@ -508,7 +508,11 @@ function CenterStageTerminalTabGroupItemContent({
       {wrapLeading(leadingIcon)}
       {label(displayTitle)}
       {effectiveContextId ? (
-        <TerminalTabAgentIndicatorWithPanes contextId={effectiveContextId} tabId={tab.value} />
+        <TerminalTabAgentIndicatorWithPanes
+          contextId={effectiveContextId}
+          tabId={tab.value}
+          sourcePaneId={presentation.sourcePaneId}
+        />
       ) : null}
     </>
   );

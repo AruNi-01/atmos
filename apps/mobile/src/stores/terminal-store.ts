@@ -1,3 +1,4 @@
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
 import { create } from "zustand";
 import { nextActiveTerminalEntryId } from "@/features/terminal/terminal-selection";
 
@@ -6,9 +7,13 @@ export type MobileTerminalEntry = {
   workspaceId: string;
   label: string;
   tmuxWindowName?: string;
+  tmuxWindowId?: string;
+  fromCandidate?: boolean;
+  tmuxSession?: string;
   tmuxWindowIndex?: number;
   sessionId?: string;
   agentLabel?: string;
+  programStatus?: TerminalProgramStatus;
   dynamicTitle?: string;
   /** Native OSC 0/2 title; transient display-only (APP-047). */
   oscTitle?: string;
@@ -43,6 +48,9 @@ export const useTerminalStore = create<TerminalState>((set) => ({
         [workspaceId]: nextActiveTerminalEntryId(
           entries,
           state.activeEntryIdByWorkspaceId[workspaceId],
+          state.entriesByWorkspaceId[workspaceId]?.find(
+            (entry) => entry.id === state.activeEntryIdByWorkspaceId[workspaceId],
+          )?.sessionId,
         ),
       },
     })),
@@ -85,3 +93,16 @@ export const useTerminalStore = create<TerminalState>((set) => ({
       activeEntryIdByWorkspaceId: {},
     }),
 }));
+
+/** A reconnect or late acknowledgement must address the currently selected PTY. */
+export function selectedTerminalForConnection(
+  workspaceId: string,
+  entryId: string,
+  sessionId: string,
+) {
+  const state = useTerminalStore.getState();
+  if (state.activeEntryIdByWorkspaceId[workspaceId] !== entryId) return;
+  return state.entriesByWorkspaceId[workspaceId]?.find(
+    (entry) => entry.id === entryId && (entry.sessionId ?? entry.id) === sessionId,
+  );
+}

@@ -3,6 +3,7 @@ import {
   collectIdleSessionIdsForPane,
   collectSessionIdsForPane,
   findSessionForPaneId,
+  hasPaneCompletion,
   resolveAgentStateForChatId,
   resolveAgentStateForPaneId,
   type IdleDismissableSession,
@@ -86,7 +87,42 @@ describe("collectSessionIdsForPane", () => {
   });
 });
 
+test("successful hook turns restore on their pane and survive focus until the session leaves", () => {
+  const pane = "ws-1:main";
+  const sessions = new Map([[pane, idleSession({ session_id: pane, hook_completed: true })]]);
+  expect(hasPaneCompletion(sessions, pane, "hook")).toBe(true);
+  expect(hasPaneCompletion(sessions, "ws-1:other", "hook")).toBe(false);
+  expect(collectIdleSessionIdsForPane(sessions, pane)).toEqual([]);
+  expect(collectSessionIdsForPane(sessions, pane, { includeSource: false })).toEqual([pane]);
+  sessions.set(pane, idleSession({ session_id: pane }));
+  expect(hasPaneCompletion(sessions, pane, "hook")).toBe(false);
+  sessions.set(
+    "another",
+    idleSession({ session_id: "another", pane_id: pane, hook_completed: true }),
+  );
+  expect(hasPaneCompletion(sessions, pane, "hook")).toBe(true);
+});
+
 describe("findSessionForPaneId", () => {
+  test("matches Done by map key, session id or pane id, excluding source side chats", () => {
+    const pane = "ws:1";
+    const done = { state: "idle", program_status: { state: "done" }, session_id: "session" };
+    for (const [key, row] of [
+      [pane, done],
+      ["row", { ...done, session_id: pane }],
+      ["row", { ...done, pane_id: pane }],
+    ] as const) {
+      const sessions = new Map<string, IdleDismissableSession>([
+        ["older-hook", { session_id: "old", pane_id: pane, state: "idle" }],
+        [key, row],
+      ]);
+      expect(hasPaneCompletion(sessions, pane, "program")).toBe(true);
+    }
+    expect(
+      hasPaneCompletion(new Map([["row", { ...done, source_pane_id: pane }]]), pane, "program"),
+    ).toBe(false);
+  });
+
   test("finds a uuid-keyed session by pane_id", () => {
     const sessions = new Map([
       [

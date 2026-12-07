@@ -99,3 +99,18 @@ export function buildTerminalWsUrl({
 
   return `${baseWsUrl}?${wsParams.toString()}`;
 }
+
+/** Reconnect to the physical window confirmed by the previous PTY handshake. */
+export function terminalReattachUrl(url: string, windowId?: string, retry = false): string {
+  if (!windowId) return url;
+  const target = new URL(url);
+  const params = target.searchParams;
+  if (!params.has("tmux_window_name")) {
+    const created = params.get("terminal_name");
+    if (!retry || !created || params.get("mode") === "shell") return url;
+    params.delete("terminal_name");
+    params.set("tmux_window_name", created);
+  }
+  params.set("tmux_window_id", windowId);
+  return target.toString();
+}

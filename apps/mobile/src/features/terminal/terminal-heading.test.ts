@@ -27,3 +27,25 @@ describe("mobile terminal heading", () => {
     expect(heading.agentId).toBe("grok-build");
   });
 });
+
+test("uses the reported agent and restores a server session topic without a live OSC", () => {
+  const heading = resolveMobileTerminalHeading({
+    baseTitle: "1",
+    dynamicTitle: "node",
+    reportedApp: "claude-code",
+    sessionOscTitle: "Code review",
+  });
+  expect(heading.agentId).toBe("claude");
+  expect(heading.title).toBe("Code review");
+});
+
+test("keeps a manually launched agent's branded OSC topic on a numerically named window", () => {
+  const heading = resolveMobileTerminalHeading({
+    baseTitle: "3",
+    dynamicTitle: "opencode",
+    oscTitle: "OC | Review; notes",
+  });
+  expect(heading.title).toBe("OC | Review; notes");
+  expect(heading.agentId).toBe("opencode");
+  expect(resolveMobileTerminalHeading({ baseTitle: "3", oscTitle: "3" }).title).toBe("3");
+});

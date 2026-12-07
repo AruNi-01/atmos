@@ -7,6 +7,38 @@ use crate::error::{EngineError, Result};
 use super::locale::apply_utf8_env;
 use super::{TmuxEngine, TmuxPaneProcess, TmuxSessionInfo, TmuxWindowInfo};
 
+/// Owns the isolated session allocated for one terminal connection.
+#[must_use = "the isolated tmux session is released on drop"]
+pub struct TmuxClientSession {
+    tmux: TmuxEngine,
+    name: String,
+    session_id: String,
+    generation: String,
+}
+
+impl TmuxClientSession {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for TmuxClientSession {
+    fn drop(&mut self) {
+        // Numeric IDs are immutable within a server but restart at $0 on
+        // replacement. Evaluate the generation and kill in the same server.
+        let condition = format!("#{{==:#{{pid}}:#{{start_time}},{}}}", self.generation);
+        let release = format!("kill-session -t {}", self.session_id);
+        let _ = self.tmux.run_tmux(&[
+            "if-shell",
+            "-F",
+            "-t",
+            &self.session_id,
+            &condition,
+            &release,
+        ]);
+    }
+}
+
 /// Parse `tmux list-panes -a -F '#{session_name}\t#{window_index}\t#{pane_pid}'`.
 /// Unparseable lines are skipped so a single bad pane cannot fail the batch.
 pub fn parse_pane_processes(raw: &str) -> Vec<TmuxPaneProcess> {
@@ -88,26 +120,18 @@ pub fn preferred_existing_session_name(
 }
 
 pub(super) fn parse_tmux_window_list(output: &str) -> Vec<TmuxWindowInfo> {
-    if output.is_empty() {
-        return vec![];
-    }
+    output.lines().filter_map(parse_tmux_window).collect()
+}
 
-    output
-        .lines()
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 4 {
-                Some(TmuxWindowInfo {
-                    index: parts[0].parse().unwrap_or(0),
-                    name: parts[1].to_string(),
-                    active: parts[2] == "1",
-                    panes: parts[3].parse().unwrap_or(1),
-                })
-            } else {
-                None
-            }
-        })
-        .collect()
+fn parse_tmux_window(line: &str) -> Option<TmuxWindowInfo> {
+    let mut fields = line.splitn(5, '\t');
+    Some(TmuxWindowInfo {
+        id: fields.next()?.to_owned(),
+        index: fields.next()?.parse().ok()?,
+        active: fields.next()? == "1",
+        panes: fields.next()?.parse().ok()?,
+        name: fields.next()?.to_owned(),
+    })
 }
 
 fn sanitize_session_component(value: &str) -> String {
@@ -171,6 +195,16 @@ impl TmuxEngine {
         self.create_session_internal(session_name, cwd, shell_command, env_vars)
     }
 
+    fn append_pane_command(args: &mut Vec<String>, command: Option<&[String]>) {
+        #[cfg(unix)]
+        if let Some(bridge) = super::program_status::pane_command_prefix() {
+            args.extend(bridge);
+        }
+        if let Some(command) = command {
+            args.extend_from_slice(command);
+        }
+    }
+
     /// Internal function to create tmux session
     fn create_session_internal(
         &self,
@@ -210,15 +244,7 @@ impl TmuxEngine {
             }
         }
 
-        if let Some(cmd) = shell_command {
-            for part in cmd {
-                args.push(part.clone());
-            }
-            debug!(
-                "Tmux new-session with shim-injected shell for window 1: {:?}",
-                cmd
-            );
-        }
+        Self::append_pane_command(&mut args, shell_command);
 
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         self.run_tmux(&args_refs)?;
@@ -257,18 +283,18 @@ impl TmuxEngine {
         target_session: &str,
         window_index: u32,
         new_session: &str,
+        expected_generation: &str,
         cols: u16,
         rows: u16,
-    ) -> Result<()> {
-        if self.session_exists(new_session)? {
-            return Ok(());
-        }
-
+    ) -> Result<TmuxClientSession> {
         let cols = cols.to_string();
         let rows = rows.to_string();
-        self.run_tmux(&[
+        let created = self.run_tmux(&[
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{session_id}\t#{pid}:#{start_time}",
             "-s",
             new_session,
             "-n",
@@ -278,9 +304,23 @@ impl TmuxEngine {
             "-y",
             &rows,
         ])?;
+        let (session_id, generation) = created.split_once('\t').ok_or_else(|| {
+            EngineError::Tmux("tmux did not report the allocated client session".into())
+        })?;
+        let client = TmuxClientSession {
+            tmux: self.clone(),
+            name: new_session.to_owned(),
+            session_id: session_id.to_owned(),
+            generation: generation.to_owned(),
+        };
+        if generation != expected_generation {
+            return Err(EngineError::Tmux(
+                "tmux server changed while creating the terminal client".into(),
+            ));
+        }
 
-        let source = format!("{}:{}", target_session, window_index);
-        let target = format!("{}:0", new_session);
+        let source = format!("={target_session}:{window_index}");
+        let target = format!("={new_session}:0");
         self.run_tmux(&["link-window", "-k", "-s", &source, "-t", &target])?;
         self.run_tmux(&["select-window", "-t", &target])?;
 
@@ -288,7 +328,7 @@ impl TmuxEngine {
             "Created tmux client session '{}' linked to '{}'",
             new_session, source
         );
-        Ok(())
+        Ok(client)
     }
 
     /// Select a specific window in a session
@@ -330,11 +370,7 @@ impl TmuxEngine {
                 session_args.push("-c".to_string());
                 session_args.push(dir.to_string());
             }
-            if let Some(cmd) = shell_command {
-                for part in cmd {
-                    session_args.push(part.clone());
-                }
-            }
+            Self::append_pane_command(&mut session_args, shell_command);
             let session_args_refs: Vec<&str> = session_args.iter().map(|s| s.as_str()).collect();
             self.run_tmux(&session_args_refs)?;
             self.ensure_standard_config();
@@ -368,12 +404,7 @@ impl TmuxEngine {
                     .collect::<Vec<_>>()
             );
         }
-        if let Some(cmd) = shell_command {
-            for part in cmd {
-                args.push(part.clone());
-            }
-            debug!("Tmux new-window with shim-injected shell: {:?}", cmd);
-        }
+        Self::append_pane_command(&mut args, shell_command);
 
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let output = self.run_tmux(&args_refs)?;
@@ -443,6 +474,14 @@ impl TmuxEngine {
                 Ok(())
             }
         }
+    }
+
+    pub fn server_generation(&self) -> Option<String> {
+        let generation = self
+            .run_tmux(&["display-message", "-p", "#{pid}:#{start_time}"])
+            .ok()?;
+        let (pid, start) = generation.split_once(':')?;
+        (pid.parse::<u32>().is_ok() && start.parse::<u64>().is_ok()).then_some(generation)
     }
 
     /// Get the tmux server PID (if running)
@@ -517,14 +556,34 @@ impl TmuxEngine {
         Ok(parse_all_windows(&output))
     }
 
+    /// Resolve links to one server-wide window in one inventory. An empty list
+    /// is authoritative only when tmux successfully reported its windows.
+    pub fn window_links(&self, window_id: &str) -> Result<Vec<(String, TmuxWindowInfo)>> {
+        let raw = self.run_tmux_raw(&[
+            "list-windows", "-a", "-F",
+            "#{session_name}\t#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_name}",
+        ])?;
+        let mut links = Vec::new();
+        for line in raw.lines() {
+            let (master, window) = line
+                .split_once('\t')
+                .and_then(|(master, fields)| Some((master, parse_tmux_window(fields)?)))
+                .ok_or_else(|| EngineError::Tmux("invalid tmux window inventory".into()))?;
+            if window.id == window_id {
+                links.push((master.to_owned(), window));
+            }
+        }
+        Ok(links)
+    }
+
     /// List windows in a session
     pub fn list_windows(&self, session_name: &str) -> Result<Vec<TmuxWindowInfo>> {
         let output = self.run_tmux(&[
             "list-windows",
             "-t",
-            session_name,
+            &format!("={session_name}:"),
             "-F",
-            "#{window_index}|#{window_name}|#{window_active}|#{window_panes}",
+            "#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_name}",
         ])?;
 
         Ok(parse_tmux_window_list(&output))
@@ -711,7 +770,11 @@ mod tests {
     #[test]
     fn parse_tmux_window_list_skips_empty_and_keeps_rows() {
         assert!(parse_tmux_window_list("").is_empty());
-        assert_eq!(parse_tmux_window_list("1|1|1|1")[0].name, "1");
+        let window = &parse_tmux_window_list("@9\t1\t1\t1\ttopic|name")[0];
+        assert_eq!(
+            (&*window.id, window.index, &*window.name),
+            ("@9", 1, "topic|name")
+        );
     }
 
     #[test]

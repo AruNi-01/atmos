@@ -3,11 +3,10 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { AppState } from "react-native";
 import * as Network from "expo-network";
 import { useQueryClient } from "@tanstack/react-query";
-import type { TerminalTitleUpdatedNotification } from "@atmos/api-types/ws/dto/events";
-import type { TerminalWorkspaceCandidate } from "@/api/types";
 import { MobileWsClient, type MobileWsState } from "@/api/mobile-ws-client";
+import { resetTerminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import { NetworkUpdateGate } from "@/api/mobile-ws-transport";
-import { applyServerTerminalTitle } from "@/features/terminal/terminal-selection";
+import { observeTerminalTitleUpdates } from "./terminal-title-updates";
 import { useSessionStore } from "@/stores/session-store";
 import { useTerminalStore } from "@/stores/terminal-store";
 import { useUiStore } from "@/stores/ui-store";
@@ -73,7 +72,10 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       }
     };
 
+    let connected = false;
     const unsubscribe = client.subscribeState((nextState) => {
+      if (connected && nextState !== "open") resetTerminalPaneSnapshots(client);
+      connected = nextState === "open";
       setWsState(nextState);
       applyBanner(nextState);
     });
@@ -103,30 +105,19 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       client.setNetworkOnline(state.isConnected !== false);
     });
 
+    const unsubscribeTitles = observeTerminalTitleUpdates(
+      client,
+      queryClient,
+      () => useSessionStore.getState().selectedServerId,
+    );
     client.connect();
-    const unsubscribeTitles = client.subscribeMessages((message) => {
-      const update = terminalTitleUpdate(message);
-      if (!update) return;
-      useTerminalStore.setState((state) => ({
-        entriesByWorkspaceId: {
-          ...state.entriesByWorkspaceId,
-          [update.workspace_id]: applyServerTerminalTitle(
-            state.entriesByWorkspaceId[update.workspace_id] ?? [],
-            update,
-          ),
-        },
-      }));
-      queryClient.setQueriesData<{ byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> }>(
-        { queryKey: ["session-terminal-candidates"] },
-        (current) => patchCandidateTitles(current, update),
-      );
-    });
     return () => {
       appSub.remove();
       netSub.remove();
       unsubscribeTitles();
       unsubscribeAlerts();
       unsubscribe();
+      resetTerminalPaneSnapshots(client);
       client.close();
     };
   }, [client, queryClient, setDisconnectedReason]);
@@ -140,42 +131,4 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
 
 export function useMobileWs() {
   return useContext(MobileWsContext);
-}
-
-function terminalTitleUpdate(message: unknown): TerminalTitleUpdatedNotification | null {
-  if (!message || typeof message !== "object") return null;
-  const envelope = message as { type?: unknown; payload?: { event?: unknown; data?: unknown } };
-  if (envelope.type !== "notification" || envelope.payload?.event !== "terminal_title_updated") {
-    return null;
-  }
-  const data = envelope.payload.data;
-  if (!data || typeof data !== "object") return null;
-  const update = data as TerminalTitleUpdatedNotification;
-  if (!update.workspace_id || !update.tmux_window_name) return null;
-  return update;
-}
-
-function patchCandidateTitles(
-  current: { byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> } | undefined,
-  update: TerminalTitleUpdatedNotification,
-): { byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> } | undefined {
-  if (!current) return current;
-  const list = current.byWorkspaceId[update.workspace_id];
-  if (!list) return current;
-  return {
-    ...current,
-    byWorkspaceId: {
-      ...current.byWorkspaceId,
-      [update.workspace_id]: list.map((candidate) =>
-        candidate.tmux_window_name === update.tmux_window_name
-          ? {
-              ...candidate,
-              dynamic_title: update.dynamic_title,
-              osc_title: update.osc_title,
-              session_title: update.session_title,
-            }
-          : candidate,
-      ),
-    },
-  };
 }

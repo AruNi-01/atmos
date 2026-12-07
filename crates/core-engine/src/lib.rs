@@ -13,6 +13,7 @@ pub mod project_atmos;
 pub mod resource_metrics;
 pub mod search;
 pub mod shims;
+pub mod terminal_osc;
 pub mod test_engine;
 pub mod tmux;
 

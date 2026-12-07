@@ -60,7 +60,7 @@ pub(super) fn handle_event(
                 OccupancyUpdateKind::Progress,
             );
         }
-        "Notification" => {
+        "Notification" if super::to_event::reports_native_permission(payload) => {
             service.update_state(
                 &session_id,
                 AgentToolType::Gemini,
@@ -111,6 +111,7 @@ mod tests {
         let service = AgentStatusService::new();
         let payload = serde_json::json!({
             "hook_event_name": "Notification",
+            "notification_type": "ToolPermission",
             "session_id": "gemini-session",
             "cwd": "/tmp/project",
         });

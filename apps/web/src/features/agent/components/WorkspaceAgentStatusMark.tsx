@@ -2,6 +2,7 @@
 
 import React from "react";
 import { cn } from "@workspace/ui";
+import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
 import {
@@ -45,6 +46,8 @@ function renderStatusView(
   className: string | undefined,
 ): React.ReactNode {
   if (view.kind === "none") return null;
+  if (view.kind === "program")
+    return <TerminalProgramIndicator status={view.status} compact className={className} />;
 
   if (view.kind === "attention") {
     return (

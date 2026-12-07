@@ -50,8 +50,8 @@ pub mod builtin_agent_upgrade;
 pub(crate) use agents::terminal_agent_run_config_args;
 pub(crate) use agents::{
     agent_cli_run_config, fill_grok_build_line_list_effort, remember_probed_terminal_catalog,
-    resolve_automation_agent_with_config, AutomationAgentInvocation, AutomationCommandInput,
-    PromptDelivery, StdoutParser,
+    reported_agent_label, reported_terminal_agent_id, resolve_automation_agent_with_config,
+    AutomationAgentInvocation, AutomationCommandInput, PromptDelivery, StdoutParser,
 };
 pub use agents::{
     AutomationAgentModelInputMode, AutomationAgentReasoningMode, AutomationAgentReasoningSelection,

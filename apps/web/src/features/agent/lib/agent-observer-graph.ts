@@ -308,6 +308,7 @@ export function buildObserverGraph({
     const session = sessionMap.get(sessionId);
     const record = activityMap.get(sessionId);
     if (
+      !session?.program_status &&
       sessionTimeoutMins != null &&
       observerMemberExpired(session, record, sessionTimeoutMins, now)
     ) {

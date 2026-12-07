@@ -1,4 +1,5 @@
 "use client";
+import { reportedAgentLabel } from "@atmos/shared/terminal";
 import React, { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import {
   Tooltip,
@@ -26,6 +27,11 @@ import {
 import { useAgentAttentionStore } from "@/features/agent/store/agent-attention-store";
 import { useAgentAttentionSummaryStore } from "@/features/agent/store/agent-attention-summary-store";
 import { useWorkspaceAgentGroupingHoldStore } from "@/features/agent/store/workspace-agent-grouping-hold";
+import { visibleProgramStatus } from "@/features/agent/lib/workspace-agent-status";
+import {
+  TerminalProgramIndicator,
+  terminalProgramStatusKey,
+} from "@/features/terminal/components/TerminalProgramIndicator";
 import { FooterAgentStatusIcon } from "@/features/agent/components/FooterAgentStatusIcon";
 import { AgentIcon } from "@/features/agent/components/AgentIcon";
 import { AnimatePresence, motion } from "motion/react";
@@ -205,13 +211,16 @@ function SessionRow({
   onCanvas?: boolean;
   paneTitle?: string | null;
 }) {
+  const program = visibleProgramStatus(session);
+  const tStatus = useTranslations("Terminal.chrome.programStatus");
   const t = useTranslations("appShell");
   const [hovered, setHovered] = React.useState(false);
   const removeSession = useAgentStatusStore((s) => s.removeSession);
   const activity = useAgentActivityStore((s) => s.records.get(session.session_id));
   const isIdle = bucket === "idle";
 
-  const hoverAction = !hovered ? null : isIdle ? ("clear" as const) : ("idle" as const);
+  const hoverAction =
+    !hovered || session.program_status ? null : isIdle ? ("clear" as const) : ("idle" as const);
   const handleAction = () => {
     if (isIdle) {
       void removeSession(session.session_id);
@@ -234,10 +243,23 @@ function SessionRow({
       onClick={onNavigate}
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <FooterOverviewBucketIcon bucket={bucket} />
+        {program ? (
+          <TerminalProgramIndicator status={program} compact />
+        ) : (
+          <FooterOverviewBucketIcon bucket={bucket} />
+        )}
         <AgentIcon
-          registryId={AGENT_TOOL_ICON_IDS[session.tool] ?? session.tool}
-          name={AGENT_TOOL_LABELS[session.tool] ?? session.tool}
+          registryId={
+            (session.program_status && session.provider_id) ||
+            AGENT_TOOL_ICON_IDS[session.tool] ||
+            session.tool
+          }
+          name={
+            (session.program_status && reportedAgentLabel(session.provider_id)) ||
+            (session.tool === "agent" && session.program_status?.app) ||
+            AGENT_TOOL_LABELS[session.tool] ||
+            session.tool
+          }
           size={11}
           className="shrink-0"
         />
@@ -268,7 +290,11 @@ function SessionRow({
       </div>
       <SessionStateBadge
         bucket={bucket}
-        label={footerOverviewBucketLabel(t, bucket)}
+        label={
+          program
+            ? tStatus(terminalProgramStatusKey(program))
+            : footerOverviewBucketLabel(t, bucket)
+        }
         idleLabel={t("footer.overviewIdle")}
         clearLabel={t("footer.clearSession")}
         hoverAction={hoverAction}
@@ -339,7 +365,7 @@ export function AgentStatusPopoverContent({
   const sessions = useMemo(() => rows.map((row) => row.session), [rows]);
   const grouped = useMemo(() => groupSessionsByContext(rows), [rows]);
   const paneTitles = useAgentStatusSessionTitles(sessions);
-  const hasIdleSessions = rows.some((row) => row.bucket === "idle");
+  const hasIdleSessions = rows.some((row) => row.bucket === "idle" && !row.session.program_status);
   const resolveContextDisplayName = useContextDisplayNameResolver();
   const resolveContextName = useContextNameResolver();
 

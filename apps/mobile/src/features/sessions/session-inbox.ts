@@ -1,3 +1,7 @@
+import { reportedAgentLabel, resolveReportedProgramAgent } from "@atmos/shared/terminal";
+import type { AgentOccupancy } from "@atmos/api-types/ws/dto/events";
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
+import { MOBILE_TERMINAL_AGENTS } from "../terminal/mobile-terminal-agents";
 import type { SessionPrState } from "./pick-branch-pr";
 
 export const SESSION_BUCKETS = ["permission", "attention", "running", "done"] as const;
@@ -33,9 +37,12 @@ export type SessionInboxCandidate = {
 };
 
 export type SessionInboxSnapshot = {
+  program_status?: TerminalProgramStatus | null;
+  provider_id?: string | null;
   session_id: string;
   surface: string;
   group_key: string;
+  state?: AgentOccupancy | null;
   updated_at: string;
   context_id?: string | null;
   surface_id?: string | null;
@@ -57,6 +64,7 @@ export type SessionInboxProject = {
 };
 
 export type SessionInboxRow = {
+  programStatus?: TerminalProgramStatus;
   id: string;
   bucket: SessionBucket;
   title: string;
@@ -256,10 +264,25 @@ export function joinSessionRows(input: SessionInboxInput): SessionInboxRow[] {
     const workspace = workspaceId ? workspaceById.get(workspaceId) : undefined;
     if (!candidate && !workspace && !project) continue;
     const openId = candidate?.id ?? sessionId;
+    const reportedId =
+      snapshot.program_status &&
+      (clean(snapshot.provider_id) ?? clean(snapshot.program_status.app));
+    const agentLabel = reportedId
+      ? (reportedAgentLabel(reportedId) ??
+        resolveReportedProgramAgent(reportedId, MOBILE_TERMINAL_AGENTS)?.label ??
+        clean(snapshot.program_status?.app) ??
+        reportedId)
+      : undefined;
     rows.push({
       id: openId,
+      ...(snapshot.program_status && {
+        programStatus:
+          snapshot.state === "permission_request"
+            ? { ...snapshot.program_status, state: "blocked" as const, kind: "permission" as const }
+            : snapshot.program_status,
+      }),
       bucket: asBucket(snapshot.group_key),
-      title: terminalRowTitle(sessionId, candidate),
+      title: terminalRowTitle(sessionId, candidate, agentLabel),
       updatedAt: snapshot.updated_at,
       projectName:
         clean(candidate?.projectName) ?? clean(workspace?.projectName) ?? clean(project?.name),
@@ -271,7 +294,7 @@ export function joinSessionRows(input: SessionInboxInput): SessionInboxRow[] {
       workspaceId,
       terminalCandidateId: openId,
       kind: "terminal",
-      agentId: clean(snapshot.tool),
+      agentId: (snapshot.program_status && clean(snapshot.provider_id)) || clean(snapshot.tool),
       chatId: null,
       archiveSessionId: sessionId,
     });
@@ -361,14 +384,18 @@ function asBucket(value: string): SessionBucket {
   return isSessionBucket(value) ? value : "done";
 }
 
-function terminalRowTitle(sessionId: string, candidate: SessionInboxCandidate | undefined): string {
+function terminalRowTitle(
+  sessionId: string,
+  candidate: SessionInboxCandidate | undefined,
+  agentLabel?: string,
+): string {
   if (candidate) {
     const titled = candidateTitle(candidate);
     if (titled !== "Terminal") return titled;
   }
   const windowName = windowNameFromSessionId(sessionId);
   if (windowName && !/^\d+$/.test(windowName)) return windowName;
-  return "Terminal";
+  return agentLabel || "Terminal";
 }
 
 function windowNameFromSessionId(sessionId: string): string {

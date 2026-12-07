@@ -4,7 +4,15 @@ import { colors } from "@/theme/colors";
 import { TerminalIcon } from "@/ui/icons/lucide-native";
 
 /** Centered terminal heading: agent icon plus the broadcast session title. */
-export function TerminalHeadingTitle({ agentId, title }: { agentId?: string; title: string }) {
+export function TerminalHeadingTitle({
+  agentId,
+  title,
+  statusLabel,
+}: {
+  agentId?: string;
+  title: string;
+  statusLabel?: string;
+}) {
   const { width } = useWindowDimensions();
   const maxWidth = Math.max(120, width - 168);
 
@@ -21,6 +29,11 @@ export function TerminalHeadingTitle({ agentId, title }: { agentId?: string; tit
       >
         {title}
       </Text>
+      {statusLabel ? (
+        <Text style={{ color: colors.terminalFg, flexShrink: 1, fontSize: 12 }} numberOfLines={1}>
+          {statusLabel}
+        </Text>
+      ) : null}
     </View>
   );
 }

@@ -1,4 +1,5 @@
 "use client";
+import { reportedAgentLabel } from "@atmos/shared/terminal";
 
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -18,6 +19,8 @@ import { observerStaggerMs } from "@/features/agent/lib/observer-graph-motion";
 import { observerWirePath } from "@/features/agent/lib/observer-wire-motion";
 import "./observer-flow.css";
 import { AgentIcon } from "@/features/agent/components/AgentIcon";
+import { visibleProgramStatus } from "@/features/agent/lib/workspace-agent-status";
+import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
 import { FooterAgentStatusMark } from "@/features/agent/components/FooterAgentStatusIcon";
 import { footerBucketForAgentState } from "@/features/agent/lib/footer-agent-overview";
 import { AgentPermissionCard } from "@/features/agent/components/AgentPermissionCard";
@@ -81,13 +84,19 @@ function agentStatusBucket(node: ObserverGraphNode, attentionReason?: AttentionR
   if (node.kind !== "agent" && node.kind !== "subagent") return null;
   return footerBucketForAgentState({
     agentState: occupancyOf(node),
+    programStatus: node.session?.program_status,
     attentionReason,
   });
 }
 
 function agentTitle(node: ObserverGraphNode): string {
   if (node.kind === "agent" && node.session?.tool) {
-    return AGENT_TOOL_LABELS[node.session.tool] ?? node.label;
+    return (
+      (node.session.program_status && reportedAgentLabel(node.session.provider_id)) ||
+      (node.session.tool === "agent" && node.session.program_status?.app) ||
+      AGENT_TOOL_LABELS[node.session.tool] ||
+      node.label
+    );
   }
   return node.label;
 }
@@ -160,7 +169,15 @@ function KindGlyph({ node }: { node: ObserverGraphNode }) {
   const tool = node.session?.tool ?? node.activity?.tool;
   if (tool) {
     return (
-      <AgentIcon registryId={AGENT_TOOL_ICON_IDS[tool] ?? tool} name={agentTitle(node)} size={16} />
+      <AgentIcon
+        registryId={
+          (node.session?.program_status && node.session.provider_id) ||
+          AGENT_TOOL_ICON_IDS[tool] ||
+          tool
+        }
+        name={agentTitle(node)}
+        size={16}
+      />
     );
   }
   return <MatrixOrb state={running ? "thinking" : "idle"} size={16} seed={node.id} aria-hidden />;
@@ -264,6 +281,7 @@ function ObserverNodeCard({
     observer.observe(body);
     return () => observer.disconnect();
   }, [data, onHeight]);
+  const program = visibleProgramStatus(data?.session);
   const statusBucket = agentStatusBucket(data, attentionReason);
   const caption = [
     data.chat ? t("chat") : data.sideChat ? t("sideChat") : null,
@@ -378,7 +396,11 @@ function ObserverNodeCard({
             )}
             {statusBucket || caption.length > 0 || lastActiveLabel ? (
               <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[11px] leading-4 text-muted-foreground">
-                {statusBucket ? <FooterAgentStatusMark bucket={statusBucket} /> : null}
+                {program ? (
+                  <TerminalProgramIndicator status={program} />
+                ) : statusBucket ? (
+                  <FooterAgentStatusMark bucket={statusBucket} />
+                ) : null}
                 {caption.length > 0 ? (
                   <span className="min-w-0 truncate" title={caption.join(" · ")}>
                     {statusBucket ? "· " : ""}

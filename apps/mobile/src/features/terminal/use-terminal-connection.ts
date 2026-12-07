@@ -12,7 +12,7 @@ import type { RelayE2eeOffer } from "@atmos/relay-client";
 import { TerminalWsClient, type TerminalWsState } from "@/api/terminal-ws-client";
 import type { MobileWsState } from "@/api/mobile-ws-client";
 import type { TerminalWebViewHandle } from "@/features/terminal/TerminalWebView";
-import type { MobileTerminalEntry } from "@/stores/terminal-store";
+import { selectedTerminalForConnection, type MobileTerminalEntry } from "@/stores/terminal-store";
 
 export type TerminalConnectionState = "connecting" | "connected" | "disconnected" | "reconnecting";
 
@@ -151,18 +151,8 @@ export function useTerminalConnection({
   );
 
   const activeEntryId = activeEntry?.id;
-  const activeEntryIsNewRef = useRef(activeEntry?.isNew);
-  const activeEntryLabelRef = useRef(activeEntry?.label);
-  const activeEntryTmuxWindowIndexRef = useRef(activeEntry?.tmuxWindowIndex);
-  const activeEntryTmuxWindowNameRef = useRef(activeEntry?.tmuxWindowName);
-  const pendingLaunchCommandRef = useRef(activeEntry?.pendingLaunchCommand);
   const projectNameRef = useRef(projectName);
   const workspaceNameRef = useRef(workspaceName);
-  activeEntryIsNewRef.current = activeEntry?.isNew;
-  activeEntryLabelRef.current = activeEntry?.label;
-  activeEntryTmuxWindowIndexRef.current = activeEntry?.tmuxWindowIndex;
-  activeEntryTmuxWindowNameRef.current = activeEntry?.tmuxWindowName;
-  pendingLaunchCommandRef.current = activeEntry?.pendingLaunchCommand;
   projectNameRef.current = projectName;
   workspaceNameRef.current = workspaceName;
 
@@ -188,7 +178,11 @@ export function useTerminalConnection({
       return undefined;
     }
 
-    if (!activeEntryId || !activeSessionId || !activeEntryLabelRef.current) {
+    if (
+      !activeEntryId ||
+      !activeSessionId ||
+      !selectedTerminalForConnection(workspaceId, activeEntryId, activeSessionId)?.label
+    ) {
       setConnectionState("disconnected");
       setTerminalError(null);
       terminalClientRef.current?.close();
@@ -218,26 +212,28 @@ export function useTerminalConnection({
     let openTimer: ReturnType<typeof setTimeout> | null = null;
     const openActiveTerminal = () => {
       if (sessionOpenedRef.current) return;
+      const entry = selectedTerminalForConnection(workspaceId, activeEntryId, activeSessionId);
+      if (!entry) return;
       sessionOpenedRef.current = true;
       if (openTimer) {
         clearTimeout(openTimer);
         openTimer = null;
       }
       const { cols, rows } = terminalSizeRef.current;
-      const metaIsNew = activeEntryIsNewRef.current;
-      const metaLabel = activeEntryLabelRef.current ?? "Terminal";
-      const metaWindowIndex = activeEntryTmuxWindowIndexRef.current;
-      const metaWindowName = activeEntryTmuxWindowNameRef.current;
       client.send({
         type: "terminal_open",
         session_id: activeSessionId,
         workspace_id: workspaceId,
-        attach: Boolean((metaWindowIndex != null || metaWindowName) && !metaIsNew),
-        tmux_window_name: metaWindowName,
-        tmux_window_index: metaWindowIndex,
+        attach: Boolean(
+          (entry.tmuxWindowId || entry.tmuxWindowIndex != null || entry.tmuxWindowName) &&
+          !entry.isNew,
+        ),
+        tmux_window_name: entry.tmuxWindowName,
+        tmux_window_index: entry.tmuxWindowIndex,
+        tmux_window_id: entry.tmuxWindowId,
         project_name: projectNameRef.current ?? undefined,
         workspace_name: workspaceNameRef.current,
-        terminal_name: metaLabel,
+        terminal_name: entry.label,
         cols,
         rows,
       });
@@ -278,15 +274,20 @@ export function useTerminalConnection({
         (message.type === "terminal_created" || message.type === "terminal_attached") &&
         message.session_id === activeSessionId
       ) {
+        const entry = selectedTerminalForConnection(workspaceId, activeEntryId, activeSessionId);
+        if (!entry) return;
         setConnectionState("connected");
         setAttached(true);
         setTerminalError(null);
-        if (message.type === "terminal_created" && activeEntryIsNewRef.current) {
-          const launch = pendingLaunchCommandRef.current?.trim();
+        if (message.tmux_window_id && !entry.tmuxWindowId) {
+          updateEntry(workspaceId, activeEntryId, { tmuxWindowId: message.tmux_window_id });
+        }
+        if (message.type === "terminal_created" && entry.isNew) {
+          const launch = entry.pendingLaunchCommand?.trim();
           updateEntry(workspaceId, activeEntryId, {
             isNew: false,
             pendingLaunchCommand: undefined,
-            tmuxWindowName: activeEntryTmuxWindowNameRef.current ?? activeEntryLabelRef.current,
+            tmuxWindowName: entry.tmuxWindowName ?? entry.label,
           });
           if (launch) {
             client.send({

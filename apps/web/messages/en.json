@@ -7019,6 +7019,8 @@
         "factory_droid": "Factory Droid",
         "kiro": "Kiro",
         "opencode": "OpenCode",
+        "devin": "Devin",
+        "kilocode": "Kilo Code",
         "ampcode": "AMP",
         "pi": "Pi",
         "hermes": "Hermes Agent",
@@ -7891,6 +7893,16 @@
   },
   "Terminal": {
     "chrome": {
+      "programStatus": {
+        "idle": "Idle",
+        "working": "Working",
+        "blocked": "Waiting",
+        "permission": "Waiting for approval",
+        "question": "Waiting for input",
+        "auth": "Waiting for sign-in",
+        "done": "Done",
+        "error": "Error"
+      },
       "common": {
         "back": "Back",
         "cancel": "Cancel",

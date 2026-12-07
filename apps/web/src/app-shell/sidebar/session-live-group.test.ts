@@ -126,3 +126,24 @@ describe("session live group", () => {
     );
   });
 });
+
+test("keeps login, input and error visible under attention and gives a real approval precedence", () => {
+  for (const status of [
+    { state: "blocked", kind: "question" },
+    { state: "blocked", kind: "auth" },
+    { state: "error" },
+  ] as const) {
+    const idle = new Map([["ws:1", { ...live("idle"), program_status: status }]]);
+    expect(sessionLiveGroupKey("ws:1", "done", idle, new Map(), true)).toBe("attention");
+    expect(sessionMatchesAttentionFilter("ws:1", "attention", idle, new Map(), true)).toBe(true);
+    expect(sessionAgentStatusView("ws:1", idle, new Map(), false)).toEqual({
+      kind: "program",
+      status,
+    });
+    const approval = new Map([["ws:1", { ...live("permission_request"), program_status: status }]]);
+    expect(sessionAgentStatusView("ws:1", approval, new Map(), false)).toEqual({
+      kind: "permission",
+      state: "permission_request",
+    });
+  }
+});

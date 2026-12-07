@@ -20,6 +20,11 @@ import {
   type DragEndEvent,
 } from "@workspace/ui";
 import { Inbox, List } from "lucide-react";
+import { hasPaneCompletion } from "@/features/agent/store/agent-status-idle";
+import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
+import { useTerminalProgramStatuses } from "@/features/terminal/store/terminal-program-status-store";
+import { TerminalPaneAgentStatus } from "@/features/terminal/components/TerminalPaneAgentStatus";
+import type { TerminalProgramStatus } from "@atmos/api-types/ws/dto/terminal";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
 import {
@@ -41,6 +46,7 @@ import {
 import {
   EMPTY_TERMINAL_TAB_PANES,
   getScopeKey,
+  getTerminalWorkspaceScopeKey,
   stableAgentPaneId,
 } from "@/features/terminal/store/terminal-store-helpers";
 import { cn } from "@/shared/lib/utils";
@@ -156,19 +162,33 @@ export function FileIcon({ name, className }: { name: string; className?: string
 
 // Inner component: only subscribes to agent store, receives pane IDs as stable prop.
 function TerminalTabAgentIndicator({ stablePaneIds }: { stablePaneIds: string[] }) {
+  const programStatuses = useTerminalProgramStatuses();
+  const rank = { blocked: 5, error: 4, working: 3, done: 2, idle: 1 };
+  let program: TerminalProgramStatus | undefined;
+  for (const id of stablePaneIds) {
+    const next = programStatuses.get(id);
+    if (next && (!program || rank[next.state] > rank[program.state])) program = next;
+  }
   const state = useAgentStatusStore((s) => {
     if (stablePaneIds.length === 0) return AGENT_STATE.IDLE;
     let hasRunning = false;
     for (const stablePaneId of stablePaneIds) {
       const paneState = s.getAgentStateForPaneId(stablePaneId);
       if (paneState === AGENT_STATE.PERMISSION_REQUEST) return AGENT_STATE.PERMISSION_REQUEST;
-      if (paneState === AGENT_STATE.RUNNING) hasRunning = true;
+      if (!programStatuses.has(stablePaneId) && paneState === AGENT_STATE.RUNNING)
+        hasRunning = true;
     }
     return hasRunning ? AGENT_STATE.RUNNING : AGENT_STATE.IDLE;
   });
+  const hookCompleted = useAgentStatusStore((s) =>
+    stablePaneIds.some(
+      (id) => !programStatuses.has(id) && hasPaneCompletion(s.sessions, id, "hook"),
+    ),
+  );
   const attentionReason = useAgentAttentionStore((s) => {
     let best: AttentionReason | null = null;
     for (const id of stablePaneIds) {
+      if (programStatuses.has(id)) continue;
       const reason = s.panes.get(id)?.reason;
       if (!reason) continue;
       if (reason === "permission_request") return "permission_request" as const;
@@ -177,6 +197,15 @@ function TerminalTabAgentIndicator({ stablePaneIds }: { stablePaneIds: string[] 
     return best;
   });
 
+  if (
+    program &&
+    !(program.state === "idle" && hookCompleted) &&
+    (state === AGENT_STATE.IDLE ||
+      (program.state === "blocked" &&
+        (state !== AGENT_STATE.PERMISSION_REQUEST || program.kind === "permission")))
+  ) {
+    return <TerminalProgramIndicator status={program} compact />;
+  }
   // Live run/permission indicator takes precedence when active.
   if (state !== AGENT_STATE.IDLE) {
     return (
@@ -188,6 +217,8 @@ function TerminalTabAgentIndicator({ stablePaneIds }: { stablePaneIds: string[] 
       />
     );
   }
+  if (hookCompleted && attentionReason !== "permission_request")
+    return <TerminalProgramIndicator status={{ state: "done" }} compact />;
   // Sticky task-complete (or leftover permission) until the user focuses every pane.
   if (attentionReason) {
     return <AgentAttentionIndicator reason={attentionReason} className="ml-0.5" size={12} />;
@@ -199,20 +230,34 @@ function TerminalTabAgentIndicator({ stablePaneIds }: { stablePaneIds: string[] 
 export function TerminalTabAgentIndicatorWithPanes({
   contextId,
   tabId,
+  sourcePaneId,
 }: {
   contextId: string;
   tabId: string;
+  sourcePaneId: string | null;
 }) {
-  const panesRecord = useTerminalStore(
-    (s) => s.workspacePanes[getScopeKey(contextId, tabId)] ?? EMPTY_TERMINAL_TAB_PANES,
-  );
+  const panesRecord = useTerminalStore((s) => {
+    const live = s.workspacePanes[getScopeKey(contextId, tabId)];
+    if (live && Object.keys(live).length) return live;
+    const layout =
+      s.persistedTerminalLayouts[
+        getTerminalWorkspaceScopeKey(contextId, s.workspaceContexts[contextId] ?? false)
+      ];
+    return layout?.tabs.find((tab) => tab.id === tabId)?.panes ?? EMPTY_TERMINAL_TAB_PANES;
+  });
   const stablePaneIds = React.useMemo(
     () =>
-      Object.values(panesRecord)
+      (sourcePaneId && panesRecord[sourcePaneId]
+        ? [panesRecord[sourcePaneId]!]
+        : Object.values(panesRecord)
+      )
         .map((p) => (p.tmuxWindowName ? stableAgentPaneId(contextId, p.tmuxWindowName) : null))
         .filter((id): id is string => id !== null),
-    [contextId, panesRecord],
+    [contextId, panesRecord, sourcePaneId],
   );
+  if (stablePaneIds.length === 1) {
+    return <TerminalPaneAgentStatus contextId={contextId} paneId={stablePaneIds[0]!} compact />;
+  }
   return <TerminalTabAgentIndicator stablePaneIds={stablePaneIds} />;
 }
 

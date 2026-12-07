@@ -454,8 +454,9 @@ describe("verify script", () => {
   test("simulator without xcrun is NOT RUN exit 2 and does not build", () => {
     const bin = path.join(tempDir(), "bin");
     fs.mkdirSync(bin);
+    fs.symlinkSync("/usr/bin/dirname", path.join(bin, "dirname"));
     const isolated = { PATH: bin };
-    const which = spawnSync("/bin/bash", ["-lc", "command -v xcrun"], {
+    const which = spawnSync("/bin/bash", ["-c", "command -v xcrun"], {
       encoding: "utf8",
       env: { ...process.env, ...isolated },
     });

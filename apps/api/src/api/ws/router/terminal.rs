@@ -1,7 +1,5 @@
-use std::collections::{HashMap, HashSet};
-
 use super::*;
-use core_engine::TmuxEngine;
+use core_service::service::terminal::{TerminalCandidateSource, WorkspaceTerminalCandidate};
 use core_service::{
     CaptureSideContextParams, CreateSessionParams, TerminalKind, TerminalSideChatRecord,
     TerminalSideChatStatus, UpsertTerminalSideChatParams,
@@ -150,160 +148,20 @@ impl WsMessageService {
             )
             .await?;
 
-        let tmux_engine = self.terminal_service.tmux_engine();
-        let mut tmux_session_names = Vec::new();
-        if let (Some(project), Some(workspace)) = (project_name.as_ref(), workspace_name.as_ref()) {
-            tmux_session_names.push(tmux_engine.get_session_name_from_names(project, workspace));
-        }
-        tmux_session_names.push(tmux_engine.get_session_name(&workspace_id));
-        tmux_session_names.sort();
-        tmux_session_names.dedup();
-
-        let mut windows_by_session: HashMap<String, HashMap<u32, String>> = HashMap::new();
-        for session_name in &tmux_session_names {
-            let windows = match tmux_engine.list_windows(session_name) {
-                Ok(windows) => windows,
-                Err(error) => {
-                    tracing::debug!(
-                        "terminal_workspace_candidates: tmux session {} unavailable: {}",
-                        session_name,
-                        error
-                    );
-                    continue;
-                }
-            };
-
-            windows_by_session.insert(
-                session_name.clone(),
-                windows
-                    .into_iter()
-                    .map(|window| (window.index, window.name))
-                    .collect(),
-            );
-        }
-
-        let active_sessions = self.terminal_service.list_session_details().await;
-        let mut candidates = Vec::new();
-        let mut seen_windows: HashSet<(String, u32)> = HashSet::new();
-        let mut seen_session_ids: HashSet<String> = HashSet::new();
-
-        for session in active_sessions
+        let candidates = self
+            .terminal_service
+            .workspace_candidates(&workspace_id)
+            .await
             .into_iter()
-            .filter(|session| session.workspace_id == workspace_id)
-        {
-            let resolved_window_name = session.terminal_name.clone().or_else(|| {
-                let session_name = session.tmux_session.as_ref()?;
-                let window_index = session.tmux_window_index?;
-                resolve_tmux_window_name(
-                    &tmux_engine,
-                    &mut windows_by_session,
-                    session_name,
-                    window_index,
+            .map(|candidate| {
+                workspace_candidate_to_dto(
+                    candidate,
+                    &workspace_id,
+                    project_name.as_deref(),
+                    workspace_name.as_deref(),
                 )
-            });
-
-            if let (Some(session_name), Some(window_index)) =
-                (session.tmux_session.clone(), session.tmux_window_index)
-            {
-                seen_windows.insert((session_name, window_index));
-            }
-            seen_session_ids.insert(session.session_id.clone());
-
-            let label = resolved_window_name
-                .clone()
-                .or_else(|| session.terminal_name.clone())
-                .or_else(|| session.cwd.clone())
-                .unwrap_or_else(|| "Active terminal".to_string());
-            let stored_title = resolved_window_name.as_deref().and_then(|name| {
-                self.terminal_service
-                    .terminal_title_for(&workspace_id, name)
-            });
-
-            candidates.push(TerminalWorkspaceCandidate {
-                id: format!("session:{}", session.session_id),
-                workspace_id: session.workspace_id,
-                label,
-                session_id: Some(session.session_id),
-                tmux_session: session.tmux_session,
-                tmux_window_name: resolved_window_name,
-                tmux_window_index: session.tmux_window_index,
-                session_type: Some(format!("{:?}", session.session_type).to_lowercase()),
-                project_name: session.project_name.or_else(|| project_name.clone()),
-                workspace_name: session.workspace_name.or_else(|| workspace_name.clone()),
-                terminal_name: session.terminal_name,
-                cwd: session.cwd,
-                terminal_kind: Some(session.terminal_kind.as_str().to_string()),
-                side_chat_id: session.side_chat_id,
-                source_pane_id: session.source_pane_id,
-                source_tmux_window_name: session.source_tmux_window_name,
-                active: true,
-                session_title: stored_title
-                    .as_ref()
-                    .and_then(|title| title.session_title.clone()),
-                dynamic_title: stored_title
-                    .as_ref()
-                    .and_then(|title| title.dynamic_title.clone()),
-                osc_title: stored_title
-                    .as_ref()
-                    .and_then(|title| title.osc_title.clone()),
-            });
-        }
-
-        for session_name in tmux_session_names {
-            let Some(windows) = windows_by_session.get(&session_name) else {
-                continue;
-            };
-
-            let mut sorted_windows: Vec<_> = windows.iter().collect();
-            sorted_windows.sort_by_key(|(index, _)| **index);
-
-            for (window_index, window_name) in sorted_windows {
-                if seen_windows.contains(&(session_name.clone(), *window_index)) {
-                    continue;
-                }
-
-                let session_id = format!("{}:tmux:{}", workspace_id, window_index);
-                if !seen_session_ids.insert(session_id.clone()) {
-                    continue;
-                }
-                let metadata = tmux_engine
-                    .get_window_atmos_metadata(&session_name, *window_index)
-                    .unwrap_or_default();
-
-                let stored_title = self
-                    .terminal_service
-                    .terminal_title_for(&workspace_id, window_name);
-                candidates.push(TerminalWorkspaceCandidate {
-                    id: format!("tmux:{}:{}", session_name, window_index),
-                    workspace_id: workspace_id.clone(),
-                    label: window_name.to_string(),
-                    session_id: Some(session_id),
-                    tmux_session: Some(session_name.clone()),
-                    tmux_window_name: Some(window_name.to_string()),
-                    tmux_window_index: Some(*window_index),
-                    session_type: Some("tmux".to_string()),
-                    project_name: project_name.clone(),
-                    workspace_name: workspace_name.clone(),
-                    terminal_name: Some(window_name.to_string()),
-                    cwd: None,
-                    terminal_kind: metadata.terminal_kind,
-                    side_chat_id: metadata.side_chat_id,
-                    source_pane_id: metadata.source_pane_id,
-                    source_tmux_window_name: metadata.source_tmux_window_name,
-                    active: false,
-                    session_title: stored_title
-                        .as_ref()
-                        .and_then(|title| title.session_title.clone()),
-                    dynamic_title: stored_title
-                        .as_ref()
-                        .and_then(|title| title.dynamic_title.clone()),
-                    osc_title: stored_title
-                        .as_ref()
-                        .and_then(|title| title.osc_title.clone()),
-                });
-            }
-        }
-
+            })
+            .collect();
         Ok(json!(TerminalWorkspaceCandidatesResponse { candidates }))
     }
 
@@ -461,6 +319,90 @@ impl WsMessageService {
     }
 }
 
+fn workspace_candidate_to_dto(
+    candidate: WorkspaceTerminalCandidate,
+    workspace_id: &str,
+    project_name: Option<&str>,
+    workspace_name: Option<&str>,
+) -> TerminalWorkspaceCandidate {
+    let (program_status, session_title, dynamic_title, osc_title) = candidate
+        .title
+        .map(|title| {
+            (
+                title.program_status,
+                title.session_title,
+                title.dynamic_title,
+                title.osc_title,
+            )
+        })
+        .unwrap_or_default();
+    let revision = candidate.revision;
+    match candidate.source {
+        TerminalCandidateSource::Active(session) => TerminalWorkspaceCandidate {
+            id: format!("session:{}", session.session_id),
+            label: session
+                .terminal_name
+                .clone()
+                .or_else(|| session.cwd.clone())
+                .unwrap_or_else(|| "Active terminal".to_string()),
+            workspace_id: session.workspace_id,
+            session_id: Some(session.session_id),
+            tmux_session: session.tmux_session,
+            tmux_window_name: session.terminal_name.clone(),
+            tmux_window_index: session.tmux_window_index,
+            tmux_window_id: session.tmux_window_id,
+            session_type: Some(format!("{:?}", session.session_type).to_lowercase()),
+            project_name: session
+                .project_name
+                .or_else(|| project_name.map(str::to_owned)),
+            workspace_name: session
+                .workspace_name
+                .or_else(|| workspace_name.map(str::to_owned)),
+            terminal_name: session.terminal_name,
+            cwd: session.cwd,
+            terminal_kind: Some(session.terminal_kind.as_str().to_owned()),
+            side_chat_id: session.side_chat_id,
+            source_pane_id: session.source_pane_id,
+            source_tmux_window_name: session.source_tmux_window_name,
+            active: true,
+            revision,
+            program_status,
+            session_title,
+            dynamic_title,
+            osc_title,
+        },
+        TerminalCandidateSource::Detached {
+            master,
+            window,
+            metadata,
+        } => TerminalWorkspaceCandidate {
+            id: format!("tmux:{}:{}", master, window.index),
+            workspace_id: workspace_id.to_owned(),
+            label: window.name.clone(),
+            session_id: Some(format!("{workspace_id}:tmux:{}", window.id)),
+            tmux_session: Some(master),
+            tmux_window_name: Some(window.name.clone()),
+            tmux_window_index: Some(window.index),
+            tmux_window_id: Some(window.id),
+            session_type: Some("tmux".into()),
+            project_name: project_name.map(str::to_owned),
+            workspace_name: workspace_name.map(str::to_owned),
+            terminal_name: Some(window.name),
+            cwd: None,
+            terminal_kind: metadata.terminal_kind,
+            side_chat_id: metadata.side_chat_id,
+            source_pane_id: metadata.source_pane_id,
+            source_tmux_window_name: metadata.source_tmux_window_name,
+            active: false,
+            revision,
+            program_status,
+            session_title,
+            dynamic_title,
+            osc_title,
+        },
+    }
+}
+
 fn side_chat_record_to_dto(record: TerminalSideChatRecord) -> TerminalSideChatRecordDto {
     TerminalSideChatRecordDto {
         side_chat_id: record.side_chat_id,
@@ -478,28 +420,4 @@ fn side_chat_record_to_dto(record: TerminalSideChatRecord) -> TerminalSideChatRe
         created_at: Some(record.created_at.and_utc().to_rfc3339()),
         updated_at: Some(record.updated_at.and_utc().to_rfc3339()),
     }
-}
-
-fn resolve_tmux_window_name(
-    tmux_engine: &TmuxEngine,
-    windows_by_session: &mut HashMap<String, HashMap<u32, String>>,
-    session_name: &str,
-    window_index: u32,
-) -> Option<String> {
-    if !windows_by_session.contains_key(session_name) {
-        let windows = tmux_engine
-            .list_windows(session_name)
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .map(|window| (window.index, window.name))
-                    .collect()
-            })
-            .unwrap_or_default();
-        windows_by_session.insert(session_name.to_string(), windows);
-    }
-
-    windows_by_session
-        .get(session_name)
-        .and_then(|windows| windows.get(&window_index).cloned())
 }

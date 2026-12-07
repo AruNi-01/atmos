@@ -64,7 +64,11 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
 
   const handleDisplayTitleChange = useCallback((next: TerminalHeading) => {
     setHeading((current) =>
-      current.title === next.title && current.agentId === next.agentId ? current : next,
+      current.title === next.title &&
+      current.agentId === next.agentId &&
+      current.statusLabel === next.statusLabel
+        ? current
+        : next,
     );
   }, []);
 
@@ -164,9 +168,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
       <Stack.Screen
         options={{
           ...nativeTerminalTitleOptions(heading.title, theme.colors),
-          headerTitle: () => (
-            <TerminalHeadingTitle agentId={heading.agentId} title={heading.title} />
-          ),
+          headerTitle: () => <TerminalHeadingTitle {...heading} />,
           contentStyle: {
             backgroundColor: theme.colors.terminalBg,
           },

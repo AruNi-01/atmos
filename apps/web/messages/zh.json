@@ -7019,6 +7019,8 @@
         "factory_droid": "Factory Droid",
         "kiro": "Kiro",
         "opencode": "OpenCode",
+        "devin": "Devin",
+        "kilocode": "Kilo Code",
         "ampcode": "AMP",
         "pi": "Pi",
         "hermes": "Hermes Agent",
@@ -7891,6 +7893,16 @@
   },
   "Terminal": {
     "chrome": {
+      "programStatus": {
+        "idle": "空闲",
+        "working": "工作中",
+        "blocked": "等待中",
+        "permission": "等待审批",
+        "question": "等待输入",
+        "auth": "等待登录",
+        "done": "已完成",
+        "error": "出错"
+      },
       "common": {
         "back": "返回",
         "cancel": "取消",

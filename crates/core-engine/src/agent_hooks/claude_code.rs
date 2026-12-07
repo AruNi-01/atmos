@@ -13,6 +13,14 @@ fn settings_path() -> Option<std::path::PathBuf> {
         .map(|h| h.join(".claude").join("settings.json"))
 }
 
+// Devin also executes the user's Claude compatibility hooks alongside its own.
+fn claude_managed_guard() -> String {
+    format!(
+        r#"{managed} && [ -z "${{DEVIN_PROJECT_DIR:-}}" ]"#,
+        managed = atmos_managed_guard()
+    )
+}
+
 fn hook_url(port: u16) -> String {
     format!("http://localhost:{}/hooks/claude-code", port)
 }
@@ -47,7 +55,7 @@ fn build_event_stdin_cmd(port: u16, event_name: &str, r#async: bool) -> Value {
     let hook_version_header = hook_version_header_shell();
     let command = format!(
         r#"{guard} && {hook_version} && cat | curl -sf -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -H 'X-Atmos-Hook-Event: {event_name}' -d @- '{url}' >/dev/null 2>&1 || true"#,
-        guard = atmos_managed_guard(),
+        guard = claude_managed_guard(),
         hook_version = hook_version,
         context_headers = atmos_context_curl_headers(),
         hook_version_header = hook_version_header,
@@ -84,7 +92,7 @@ fn build_stdin_cmd(port: u16, r#async: bool) -> Value {
     let hook_version_header = hook_version_header_shell();
     let command = format!(
         r#"{guard} && {hook_version} && cat | curl -sf -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -d @- '{url}' >/dev/null 2>&1 || true"#,
-        guard = atmos_managed_guard(),
+        guard = claude_managed_guard(),
         hook_version = hook_version,
         context_headers = atmos_context_curl_headers(),
         hook_version_header = hook_version_header,
@@ -119,7 +127,7 @@ fn build_permission_stdin_cmd(port: u16) -> Value {
     let hook_version_header = hook_version_header_shell();
     let command = format!(
         r#"{guard} && {hook_version} && cat | curl -sS --max-time 590 -X POST -H 'Content-Type: application/json' {context_headers} {hook_version_header} -d @- '{url}' || true"#,
-        guard = atmos_managed_guard(),
+        guard = claude_managed_guard(),
         hook_version = hook_version,
         context_headers = atmos_context_curl_headers(),
         hook_version_header = hook_version_header,
@@ -297,6 +305,14 @@ fn write_json(path: &std::path::Path, value: &Value) -> std::result::Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devin_compatibility_events_stay_on_the_devin_channel() {
+        for entries in build_hook_entries(4310).as_object().unwrap().values() {
+            let cmd = entries[0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(cmd.contains(r#"[ -z "${DEVIN_PROJECT_DIR:-}" ]"#), "{cmd}");
+        }
+    }
 
     #[test]
     fn lifecycle_hooks_preserve_payload_and_event_fallback() {

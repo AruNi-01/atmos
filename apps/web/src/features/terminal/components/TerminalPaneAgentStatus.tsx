@@ -1,6 +1,12 @@
 "use client";
 
+import { TerminalProgramIndicator } from "./TerminalProgramIndicator";
+import {
+  paneProgramIndicator,
+  useTerminalProgramStatuses,
+} from "../store/terminal-program-status-store";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
+import { hasPaneCompletion } from "@/features/agent/store/agent-status-idle";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
 import { useAgentAttentionStore } from "@/features/agent/store/agent-attention-store";
 import { AGENT_STATE, useAgentStatusStore } from "@/features/agent/store/agent-status-store";
@@ -12,8 +18,10 @@ import { AGENT_STATE, useAgentStatusStore } from "@/features/agent/store/agent-s
  */
 export function TerminalPaneAgentStatus({
   paneId,
+  compact = false,
 }: {
   paneId: string;
+  compact?: boolean;
   /** Kept for call-site compatibility; status is pane-scoped only. */
   contextId: string;
 }) {
@@ -21,21 +29,39 @@ export function TerminalPaneAgentStatus({
   // state, which would cause all windows in the same workspace to show RUNNING
   // whenever any one of them has an agent active.
   const paneState = useAgentStatusStore((s) => s.getAgentStateForPaneId(paneId));
+  const hookCompleted = useAgentStatusStore((s) => hasPaneCompletion(s.sessions, paneId, "hook"));
+  const reportedDone = useAgentStatusStore((s) => hasPaneCompletion(s.sessions, paneId, "program"));
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(paneId)?.reason ?? null);
+
+  const status = useTerminalProgramStatuses((statuses) => statuses.get(paneId));
+  const program = paneProgramIndicator(
+    status,
+    paneState,
+    attentionReason,
+    hookCompleted,
+    reportedDone,
+  );
+  if (program) return <TerminalProgramIndicator status={program} compact={compact} />;
 
   if (paneState !== AGENT_STATE.IDLE) {
     return (
       <AgentStatusIndicator
         state={paneState}
-        variant="full"
-        placement="terminal_panel"
+        variant={compact ? "compact" : "full"}
+        placement={compact ? "center_terminal" : "terminal_panel"}
         className="shrink-0"
       />
     );
   }
 
   if (attentionReason) {
-    return <AgentAttentionIndicator reason={attentionReason} className="shrink-0" size={14} />;
+    return (
+      <AgentAttentionIndicator
+        reason={attentionReason}
+        className="shrink-0"
+        size={compact ? 12 : 14}
+      />
+    );
   }
 
   return null;
