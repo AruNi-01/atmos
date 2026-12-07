@@ -12,10 +12,9 @@ import {
   DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -317,17 +316,23 @@ export function ChangesToolbar({
                 <DropdownMenuLabel className="px-2 py-1 text-xs font-medium text-muted-foreground">
                   {t("changes.repositories.section")}
                 </DropdownMenuLabel>
-                <DropdownMenuRadioGroup
-                  className="max-h-48 overflow-y-auto"
-                  value={repoPath ?? ""}
-                  onValueChange={onSelectRepository}
-                >
+                <DropdownMenuGroup className="max-h-48 overflow-y-auto">
                   {repositories.map((repo) => (
-                    <DropdownMenuRadioItem key={repo.path} value={repo.path} title={repo.path}>
-                      <span className="truncate">{repo.relative_path || repo.name}</span>
-                    </DropdownMenuRadioItem>
+                    <DropdownMenuItem
+                      key={repo.path}
+                      role="menuitemradio"
+                      aria-checked={repo.path === repoPath}
+                      className="cursor-pointer"
+                      title={repo.path}
+                      onSelect={() => onSelectRepository?.(repo.path)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {repo.relative_path || repo.name}
+                      </span>
+                      {repo.path === repoPath ? <Check className="size-3.5 shrink-0" /> : null}
+                    </DropdownMenuItem>
                   ))}
-                </DropdownMenuRadioGroup>
+                </DropdownMenuGroup>
                 <DropdownMenuSeparator />
               </>
             ) : null}

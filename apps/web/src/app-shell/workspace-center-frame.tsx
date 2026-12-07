@@ -35,6 +35,7 @@ import {
   isDiffGroupEditorPath,
 } from "@/features/diff/lib/diff-editor-paths";
 import { useChangesRepositories } from "@/features/git/hooks/use-changes-repositories";
+import { ChangesDiscoverySkeleton } from "@/features/git/components/ChangesDiscoverySkeleton";
 import { useGitHistoryCenterTabStore } from "@/features/git/store/use-git-history-center-tab";
 import { activateCenterChromeTab } from "@/app-shell/center-stage-activate";
 import { useGithubCenterTabsStore } from "@/features/github/store/use-github-center-tabs";
@@ -495,14 +496,17 @@ function WorkspaceCenterFrameImpl({
     const repo = getDiffGroupRepository(path);
     return repo ? (findRepository(repo.repoPath) ?? null) : (currentRepoPath ?? null);
   };
-  const missingRepository = (
-    <div
-      className="flex flex-1 items-center justify-center text-xs text-muted-foreground"
-      role="status"
-    >
-      {tChanges(discovery.state ?? "notAvailable")}
-    </div>
-  );
+  const missingRepository =
+    discovery.state === "checking" ? (
+      <ChangesDiscoverySkeleton surface="diff" />
+    ) : (
+      <div
+        className="flex flex-1 items-center justify-center text-xs text-muted-foreground"
+        role="status"
+      >
+        {tChanges(discovery.state ?? "notAvailable")}
+      </div>
+    );
 
   const explorerInsetForPane = React.useCallback(
     (paneId: string | undefined, kind: CenterExplorerKind) => {
@@ -1289,27 +1293,31 @@ function WorkspaceCenterFrameImpl({
             })}
           >
             <DiscardableHeavySurface active={(isActiveContext || galleryPreview) && showing}>
-              <KeptChangesPanel
-                key={JSON.stringify([panelRepoPath, activeDiffGroupPath])}
-                contextId={contextId}
-                currentProject={paintIdentity ? currentProject : undefined}
-                currentProjectPath={paintIdentity ? panelRepoPath : null}
-                activeDiffGroupPath={activeDiffGroupPath}
-                repositories={repositories}
-                onSelectRepository={(path) => {
-                  pickRepository(path);
-                  if (activeDiffGroupPath) {
-                    activateCenterChromeTab(contextId, "changes", { placement: "focused" });
+              {discovery.state === "checking" && !panelRepoPath ? (
+                <ChangesDiscoverySkeleton surface="sidebar" />
+              ) : (
+                <KeptChangesPanel
+                  key={JSON.stringify([panelRepoPath, activeDiffGroupPath])}
+                  contextId={contextId}
+                  currentProject={paintIdentity ? currentProject : undefined}
+                  currentProjectPath={paintIdentity ? panelRepoPath : null}
+                  activeDiffGroupPath={activeDiffGroupPath}
+                  repositories={repositories}
+                  onSelectRepository={(path) => {
+                    pickRepository(path);
+                    if (activeDiffGroupPath) {
+                      activateCenterChromeTab(contextId, "changes", { placement: "focused" });
+                    }
+                  }}
+                  currentWorkspace={paintIdentity ? currentWorkspace : undefined}
+                  projectId={paintIdentity ? (currentProject?.id ?? null) : null}
+                  workspaceId={
+                    paintIdentity && currentView === "workspace"
+                      ? (currentWorkspace?.id ?? null)
+                      : null
                   }
-                }}
-                currentWorkspace={paintIdentity ? currentWorkspace : undefined}
-                projectId={paintIdentity ? (currentProject?.id ?? null) : null}
-                workspaceId={
-                  paintIdentity && currentView === "workspace"
-                    ? (currentWorkspace?.id ?? null)
-                    : null
-                }
-              />
+                />
+              )}
             </DiscardableHeavySurface>
           </CenterExplorerSidecar>
         );

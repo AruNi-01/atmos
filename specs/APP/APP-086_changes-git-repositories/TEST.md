@@ -1,4 +1,4 @@
-# TEST · APP-085 Changes across Git repositories
+# TEST · APP-086 Changes across Git repositories
 
 ## Test strategy
 
@@ -6,14 +6,15 @@ Use local, disposable Git fixtures for discovery and deterministic tests for sel
 
 ## Coverage and execution map
 
-| Scenario | Requirement | Tool and fixture                                                                                    | Observable signal                                                                        |
-| -------- | ----------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| S1       | M1          | Rust discovery tests with ordinary directories, nested repositories, detached HEAD, and a submodule | Each Git working tree appears once, with its own branch or commit                        |
-| S2       | M2, M3      | Browser or component check with 2, 4, and 5 repositories                                            | Two columns, exact overflow slot, keyboard selection, matching sidebar selection         |
-| S3       | M3, M4      | Bun tests for repository ordering, remembered selection, and scoped Diff paths                      | Parent and children resolve independently, including old paths                           |
-| S4       | M4          | Web smoke with two repositories and the same relative filename                                      | Diff and sidebars agree. A prior confirmation does not affect another checkout           |
-| S5       | M5          | Import smoke and verification of project validation                                                 | A plain parent with nested Git has a positive result. Only a completed empty check warns |
-| S6       | M1, M4      | Single-repository and plain-folder smoke                                                            | Existing repository loads. Plain folder sends no worktree operations                     |
+| Scenario | Requirement | Tool and fixture                                                                                    | Observable signal                                                                                                                |
+| -------- | ----------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| S1       | M1          | Rust discovery tests with ordinary directories, nested repositories, detached HEAD, and a submodule | Each Git working tree appears once, with its own branch or commit                                                                |
+| S2       | M2, M3      | Browser or component check with 2, 4, and 5 repositories                                            | Two columns, exact overflow slot, keyboard selection, matching sidebar selection                                                 |
+| S3       | M3, M4      | Bun tests for repository ordering, remembered selection, and scoped Diff paths                      | Parent and children resolve independently, including old paths                                                                   |
+| S4       | M4          | Web smoke with two repositories and the same relative filename                                      | Diff and sidebars agree. A prior confirmation does not affect another checkout                                                   |
+| S5       | M5          | Import smoke and verification of project validation                                                 | A plain parent with nested Git has a positive result. Only a completed empty check warns                                         |
+| S6       | M1, M4      | Single-repository and plain-folder smoke                                                            | Existing repository loads. Plain folder sends no worktree operations                                                             |
+| S7       | M1, M3      | Browser check in light and dark themes with a delayed discovery response                            | The landing and sidebar show skeletons. The selected repository checkmark aligns with View and moves when the selection changes. |
 
 ## Manual verification
 

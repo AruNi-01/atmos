@@ -54,6 +54,7 @@ import {
 import { useGitChangedFilesQuery } from "@/features/git/hooks/use-git-changed-files-query";
 import { useGitStatusQuery } from "@/features/git/hooks/use-git-status-query";
 import { useOpenGitHistoryCenterTab } from "@/features/git/hooks/use-open-git-history-center-tab";
+import { ChangesDiscoverySkeleton } from "@/features/git/components/ChangesDiscoverySkeleton";
 import {
   ChangesRepositoryCards,
   type ChangesRepositoryPicker,
@@ -489,6 +490,14 @@ function ChangesExplorerLanding({
     },
     [contextId, repoPath],
   );
+
+  if (discoveryState === "checking") {
+    return (
+      <ExplorerLandingShell kind="changes" className={className}>
+        <ChangesDiscoverySkeleton surface="landing" />
+      </ExplorerLandingShell>
+    );
+  }
 
   return (
     <ExplorerLandingShell kind="changes" className={className}>
