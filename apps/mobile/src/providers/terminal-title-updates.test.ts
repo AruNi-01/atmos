@@ -129,6 +129,55 @@ test("reconnect reads the selected PTY immediately and retires a physically unid
   h.close();
 });
 
+test("a modern host reusing an old unverified candidate ID starts a new mobile PTY", () => {
+  const legacy = { ...owner, active: false, tmux_window_id: undefined, revision: undefined };
+  const h = setup([legacy]);
+  const previous = h.visible()[0]!;
+  const next = { ...owner, active: false, osc_title: undefined, program_status: null };
+  const entries = mergeTerminalCandidateEntries("ws", [next], h.visible());
+  h.store.setEntries("ws", entries);
+  expect(h.selected()).toBe(next.id);
+  expect(entries[0]?.tmuxWindowId).toBe(next.tmux_window_id);
+  expect(entries[0]?.sessionId).not.toBe(previous.sessionId);
+  expect(entries[0]?.oscTitle).toBeUndefined();
+  expect(selectedTerminalForConnection("ws", previous.id, previous.sessionId!)).toBeUndefined();
+  h.close();
+});
+
+test("inventory that echoes the mobile PTY preserves the pending create and its confirmed selection", () => {
+  const h = setup([owner]);
+  const local = {
+    id: "ws:new",
+    workspaceId: "ws",
+    sessionId: "ws:mobile:random",
+    label: "local",
+    isNew: true,
+    pendingLaunchCommand: "pi",
+  };
+  h.store.addEntry(local);
+  const created = {
+    ...owner,
+    id: "session:ws:mobile:random",
+    session_id: local.sessionId,
+    tmux_window_id: "@24",
+  };
+  h.store.setEntries("ws", mergeTerminalCandidateEntries("ws", [owner, created], h.visible()));
+  expect(h.visible()).toHaveLength(2);
+  expect(selectedTerminalForConnection("ws", local.id, local.sessionId)).toEqual(local);
+  h.store.updateEntry("ws", local.id, {
+    tmuxWindowId: "@24",
+    isNew: false,
+    pendingLaunchCommand: undefined,
+  });
+  h.store.setEntries("ws", mergeTerminalCandidateEntries("ws", [created, owner], h.visible()));
+  expect(h.selected()).toBe(created.id);
+  expect(selectedTerminalForConnection("ws", created.id, local.sessionId)).toMatchObject({
+    tmuxWindowId: "@24",
+    isNew: false,
+  });
+  h.close();
+});
+
 test("identical legacy reports reuse a negative lookup and can discover a later genuine move", async () => {
   const legacy = { ...owner, revision: undefined, tmux_window_id: undefined };
   const moved = { ...legacy, tmux_window_index: 6 };

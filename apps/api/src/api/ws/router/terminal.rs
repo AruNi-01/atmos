@@ -150,11 +150,7 @@ impl WsMessageService {
 
         let candidates = self
             .terminal_service
-            .workspace_candidates(
-                &workspace_id,
-                project_name.as_deref(),
-                workspace_name.as_deref(),
-            )
+            .workspace_candidates(&workspace_id)
             .await
             .into_iter()
             .map(|candidate| {

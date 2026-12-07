@@ -36,12 +36,10 @@ export async function findReplacementTerminalWindow(
   retired: string,
   scope: ComputerQueryScope,
 ): Promise<string | undefined> {
-  const { isComputerQueryScopeCurrent, wsRequestForComputerScope } =
-    await import("@/api/ws/request");
+  const { wsRequestForComputerScope } = await import("@/api/ws/request");
   const { candidates } = await wsRequestForComputerScope(scope, "terminal_workspace_candidates", {
     workspace_id: workspace,
   });
-  if (!isComputerQueryScopeCurrent(scope)) return;
   const ids = new Set(
     candidates
       .filter((row) => row.workspace_id === workspace && row.tmux_window_name === name)

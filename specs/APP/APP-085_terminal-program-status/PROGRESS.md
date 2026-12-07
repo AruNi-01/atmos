@@ -95,3 +95,11 @@ In a real tmux run, two workspace sessions each contained a window with the same
 | Mobile       | Physical target used by callbacks, legacy candidate replacement and duplicate refreshes                       | Reconnect across an owner change and check request counts for unversioned hosts                                  | Reviewed |
 
 A real WebSocket hook test covered permanent close, transient socket loss, a single verified replacement and multiple competing candidates. The real tmux integration verified hook permission cancellation at a name collision while side-chat activity survived. The mobile suite passed all 858 tests.
+
+| Sixth review | Scope                                                                                                | Verification                                                                                              | Status   |
+| ------------ | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | -------- |
+| Host         | Workspace-owned tmux inventory, identity across server restart and cleanup of retired ordering state | Check stored workspace identity, a delayed attachment across restart and suppression of stale hook events | Reviewed |
+| Web          | Concurrent terminal views and cancellation during replacement lookup                                 | Close the center and pinned views in both orders and switch host while a lookup is pending                | Reviewed |
+| Mobile       | Retaining a PTY across a change in physical identity evidence                                        | Cover legacy rows upgraded to physical window IDs alongside the reverse transition                        | Reviewed |
+
+Two simultaneous Web views of the same terminal now retain separate attachment lifetimes. The focused Web tests passed all 38 cases, including host switching and window replacement, and the full isolated mobile suite passed all 860 cases. On the current host, requests from older clients also capture a physical ID for linked tmux sessions. Simple PTYs have no tmux inventory entry.

@@ -65,13 +65,30 @@ export function mergeTerminalCandidateEntries(
     candidates
       .filter((candidate) => {
         const prior = existingById.get(candidate.id);
-        return prior && (!prior.tmuxWindowId || candidate.tmux_window_id === prior.tmuxWindowId);
+        return prior && (candidate.tmux_window_id ?? undefined) === prior.tmuxWindowId;
       })
       .map((candidate) => candidate.id),
   );
   const replaced = new Set<string>();
   const serverEntries = candidates.map((candidate) => {
     let existingEntry = retained.has(candidate.id) ? existingById.get(candidate.id) : undefined;
+    if (!existingEntry && candidate.active && candidate.session_id) {
+      // Active inventory echoes the requesting client's own PTY id. A detached
+      // tmux index, or another client's active session, cannot establish this.
+      existingEntry = existingEntries.find(
+        (entry) =>
+          entry.sessionId === candidate.session_id &&
+          !retained.has(entry.id) &&
+          !replaced.has(entry.id) &&
+          (!entry.tmuxWindowId || entry.tmuxWindowId === candidate.tmux_window_id),
+      );
+      if (existingEntry) {
+        replaced.add(existingEntry.id);
+        // Keep the pending create callback mounted until it consumes its ACK
+        // and sends any requested launch command exactly once.
+        if (existingEntry.isNew) return existingEntry;
+      }
+    }
     if (!existingEntry && candidate.tmux_window_name) {
       const prior = existingEntries.filter(
         (entry) =>

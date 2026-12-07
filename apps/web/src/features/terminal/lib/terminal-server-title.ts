@@ -17,15 +17,21 @@ import {
 import { useTerminalStore } from "@/features/terminal/store/use-terminal-store";
 
 type TitleUpdate = TerminalTitleUpdatedNotification;
+type DirectReport = { status: TerminalProgramStatus | null; revision?: number };
+type Attachment = {
+  windowId?: string;
+  received: boolean;
+  legacyUpdate: boolean;
+};
+const defaultView = {};
 type PaneFeed = {
   workspace: string;
   name: string;
   windows: Map<string, TitleUpdate>;
-  attached?: string;
-  renamed?: TitleUpdate;
+  attachments: Map<object, Attachment>;
+  direct: Map<string, DirectReport>;
   displayed?: string;
   revision?: number;
-  ticket?: { received: boolean; legacyUpdate: boolean };
 };
 const feeds = new Map<string, PaneFeed>();
 
@@ -33,7 +39,7 @@ function feedFor(workspace: string, name: string): PaneFeed {
   const paneId = stableAgentPaneId(workspace, name);
   let feed = feeds.get(paneId);
   if (!feed) {
-    feed = { workspace, name, windows: new Map() };
+    feed = { workspace, name, windows: new Map(), attachments: new Map(), direct: new Map() };
     feeds.set(paneId, feed);
   }
   return feed;
@@ -43,19 +49,25 @@ function feedFor(workspace: string, name: string): PaneFeed {
 export function clearTerminalProgramStatuses(keepAttached = false) {
   const statuses = new Map(useTerminalProgramStatuses.getState());
   for (const [paneId, feed] of feeds) {
-    if (keepAttached && (feed.ticket || feed.attached)) {
-      if (feed.ticket) continue;
-      feed.windows.clear();
-    } else {
-      feeds.delete(paneId);
-    }
+    if (keepAttached && feed.attachments.size) continue;
+    feeds.delete(paneId);
     statuses.delete(paneId);
   }
   useTerminalProgramStatuses.setState(keepAttached ? statuses : new Map(), true);
 }
 
-export function getAttachedTerminalWindow(workspace: string, name: string): string | undefined {
-  return feeds.get(stableAgentPaneId(workspace, name))?.attached;
+function boundWindows(feed: PaneFeed) {
+  return new Set(
+    [...feed.attachments.values()].map((attachment) => attachment.windowId).filter((id) => !!id),
+  );
+}
+
+export function getAttachedTerminalWindow(workspace: string, name: string, view?: object) {
+  const feed = feeds.get(stableAgentPaneId(workspace, name));
+  if (!feed) return;
+  if (view) return feed.attachments.get(view)?.windowId;
+  const ids = boundWindows(feed);
+  return ids.size === 1 ? ids.values().next().value : undefined;
 }
 
 function isCurrent(revision?: number, prior?: number): boolean {
@@ -82,7 +94,7 @@ function selectWindow(feed: PaneFeed, paneId: string, id: string, context?: Titl
   const snapshot = feed.windows.get(id);
   if (snapshot && isCurrent(snapshot.revision, feed.revision)) {
     feed.revision = snapshot.revision;
-    publishTitle(snapshot);
+    publishTitle({ ...snapshot, tmux_window_name: feed.name });
   } else if (!changed) return;
   else if (context) {
     clearTitles(context);
@@ -91,72 +103,116 @@ function selectWindow(feed: PaneFeed, paneId: string, id: string, context?: Titl
   }
 }
 
-export function beginTerminalProgramAttach(workspace: string, name: string) {
+function restoreDirect(feed: PaneFeed, paneId: string, direct?: DirectReport) {
+  if (!direct) return;
+  if (!isCurrent(direct.revision, feed.revision)) return;
+  feed.revision = direct.revision;
+  const previous = useTerminalProgramStatuses.getState().get(paneId);
+  const status = direct.status;
+  updatePaneProgramStatus(
+    paneId,
+    status && {
+      ...status,
+      oscTitle: previous?.app === status.app ? previous?.oscTitle : undefined,
+    },
+  );
+}
+
+/** Center and canvas can hold independent PTYs on the same logical pane. */
+function reconcileAttachments(feed: PaneFeed, paneId: string) {
+  const ids = boundWindows(feed);
+  const context = { workspace_id: feed.workspace, tmux_window_name: feed.name, session_id: "" };
+  if (ids.size > 1) {
+    feed.displayed = undefined;
+    feed.revision = undefined;
+    clearTitles(context);
+    return;
+  }
+  const id = ids.values().next().value;
+  if (id) {
+    selectWindow(feed, paneId, id, feed.displayed || feed.windows.size ? context : undefined);
+    restoreDirect(feed, paneId, feed.direct.get(id));
+    return;
+  }
+  if ([...feed.attachments.values()].some((ticket) => !ticket.received)) return;
+  const latest = feed.windows.values().next().value;
+  if (latest) showUnbound(feed, paneId, latest);
+}
+
+function releaseWindow(feed: PaneFeed, id?: string) {
+  if (!id || boundWindows(feed).has(id)) return;
+  feed.direct.delete(id);
+  const latest = feed.windows.get(id);
+  const claimedElsewhere = [...feeds.values()].some(
+    (peer) => peer !== feed && peer.workspace === feed.workspace && boundWindows(peer).has(id),
+  );
+  if (!claimedElsewhere && (!latest || latest.tmux_window_name === feed.name)) return;
+  feed.windows.delete(id);
+  if (feed.displayed === id) {
+    clearTitles({ workspace_id: feed.workspace, tmux_window_name: feed.name, session_id: "" });
+    feed.displayed = undefined;
+    feed.revision = undefined;
+  }
+  if (latest && !claimedElsewhere) applyServerTerminalTitle(latest);
+}
+
+function adoptWindowReplay(feed: PaneFeed, id: string) {
+  // A native rename can precede the direct reply. Match its replay by the verified ID.
+  for (const source of feeds.values()) {
+    if (source === feed || source.workspace !== feed.workspace) continue;
+    const latest = source.windows.get(id);
+    if (!latest) continue;
+    if (isCurrent(latest.revision, feed.windows.get(id)?.revision)) feed.windows.set(id, latest);
+    if (source.attachments.size) continue;
+    source.windows.delete(id);
+    if (source.displayed === id) {
+      clearTitles({ ...latest, tmux_window_name: source.name });
+      source.displayed = undefined;
+      source.revision = undefined;
+    }
+    reconcileAttachments(source, stableAgentPaneId(source.workspace, source.name));
+  }
+}
+
+export function beginTerminalProgramAttach(
+  workspace: string,
+  name: string,
+  view: object = defaultView,
+) {
   const paneId = stableAgentPaneId(workspace, name);
   const feed = feedFor(workspace, name);
-  const ticket = { received: false, legacyUpdate: false };
-  feed.ticket = ticket;
+  // A retry supersedes only this view's previous callback and retains its verified window.
+  const ticket: Attachment = {
+    ...feed.attachments.get(view),
+    received: false,
+    legacyUpdate: false,
+  };
+  feed.attachments.set(view, ticket);
   return (status?: TerminalProgramStatus | null, revision?: number, windowId?: string | null) => {
-    if (feed.ticket !== ticket || feeds.get(paneId) !== feed) return;
+    if (feed.attachments.get(view) !== ticket || feeds.get(paneId) !== feed) return;
     if (status === undefined && !windowId) {
-      feed.ticket = undefined;
-      const renamed = feed.renamed;
-      if (renamed && feed.attached) {
-        feed.windows.delete(feed.attached);
-        clearTitles({ ...renamed, tmux_window_name: name });
-        feed.displayed = undefined;
-        feed.revision = undefined;
-      }
-      feed.attached = undefined;
-      feed.renamed = undefined;
-      if (renamed) applyServerTerminalTitle(renamed);
-      const latest = feed.windows.values().next().value;
-      if (latest) showUnbound(feed, paneId, latest);
+      feed.attachments.delete(view);
+      releaseWindow(feed, ticket.windowId);
+      reconcileAttachments(feed, paneId);
       return;
     }
     if (ticket.received) return;
     ticket.received = true;
-    if (windowId) {
-      if (windowId !== feed.attached) feed.renamed = undefined;
-      feed.attached = windowId;
-      // A native rename can precede the direct reply. Match its replay by the verified ID.
-      for (const source of feeds.values()) {
-        if (source === feed || source.workspace !== workspace) continue;
-        const latest = source.windows.get(windowId);
-        if (latest && isCurrent(latest.revision, feed.windows.get(windowId)?.revision)) {
-          feed.renamed = latest;
-          feed.windows.set(windowId, { ...latest, tmux_window_name: name });
-        }
-        // A replay may have provisionally displayed the renamed key before this ACK.
-        if (latest && !source.attached && !source.ticket) {
-          source.windows.delete(windowId);
-          if (source.displayed === windowId) {
-            clearTitles(latest);
-            source.displayed = undefined;
-            source.revision = undefined;
-          }
-          const remaining = source.windows.values().next().value;
-          if (remaining) showUnbound(source, stableAgentPaneId(workspace, source.name), remaining);
-        }
+    const prior = ticket.windowId;
+    ticket.windowId = windowId ?? undefined;
+    if (prior !== ticket.windowId) releaseWindow(feed, prior);
+    const direct =
+      status !== undefined && (revision !== undefined || !ticket.legacyUpdate)
+        ? { status, revision }
+        : undefined;
+    if (ticket.windowId) {
+      adoptWindowReplay(feed, ticket.windowId);
+      if (direct && isCurrent(revision, feed.direct.get(ticket.windowId)?.revision)) {
+        feed.direct.set(ticket.windowId, direct);
       }
-      const previous =
-        feed.displayed || feed.windows.size
-          ? { workspace_id: workspace, tmux_window_name: name, session_id: "" }
-          : undefined;
-      selectWindow(feed, paneId, windowId, previous);
     }
-    // Hosts predating revisions retain a live update received during this attach.
-    if (status === undefined || (revision === undefined && ticket.legacyUpdate)) return;
-    if (!isCurrent(revision, feed.revision)) return;
-    feed.revision = revision;
-    const previous = useTerminalProgramStatuses.getState().get(paneId);
-    updatePaneProgramStatus(
-      paneId,
-      status && {
-        ...status,
-        oscTitle: previous?.app === status.app ? previous?.oscTitle : undefined,
-      },
-    );
+    reconcileAttachments(feed, paneId);
+    if (!ticket.windowId && !boundWindows(feed).size) restoreDirect(feed, paneId, direct);
   };
 }
 
@@ -185,21 +241,17 @@ export function applyServerTerminalTitle(update: TitleUpdate) {
   const name = update.tmux_window_name?.trim();
   if (!workspace || !name) return;
   let bound = false;
-  if (update.tmux_window_id) {
+  const id = update.tmux_window_id;
+  if (id) {
     for (const feed of feeds.values()) {
-      if (feed.workspace !== workspace || feed.attached !== update.tmux_window_id) continue;
+      if (feed.workspace !== workspace || !boundWindows(feed).has(id)) continue;
       bound = true;
-      if (isCurrent(update.revision, feed.windows.get(update.tmux_window_id)?.revision))
-        feed.renamed = feed.name === name ? undefined : update;
-      receivePaneTitle(
-        feed,
-        feed.name === name ? update : { ...update, tmux_window_name: feed.name },
-      );
+      receivePaneTitle(feed, update);
     }
   }
   // Another PTY may be attaching under the native name. Buffer its frame until its ACK.
   const named = feeds.get(stableAgentPaneId(workspace, name));
-  if (!bound || (named?.ticket && !named.attached)) {
+  if (!bound || (id && named && !boundWindows(named).has(id) && named.attachments.size)) {
     receivePaneTitle(named ?? feedFor(workspace, name), update);
   }
 }
@@ -207,22 +259,30 @@ export function applyServerTerminalTitle(update: TitleUpdate) {
 function receivePaneTitle(feed: PaneFeed, update: TitleUpdate) {
   const paneId = stableAgentPaneId(feed.workspace, feed.name);
   const id = update.tmux_window_id;
+  const owners = boundWindows(feed);
   if (id) {
     if (!isCurrent(update.revision, feed.windows.get(id)?.revision)) return;
     feed.windows.set(id, update);
-    if (feed.attached && feed.attached !== id) return;
-    // The direct reply identifies the physical window selected by the user's attach.
-    if (!feed.attached) {
-      if (!feed.ticket || feed.ticket.received) showUnbound(feed, paneId, update);
+    if (
+      update.program_status !== undefined &&
+      isCurrent(update.revision, feed.direct.get(id)?.revision)
+    ) {
+      feed.direct.delete(id);
+    }
+    if (owners.size > 1 || (owners.size && !owners.has(id))) return;
+    if (!owners.size) {
+      reconcileAttachments(feed, paneId);
       return;
     }
-  } else if (feed.attached || feed.windows.size) {
+  } else if (owners.size || feed.windows.size) {
     return;
   }
   if (!isCurrent(update.revision, feed.revision)) return;
   feed.revision = update.revision;
-  if (feed.ticket && update.program_status !== undefined) feed.ticket.legacyUpdate = true;
-  publishTitle(update);
+  if (update.program_status !== undefined) {
+    for (const ticket of feed.attachments.values()) ticket.legacyUpdate = true;
+  }
+  publishTitle({ ...update, tmux_window_name: feed.name });
 }
 
 function windowMatches(paneWindow: string, serverWindow: string): boolean {

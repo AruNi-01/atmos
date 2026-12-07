@@ -253,11 +253,8 @@ impl TerminalService {
     }
 
     fn verify_title_generation(&self) -> bool {
-        let Some(generation) = self.tmux_engine.server_generation() else {
-            return false;
-        };
-        self.titles.observe_server_generation(&generation);
-        true
+        self.titles
+            .verify_server_generation(None, || self.tmux_engine.server_generation())
     }
 
     pub fn list_terminal_titles(&self) -> Vec<TerminalTitleUpdate> {
@@ -385,10 +382,17 @@ impl TerminalService {
         output_tx: mpsc::UnboundedSender<Vec<u8>>,
         identity: TitleIdentity,
         tmux_pane_id: Option<&str>,
-    ) -> mpsc::UnboundedSender<Vec<u8>> {
+    ) -> Result<mpsc::UnboundedSender<Vec<u8>>> {
         let simple_pty = tmux_pane_id.is_none();
         let stream_id = tmux_pane_id.unwrap_or(&identity.session_id).to_owned();
-        let mut stream = self.titles.begin_stream(identity, &stream_id);
+        let mut stream = self
+            .titles
+            .try_begin_stream(identity, &stream_id)
+            .ok_or_else(|| {
+                ServiceError::Processing(
+                    "tmux server changed while observing terminal output".into(),
+                )
+            })?;
         let (bridged_tx, mut bridged_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(data) = bridged_rx.recv().await {
@@ -401,7 +405,7 @@ impl TerminalService {
                 stream.retire();
             }
         });
-        bridged_tx
+        Ok(bridged_tx)
     }
 
     pub fn set_agent_status_service(&self, service: Arc<super::agent_status::AgentStatusService>) {
@@ -554,11 +558,28 @@ impl TerminalService {
         )
     }
 
+    async fn workspace_master_names(
+        &self,
+        workspace_id: &str,
+        standalone_names: Option<(&str, &str)>,
+    ) -> Vec<String> {
+        let canonical = if self.db.is_some() {
+            self.database_master(workspace_id).await
+        } else {
+            // Only a standalone host has no repository-backed naming authority.
+            standalone_names
+                .map(|(project, name)| self.tmux_engine.get_session_name_from_names(project, name))
+        };
+        let mut names: Vec<_> = canonical.into_iter().collect();
+        names.push(self.tmux_engine.get_session_name(workspace_id));
+        names.dedup();
+        names
+    }
+
     /// Known master links for this workspace, including the older workspace-ID
     /// name and masters still serving a detached or active client.
     async fn workspace_tmux_masters(&self, workspace: &str) -> Vec<String> {
-        let mut masters = vec![self.tmux_engine.get_session_name(workspace)];
-        masters.extend(self.database_master(workspace).await);
+        let mut masters = self.workspace_master_names(workspace, None).await;
         masters.extend(self.mouse_mode_watches.observed_masters(workspace));
         masters.extend(
             self.sessions
@@ -585,29 +606,9 @@ impl TerminalService {
         project_name: Option<&str>,
         workspace_name: Option<&str>,
     ) -> String {
-        let mut candidates = Vec::new();
-
-        if let Some(master) = self.database_master(workspace_id).await {
-            candidates.push(master);
-        }
-
-        if let (Some(project), Some(workspace)) = (project_name, workspace_name) {
-            candidates.push(
-                self.tmux_engine
-                    .get_session_name_from_names(project, workspace),
-            );
-        }
-
-        candidates.push(self.tmux_engine.get_session_name(workspace_id));
-        // Preserve priority order: DB canonical name, then frontend names, then
-        // workspace-id fallback. Only drop exact duplicates.
-        let mut deduped = Vec::new();
-        for candidate in candidates {
-            if !deduped.iter().any(|existing| existing == &candidate) {
-                deduped.push(candidate);
-            }
-        }
-        let candidates = deduped;
+        let candidates = self
+            .workspace_master_names(workspace_id, project_name.zip(workspace_name))
+            .await;
 
         if let Ok(sessions) = self.tmux_engine.list_sessions() {
             for candidate in &candidates {
@@ -1033,10 +1034,11 @@ impl TerminalService {
                 tmux_window_name: terminal_name.clone().unwrap_or_default(),
                 tmux_window_index: None,
                 tmux_window_id: None,
+                server_generation: None,
                 session_id: session_id.clone(),
             },
             None,
-        );
+        )?;
         let output_tx =
             self.maybe_bridge_run_log_output(output_tx, cwd.clone(), terminal_name.clone());
 
@@ -1354,8 +1356,14 @@ impl TerminalService {
                 "tmux window is no longer at this index".into(),
             ));
         }
-        if let Some(generation) = fields.next().filter(|value| *value != ":") {
-            self.titles.observe_server_generation(generation);
+        let generation = fields.next().unwrap_or_default();
+        if !self
+            .titles
+            .verify_server_generation(Some(generation), || self.tmux_engine.server_generation())
+        {
+            return Err(ServiceError::Processing(
+                "tmux server changed while attaching".into(),
+            ));
         }
         let terminal_name = fields
             .next()
@@ -1367,6 +1375,7 @@ impl TerminalService {
             tmux_window_name: terminal_name.clone().unwrap_or_default(),
             tmux_window_index: Some(window_index),
             tmux_window_id: Some(window_id.clone()),
+            server_generation: Some(generation.to_owned()),
             session_id: session_id.clone(),
         };
         let watches = self.mouse_mode_watches.clone();
@@ -1417,10 +1426,22 @@ impl TerminalService {
             "-p",
             "-t",
             &format!("={client_session_name}:0.0"),
-            "#{pane_id}\t#{window_id}",
+            "#{pane_id}\t#{window_id}\t#{pid}:#{start_time}",
         ]);
-        let window_id = match linked.as_deref().ok().and_then(|ids| ids.split_once('\t')) {
-            Some((pane, window)) if pane == pane_id && window == window_id => window.to_owned(),
+        let window_id = match linked.as_deref().ok().and_then(|ids| {
+            let mut ids = ids.split('\t');
+            Some((ids.next()?, ids.next()?, ids.next()?))
+        }) {
+            Some((pane, window, server))
+                if pane == pane_id && window == window_id && server == generation =>
+            {
+                window.to_owned()
+            }
+            Some((_, _, server)) if server != generation => {
+                return Err(ServiceError::Processing(
+                    "tmux server changed while linking terminal".into(),
+                ));
+            }
             _ => {
                 let _ = self.tmux_engine.kill_session(&client_session_name);
                 return Err(ServiceError::NotFound(format!(
@@ -1455,7 +1476,7 @@ impl TerminalService {
             raw_output_tx
         } else {
             warn!("Using attached terminal stream for metadata in {tmux_session}:{window_index}");
-            self.observe_terminal_output(raw_output_tx, identity.clone(), Some(&pane_id))
+            self.observe_terminal_output(raw_output_tx, identity.clone(), Some(&pane_id))?
         };
         let output_tx =
             self.maybe_bridge_run_log_output(output_tx, cwd.clone(), terminal_name.clone());

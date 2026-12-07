@@ -139,6 +139,9 @@ impl AgentStatusService {
                 match rx.recv().await {
                     Ok(TerminalStatusEvent::Program(row)) => service.apply_program(&row, true),
                     Ok(TerminalStatusEvent::Rebound(row)) => service.apply_program(&row, false),
+                    Ok(TerminalStatusEvent::OwnershipWatermark(revision)) => {
+                        service.prune_hook_ownership_revisions(revision);
+                    }
                     Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) => {
                         service.retire_hook_foreground(&pane, at);
                         terminal.acknowledge_foreground_end(&pane, at);
@@ -159,6 +162,15 @@ impl AgentStatusService {
         for (pane, at) in snapshot.foreground_ends {
             self.retire_hook_foreground(&pane, at);
         }
+        // The receiver subscribed under the snapshot's lock. Even if it previously
+        // lagged past a marker, no later program event can predate this snapshot.
+        self.prune_hook_ownership_revisions(snapshot.revision);
+    }
+
+    fn prune_hook_ownership_revisions(&self, watermark: u64) {
+        self.hook_ownership_revisions
+            .lock()
+            .retain(|_, floor| *floor > watermark);
     }
 
     /// Called synchronously under the same membership lock used by incoming hooks.
@@ -552,6 +564,35 @@ mod tests {
             serde_json::json!({"request_id": id, "tool": "Bash", "description": id}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ownership_watermarks_retire_idle_and_closed_names_after_queued_events() {
+        let status = AgentStatusService::new();
+        status.set_hook_ambiguity(PANE, false, 7);
+        status.set_hook_ambiguity("workspace:closed", false, 9);
+        status.set_hook_ambiguity("workspace:closed", true, 11);
+        status.prune_hook_ownership_revisions(9);
+        assert!(!status.hook_ownership_revisions.lock().contains_key(PANE));
+        let mut queued = report("codex", ProgramState::Working, None);
+        queued.tmux_window_name = "closed".into();
+        queued.revision = 10;
+        status.apply_program(&queued, true);
+        assert!(status.get_all_sessions().is_empty());
+        status.restore_status_snapshot(TerminalStatusSnapshot {
+            titles: Vec::new(),
+            foreground_ends: Default::default(),
+            revision: 10,
+        });
+        assert_eq!(status.hook_ownership_revisions.lock().len(), 1);
+        // Recovery from a lagged feed also advances past a lost barrier, even
+        // if this closed name will never produce another OSC update.
+        status.restore_status_snapshot(TerminalStatusSnapshot {
+            titles: Vec::new(),
+            foreground_ends: Default::default(),
+            revision: 11,
+        });
+        assert!(status.hook_ownership_revisions.lock().is_empty());
     }
 
     #[test]

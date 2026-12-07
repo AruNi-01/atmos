@@ -1,10 +1,20 @@
 import { expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act, useEffect } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
+import { useConnectionStore } from "@/features/connection/store/connection-store";
 import { useWebSocketStore } from "@/features/connection/hooks/use-websocket";
 import { useTerminalWebSocket } from "../../hooks/use-terminal-websocket";
 import { clearTerminalProgramStatuses, getAttachedTerminalWindow } from "../terminal-server-title";
+
+const progress = new EventTarget();
+
+function until(event: "socket" | "request" | "error", action: () => void) {
+  return new Promise<void>((resolve) => {
+    progress.addEventListener(event, () => resolve(), { once: true });
+    action();
+  });
+}
 
 class TestSocket {
   static OPEN = 1;
@@ -15,6 +25,7 @@ class TestSocket {
   onclose?: () => void;
   constructor(readonly url: string) {
     TestSocket.sockets.push(this);
+    progress.dispatchEvent(new Event("socket"));
   }
   close() {
     this.readyState = 3;
@@ -31,146 +42,256 @@ class TestSocket {
   }
 }
 
-test("a live PTY retry stays pinned; permanent closure, missing window and a superseded lookup respect the attachment lifetime", async () => {
-  clearTerminalProgramStatuses();
-  const dom = new Window({ url: "http://localhost/" });
-  const globals = {
-    window: dom,
-    document: dom.document,
-    WebSocket: TestSocket,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  };
-  const original = Object.fromEntries(
-    Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
-  );
-  Object.assign(globalThis, globals);
-  const candidate = (id: string, workspace = "w", name = "pane") => ({
-    workspace_id: workspace,
-    tmux_window_name: name,
-    tmux_window_id: id,
-  });
-  let candidates = [
-    candidate("@2"),
-    candidate("@2"),
-    candidate("@7", "other"),
-    candidate("@8", "w", "sibling"),
-  ];
-  let pending: Promise<void> | undefined;
-  const before = useWebSocketStore.getState();
-  const requests: unknown[] = [];
-  const send = async (action: string, data: unknown) => {
-    requests.push([action, data]);
-    await pending;
-    return { candidates };
-  };
-  useWebSocketStore.setState({ connectionState: "connected", send: send as typeof before.send });
-  let controls: ReturnType<typeof useTerminalWebSocket>;
-  const errors: string[] = [];
-  function Pane() {
-    const current = useTerminalWebSocket({
-      url: "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane",
-      sessionId: "sess",
-      workspaceId: "w",
-      programWindowName: "pane",
-      onOutput: () => {},
-      onError: (e) => errors.push(e),
-      reconnectDelay: 1,
-    });
-    useEffect(() => {
-      controls = current;
-    });
-    return null;
-  }
-  const root = createRoot(dom.document.createElement("div") as unknown as HTMLElement);
-  const socket = () => TestSocket.sockets.at(-1)!;
-  const ack = (id: string) =>
-    socket().receive({
-      type: "terminal_attached",
-      tmux_window_id: id,
-      revision: 10,
-      program_status: { state: "working" },
-    });
-  const missing = (id: string) =>
-    socket().receive({
-      type: "terminal_error",
-      error: `Failed to attach: tmux window ${id} is absent from this workspace`,
-    });
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
-  try {
-    await act(async () => root.render(<Pane />));
-    await act(async () => {
-      controls.connect();
-      ack("@1");
-      socket().drop();
-      await tick();
-    });
-    expect(socket().id).toBe("@1");
-    const oldSocket = socket();
-    await act(async () => {
-      ack("@1");
-      controls.disconnect();
-      controls.connect();
-      oldSocket.onclose?.();
-    });
-    expect(socket().id).toBeNull();
-    expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
-    await act(async () => {
-      ack("@1");
-      socket().drop();
-      await tick();
-      missing("@1");
-      await tick();
-    });
-    expect(socket().id).toBe("@2");
-    expect(requests).toEqual([["terminal_workspace_candidates", { workspace_id: "w" }]]);
-    await act(async () => {
-      ack("@2");
-      socket().drop();
-      await tick();
-    });
-    expect(socket().id).toBe("@2");
-    candidates = [candidate("@3"), candidate("@4")];
-    const count = TestSocket.sockets.length;
-    await act(async () => {
-      missing("@2");
-      await tick();
-    });
-    expect(TestSocket.sockets.length).toBe(count);
-    expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
-    expect(errors.at(-1)).toContain("@2 is absent");
-    let finish!: () => void;
-    pending = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
-    await act(async () => {
-      controls.disconnect(true);
-      controls.connect();
-      await tick();
-    });
-    candidates = [candidate("@5")];
-    await act(async () => root.render(null));
-    await act(async () => {
-      finish();
-      await tick();
-    });
-    expect(TestSocket.sockets.length).toBe(count);
-    await act(async () => root.render(<Pane />));
-    await act(async () => {
-      controls.connect();
-      ack("@6");
-      socket().drop();
-      root.render(null);
-    });
-    expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
-  } finally {
-    await act(async () => root.unmount());
-    useWebSocketStore.setState(before, true);
+function domTest(name: string, run: (root: Root) => Promise<void>) {
+  test(name, async () => {
     clearTerminalProgramStatuses();
-    TestSocket.sockets = [];
-    for (const [key, descriptor] of Object.entries(original)) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
+    const dom = new Window({ url: "http://localhost/" });
+    const globals = {
+      window: dom,
+      document: dom.document,
+      WebSocket: TestSocket,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    };
+    const original = Object.fromEntries(
+      Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
+    );
+    Object.assign(globalThis, globals);
+    const root = createRoot(dom.document.createElement("div") as unknown as HTMLElement);
+    try {
+      await run(root);
+    } finally {
+      await act(async () => root.unmount());
+      clearTerminalProgramStatuses();
+      TestSocket.sockets = [];
+      for (const [key, descriptor] of Object.entries(original)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+      await dom.close();
     }
-    await dom.close();
-  }
-});
+  });
+}
+
+domTest(
+  "a live PTY retry stays pinned; permanent closure, missing window and a superseded lookup respect the attachment lifetime",
+  async (root) => {
+    const candidate = (id: string, workspace = "w", name = "pane") => ({
+      workspace_id: workspace,
+      tmux_window_name: name,
+      tmux_window_id: id,
+    });
+    let candidates = [
+      candidate("@2"),
+      candidate("@2"),
+      candidate("@7", "other"),
+      candidate("@8", "w", "sibling"),
+    ];
+    let pending: Promise<void> | undefined;
+    const before = useWebSocketStore.getState();
+    const previousConnection = useConnectionStore.getState();
+    const requests: unknown[] = [];
+    const send = async (action: string, data: unknown) => {
+      requests.push([action, data]);
+      progress.dispatchEvent(new Event("request"));
+      await pending;
+      return { candidates };
+    };
+    useWebSocketStore.setState({ connectionState: "connected", send: send as typeof before.send });
+    let controls: ReturnType<typeof useTerminalWebSocket>;
+    const errors: string[] = [];
+    function Pane() {
+      const current = useTerminalWebSocket({
+        url: "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane",
+        sessionId: "sess",
+        workspaceId: "w",
+        programWindowName: "pane",
+        onOutput: () => {},
+        onError: (e) => {
+          errors.push(e);
+          progress.dispatchEvent(new Event("error"));
+        },
+        reconnectDelay: 1,
+      });
+      useEffect(() => {
+        controls = current;
+      });
+      return null;
+    }
+    const socket = () => TestSocket.sockets.at(-1)!;
+    const ack = (id: string) =>
+      socket().receive({
+        type: "terminal_attached",
+        tmux_window_id: id,
+        revision: 10,
+        program_status: { state: "working" },
+      });
+    const missing = (id: string) =>
+      socket().receive({
+        type: "terminal_error",
+        error: `Failed to attach: tmux window ${id} is absent from this workspace`,
+      });
+    const reconnect = () => until("socket", () => socket().drop());
+    try {
+      await act(async () => root.render(<Pane />));
+      await act(async () => {
+        controls.connect();
+        ack("@1");
+        await reconnect();
+      });
+      expect(socket().id).toBe("@1");
+      const oldSocket = socket();
+      await act(async () => {
+        ack("@1");
+        controls.disconnect();
+        controls.connect();
+        oldSocket.onclose?.();
+      });
+      expect(socket().id).toBeNull();
+      expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+      await act(async () => {
+        ack("@1");
+        await reconnect();
+        await until("socket", () => missing("@1"));
+      });
+      expect(socket().id).toBe("@2");
+      expect(requests).toEqual([["terminal_workspace_candidates", { workspace_id: "w" }]]);
+      await act(async () => {
+        ack("@2");
+        await reconnect();
+      });
+      expect(socket().id).toBe("@2");
+      candidates = [candidate("@3"), candidate("@4")];
+      const count = TestSocket.sockets.length;
+      await act(async () => {
+        await until("error", () => missing("@2"));
+      });
+      expect(TestSocket.sockets.length).toBe(count);
+      expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+      expect(errors.at(-1)).toContain("@2 is absent");
+      let finish!: () => void;
+      pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      await act(async () => {
+        controls.disconnect(true);
+        await until("request", () => controls.connect());
+      });
+      candidates = [candidate("@5")];
+      await act(async () => root.render(null));
+      await act(async () => {
+        finish();
+        await pending;
+      });
+      expect(TestSocket.sockets.length).toBe(count);
+      for (const reject of [false, true]) {
+        await act(async () => root.render(<Pane />));
+        const response = Promise.withResolvers<void>();
+        pending = response.promise;
+        await act(async () => {
+          controls.connect();
+          ack("@6");
+          await reconnect();
+          await until("request", () => missing("@6"));
+        });
+        const socketCount = TestSocket.sockets.length;
+        const errorCount = errors.length;
+        await act(async () => {
+          // Keep the old hook mounted while its already-dispatched request settles.
+          useConnectionStore.getState().bumpConnectionEpoch();
+          if (reject) response.reject(new Error("old connection closed"));
+          else response.resolve();
+          await response.promise.catch(() => {});
+        });
+        expect(TestSocket.sockets.length).toBe(socketCount);
+        expect(errors).toHaveLength(errorCount);
+        await act(async () => root.render(null));
+      }
+      await act(async () => root.render(<Pane />));
+      await act(async () => {
+        controls.connect();
+        ack("@6");
+        socket().drop();
+        root.render(null);
+      });
+      expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+    } finally {
+      useWebSocketStore.setState(before, true);
+      useConnectionStore.setState(previousConnection, true);
+    }
+  },
+);
+
+domTest(
+  "concurrent center and canvas sockets retry their own windows and release only their own binding",
+  async (root) => {
+    const controls = new Map<string, ReturnType<typeof useTerminalWebSocket>>();
+    const url = "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane";
+    function View({ name }: { name: string }) {
+      const socket = useTerminalWebSocket({
+        sessionId: name,
+        workspaceId: "w",
+        programWindowName: "pane",
+        url,
+        onOutput: () => {},
+        reconnectDelay: 1,
+      });
+      useEffect(() => {
+        controls.set(name, socket);
+      });
+      return null;
+    }
+    const views = (canvas: boolean) => (
+      <>
+        <View name="center" />
+        {canvas && <View name="canvas" />}
+      </>
+    );
+    const open = (name: string, id?: string) => {
+      controls.get(name)!.connect(id ? url + "&tmux_window_id=" + id : url);
+      return TestSocket.sockets.at(-1)!;
+    };
+    const ack = (socket: TestSocket, view: string, id: string) =>
+      socket.receive({
+        type: "terminal_attached",
+        session_id: view,
+        tmux_window_id: id,
+        revision: 10,
+        program_status: { state: "working", app: "pi" },
+      });
+    await act(async () => root.render(views(true)));
+    let center!: TestSocket;
+    let canvas!: TestSocket;
+    await act(async () => {
+      center = open("center");
+      canvas = open("canvas");
+      ack(center, "center", "@1");
+    });
+    await act(async () => root.render(views(false)));
+    expect(getAttachedTerminalWindow("w", "pane")).toBe("@1");
+    await act(async () => root.render(views(true)));
+    await act(async () => {
+      canvas = open("canvas", "@2");
+      ack(canvas, "canvas", "@2");
+    });
+    expect(canvas.id).toBe("@2");
+    expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+    await act(async () => {
+      await until("socket", () => center.drop());
+    });
+    center = TestSocket.sockets.at(-1)!;
+    expect(center.id).toBe("@1");
+    await act(async () => {
+      await until("socket", () => canvas.drop());
+    });
+    canvas = TestSocket.sockets.at(-1)!;
+    expect(canvas.id).toBe("@2");
+    await act(async () => {
+      ack(canvas, "canvas", "@2");
+      ack(center, "center", "@1");
+    });
+    await act(async () => root.render(views(false)));
+    expect(getAttachedTerminalWindow("w", "pane")).toBe("@1");
+    await act(async () => root.render(null));
+    expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+  },
+);

@@ -1,6 +1,7 @@
 "use client";
 
 import { getComputerQueryScope, type ComputerQueryScope } from "@/api/query/query-scope";
+import { isComputerQueryScopeCurrent } from "@/api/ws/request";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   WsTerminalRequest,
@@ -63,6 +64,7 @@ export function useTerminalWebSocket({
 }: UseTerminalWebSocketOptions): UseTerminalWebSocketReturn {
   const wsRef = useRef<WebSocket | null>(null);
   const connectRef = useRef<((urlOverride?: string, replacement?: string) => void) | null>(null);
+  const bindingView = useRef({});
   const releaseBinding = useRef<(() => void) | undefined>(undefined);
   const retired = useRef<{ id: string; error: string; scope: ComputerQueryScope } | undefined>(
     undefined,
@@ -226,13 +228,23 @@ export function useTerminalWebSocket({
             .catch(() => undefined)
             .then((id) => {
               if (started !== attempt.current || disconnectedRef.current) return;
+              if (!isComputerQueryScopeCurrent(missing.scope)) {
+                retired.current = undefined;
+                return;
+              }
               if (id) connectRef.current?.(undefined, id);
               else onError?.(missing.error);
             });
           return;
         }
+        const ownWindow =
+          workspaceId && programWindowName
+            ? getAttachedTerminalWindow(workspaceId, programWindowName, bindingView.current)
+            : undefined;
+        const explicitWindow = new URL(connectUrl).searchParams.get("tmux_window_id");
         const boundWindow =
           replacement ??
+          (urlOverride ? (explicitWindow ?? ownWindow) : (ownWindow ?? explicitWindow)) ??
           (workspaceId &&
             programWindowName &&
             getAttachedTerminalWindow(workspaceId, programWindowName));
@@ -242,7 +254,7 @@ export function useTerminalWebSocket({
         wsRef.current = ws;
         const finishAttach =
           workspaceId && programWindowName
-            ? beginTerminalProgramAttach(workspaceId, programWindowName)
+            ? beginTerminalProgramAttach(workspaceId, programWindowName, bindingView.current)
             : undefined;
         releaseBinding.current = finishAttach;
 
@@ -334,7 +346,7 @@ export function useTerminalWebSocket({
           if (
             !workspaceId ||
             !programWindowName ||
-            !getAttachedTerminalWindow(workspaceId, programWindowName)
+            !getAttachedTerminalWindow(workspaceId, programWindowName, bindingView.current)
           ) {
             finishAttach?.();
           }

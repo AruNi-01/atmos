@@ -167,9 +167,9 @@ impl MouseModeWatchRegistry {
         // empty fields (or a default target) when the requested pane disappears.
         let metadata = tmux.run_tmux_pub(&[
             "display-message", "-p", "-t", &format!("={session}:{index}.0"),
-            "#{pane_id}\t#{window_id}\t#{window_index}\t#{?#{==:#{pane_title},#{host}},,#{pane_title}}",
+            "#{pane_id}\t#{window_id}\t#{window_index}\t#{pid}:#{start_time}\t#{?#{==:#{pane_title},#{host}},,#{pane_title}}",
         ]).map_err(io::Error::other)?;
-        let mut fields = metadata.splitn(4, '\t');
+        let mut fields = metadata.splitn(5, '\t');
         let physical = fields.next();
         let window_id = fields.next().unwrap_or_default();
         if physical != Some(pane_id.as_str())
@@ -179,6 +179,17 @@ impl MouseModeWatchRegistry {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "tmux pane no longer occupies this window",
+            ));
+        }
+        let server = fields.next().unwrap_or_default();
+        if identity
+            .server_generation
+            .as_deref()
+            .is_some_and(|expected| expected != server)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "tmux server changed before observer registration",
             ));
         }
         let native_title = fields.next().unwrap_or_default();
@@ -203,7 +214,15 @@ impl MouseModeWatchRegistry {
                 true
             });
             if !resumed {
-                let title = self.titles.begin_stream(identity, &pane_id);
+                let title = self
+                    .titles
+                    .try_begin_stream(identity, &pane_id)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "tmux server changed during observer registration",
+                        )
+                    })?;
                 if !native_title.is_empty()
                     && tmux
                         .get_pane_current_command(session, index)
@@ -700,7 +719,7 @@ mod tests {
                 .tmux_window_index,
             Some(7)
         );
-        let candidates = service.workspace_candidates("ws", None, None).await;
+        let candidates = service.workspace_candidates("ws").await;
         let moved: Vec<_> = candidates
             .iter()
             .filter_map(|candidate| match &candidate.source {
@@ -718,7 +737,7 @@ mod tests {
             assert_eq!(title.as_ref().unwrap().osc_title.as_deref(), Some("Alpha"));
         }
         service.close_session("client-b").await.unwrap();
-        let candidates = service.workspace_candidates("ws", None, None).await;
+        let candidates = service.workspace_candidates("ws").await;
         let detached: Vec<_> =
             candidates
                 .iter()
@@ -840,6 +859,7 @@ mod tests {
             tmux_window_name: "hidden".into(),
             tmux_window_index: Some(index),
             tmux_window_id: None,
+            server_generation: None,
             session_id: session.into(),
         };
         let (_, mut events) = hub.status_feed();

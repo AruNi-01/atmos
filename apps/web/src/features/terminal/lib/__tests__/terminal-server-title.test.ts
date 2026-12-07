@@ -510,6 +510,68 @@ describe("same-name physical tmux windows", () => {
     expect(hydrate()?.oscTitle).toBe("Topic @own");
   });
 
+  for (const first of ["center", "canvas"]) {
+    it(`preserves concurrent views on one physical window when ${first} acknowledges and closes first`, () => {
+      const center = {};
+      const canvas = {};
+      const open = (view: object) => beginTerminalProgramAttach("ws-1", "1", view);
+      const tasks = { center: open(center), canvas: open(canvas) };
+      const survivor = first === "center" ? "canvas" : "center";
+      tasks[first](other, 10, "@own");
+      tasks[survivor](own, 12, "@own");
+      send("@other", 80, other);
+      expect(state()).toMatchObject(own);
+      tasks[first]();
+      expect(getAttachedTerminalWindow("ws-1", "1")).toBe("@own");
+      const stale = tasks[survivor];
+      const retry = open(survivor === "canvas" ? canvas : center);
+      stale();
+      stale(other, 90, "@other");
+      send("@own", 15, own);
+      retry(other, 11, "@own");
+      expect(state()).toMatchObject(own);
+      expect(pane()?.oscTitle).toBe("Topic @own");
+      retry();
+      expect(getAttachedTerminalWindow("ws-1", "1")).toBeUndefined();
+      expect(state()).toBeUndefined();
+    });
+  }
+
+  it("releases a view on the new native name while another view still follows the original alias", () => {
+    const center = beginTerminalProgramAttach("ws-1", "1", {});
+    center(own, 10, "@own");
+    send("@own", 13, own, "renamed");
+    const canvas = beginTerminalProgramAttach("ws-1", "renamed", {});
+    canvas(own, 13, "@own");
+    expect(useTerminalProgramStatuses.getState().get("ws-1:renamed")).toMatchObject(own);
+    canvas();
+    expect(useTerminalProgramStatuses.getState().has("ws-1:renamed")).toBe(false);
+    expect(readCachedOscTitle("ws-1", "renamed")).toBeUndefined();
+    expect(state()).toMatchObject(own);
+    center();
+    expect(state()).toBeUndefined();
+    expect(useTerminalProgramStatuses.getState().get("ws-1:renamed")).toMatchObject(own);
+  });
+
+  it("isolates confirmed conflicting windows until a surviving view can restore its own latest report", () => {
+    const center = beginTerminalProgramAttach("ws-1", "1", {});
+    const canvas = beginTerminalProgramAttach("ws-1", "1", {});
+    send("@own", 9, other);
+    center(own, 12, "@own");
+    canvas(other, 90, "@other");
+    expect(state()).toBeUndefined();
+    expect(pane()?.oscTitle).toBeUndefined();
+    send("@other", 95, other);
+    send("@own", 10, other);
+    expect(state()).toBeUndefined();
+    canvas();
+    expect(state()).toMatchObject(own);
+    expect(pane()?.oscTitle).toBe("Topic @own");
+    send("@other", 101, other);
+    expect(state()).toMatchObject(own);
+    center();
+  });
+
   it("pins retry by physical ID without carrying it into an explicit new window or a switched host", () => {
     const base = "ws://localhost/ws/terminal/s?cols=80";
     const attach = begin();

@@ -58,6 +58,8 @@ pub(crate) enum ProgramIdentity {
 pub(crate) enum TerminalStatusEvent {
     Program(TerminalTitleUpdate),
     Rebound(TerminalTitleUpdate),
+    /// All program events through this host revision precede this marker in the feed.
+    OwnershipWatermark(u64),
     ForegroundEnded {
         pane: String,
         at: chrono::DateTime<chrono::Utc>,
@@ -65,6 +67,7 @@ pub(crate) enum TerminalStatusEvent {
 }
 
 pub(crate) struct TerminalStatusSnapshot {
+    pub revision: u64,
     pub titles: Vec<TerminalTitleUpdate>,
     pub foreground_ends: HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
@@ -75,6 +78,7 @@ pub struct TitleIdentity {
     pub tmux_window_name: String,
     pub tmux_window_index: Option<u32>,
     pub tmux_window_id: Option<String>,
+    pub server_generation: Option<String>,
     pub session_id: String,
 }
 
@@ -290,12 +294,9 @@ impl TitleStream {
 
     /// Reattach the same physical pane without cutting a fragmented report.
     pub fn rebind(&mut self, identity: TitleIdentity) -> bool {
-        let mut panes = self
-            .hub
-            .inner
-            .panes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Some(mut panes) = self.hub.owners_for(&identity) else {
+            return false;
+        };
         let old_key = self.identity.key();
         if !panes
             .get(&old_key)
@@ -467,6 +468,7 @@ impl TitleHub {
         let rx = self.inner.status_events.subscribe();
         (
             TerminalStatusSnapshot {
+                revision: records.revision,
                 titles: records
                     .rows
                     .values()
@@ -682,8 +684,33 @@ impl TitleHub {
         }
     }
 
-    pub fn begin_stream(&self, identity: TitleIdentity, pane_id: &str) -> TitleStream {
-        let mut panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+    /// While this guard is held a newer tmux server cannot replace the ownership map.
+    fn owners_for(
+        &self,
+        identity: &TitleIdentity,
+    ) -> Option<std::sync::MutexGuard<'_, HashMap<String, ObservedPane>>> {
+        let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = &identity.server_generation {
+            let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+            if records.server_generation.as_ref() != Some(expected) {
+                return None;
+            }
+        }
+        Some(panes)
+    }
+
+    #[cfg(test)]
+    fn begin_stream(&self, identity: TitleIdentity, pane_id: &str) -> TitleStream {
+        self.try_begin_stream(identity, pane_id)
+            .expect("matching test owner")
+    }
+
+    pub(super) fn try_begin_stream(
+        &self,
+        identity: TitleIdentity,
+        pane_id: &str,
+    ) -> Option<TitleStream> {
+        let mut panes = self.owners_for(&identity)?;
         let key = identity.key();
         let owner = Arc::new(());
         if panes.get(&key).is_some_and(|pane| pane.pane_id != pane_id) {
@@ -705,13 +732,13 @@ impl TitleHub {
         pane.owner = owner.clone();
         let cursor_screen = pane.cursor_screen.clone();
         self.reconcile_group(&panes, &logical);
-        TitleStream {
+        Some(TitleStream {
             hub: self.clone(),
             identity,
             owner,
             scanner: OscScanner::default(),
             cursor_screen,
-        }
+        })
     }
 
     pub(super) fn observe_hook_ambiguity(&self, status: &Arc<AgentStatusService>) {
@@ -733,11 +760,23 @@ impl TitleHub {
 
     /// Numeric window and pane IDs restart with each tmux server. The first
     /// verified attachment establishes its generation, even if the API started before tmux.
-    pub(super) fn observe_server_generation(&self, generation: &str) {
+    pub(super) fn verify_server_generation(
+        &self,
+        expected: Option<&str>,
+        read_current: impl FnOnce() -> Option<String>,
+    ) -> bool {
         let mut panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        // Read under the ownership lock. A delayed attach cannot roll back a
+        // newer observation that already retired the previous server's rows.
+        let Some(generation) = read_current() else {
+            return false;
+        };
+        if expected.is_some_and(|expected| expected != generation) {
+            return false;
+        }
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        if records.server_generation.as_deref() == Some(generation) {
-            return;
+        if records.server_generation.as_ref() == Some(&generation) {
+            return true;
         }
         let keys: HashSet<_> = panes
             .keys()
@@ -754,7 +793,8 @@ impl TitleHub {
             }
         }
         records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        records.server_generation = Some(generation.to_owned());
+        records.server_generation = Some(generation);
+        true
     }
 
     pub(super) fn with_hook_ambiguity<T>(
@@ -810,6 +850,10 @@ impl TitleHub {
             status.set_hook_ambiguity(logical, ambiguous, revision);
             true
         });
+        let _ = self
+            .inner
+            .status_events
+            .send(TerminalStatusEvent::OwnershipWatermark(revision));
         if ambiguous {
             for (_, pane) in panes.iter().filter(|(_, p)| p.logical == logical) {
                 pane.cursor_screen.lock().take();
@@ -870,7 +914,7 @@ impl TitleHub {
         start: bool,
         fallback: &str,
     ) -> Option<Vec<u8>> {
-        let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let panes = self.owners_for(identity)?;
         let pane = panes.get(&identity.key())?;
         if pane.pane_id != pane_id {
             return None;
@@ -1117,6 +1161,7 @@ fn load_records(
                 tmux_window_name: title.tmux_window_name.clone(),
                 tmux_window_index: title.tmux_window_index,
                 tmux_window_id: title.tmux_window_id.clone(),
+                server_generation: None,
                 session_id: title.session_id.clone(),
             }
             .key();
@@ -1643,6 +1688,7 @@ mod tests {
             tmux_window_name: "claude".into(),
             tmux_window_index: Some(1),
             tmux_window_id: None,
+            server_generation: None,
             session_id: "sess".into(),
         };
         hub.apply(
@@ -1691,6 +1737,7 @@ mod tests {
             tmux_window_name: "3".into(),
             tmux_window_index: Some(3),
             tmux_window_id: None,
+            server_generation: None,
             session_id: "sess".into(),
         }
     }
@@ -1818,9 +1865,10 @@ mod tests {
         let id = start();
         let generation = engine.server_generation().unwrap();
         let hub = TitleHub::start(path.clone());
-        hub.observe_server_generation(&generation);
+        assert!(hub.verify_server_generation(Some(&generation), || engine.server_generation()));
         let physical = TitleIdentity {
             tmux_window_id: Some(id.clone()),
+            server_generation: Some(generation.clone()),
             ..identity()
         };
         let mut watcher = hub.begin_stream(physical.clone(), "%0");
@@ -1855,7 +1903,7 @@ mod tests {
             .list_terminal_titles()
             .iter()
             .all(|title| title.tmux_window_id.is_none()));
-        let candidates = inventory.workspace_candidates("ws", None, None).await;
+        let candidates = inventory.workspace_candidates("ws").await;
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].title.is_none());
         let next = engine.server_generation().unwrap();
@@ -1869,12 +1917,60 @@ mod tests {
             cold.lookup("ws", "legacy").unwrap().osc_title.as_deref(),
             Some("Legacy title")
         );
-        hub.observe_server_generation(&next);
+        assert!(hub.verify_server_generation(Some(&next), || engine.server_generation()));
         watcher.observe(b"\x1b]2;Stale observer\x07");
         assert!(hub
             .snapshot_for_target("ws", "3", None, None, Some(&id))
             .0
             .is_none());
+        engine
+            .run_tmux_pub(&["rename-window", "-t", &id, "second-window"])
+            .unwrap();
+        let window = engine.list_windows(&master).unwrap().remove(0);
+        let current = TitleIdentity {
+            tmux_window_name: window.name,
+            tmux_window_index: Some(window.index),
+            session_id: "second-client".into(),
+            server_generation: Some(next),
+            ..physical.clone()
+        };
+        let mut replacement = hub.begin_stream(current.clone(), "%0");
+        replacement.observe(b"\x1b]2;Second server\x07\x1b]7501;state=working:app=codex\x07");
+        let attached = super::super::TerminalService {
+            titles: hub.clone(),
+            ..super::super::TerminalService::with_tmux_engine(engine.clone())
+        };
+        let observers = super::super::mouse_mode_watch::MouseModeWatchRegistry::new(hub.clone());
+        observers
+            .ensure_for_pane(engine.clone(), &master, window.index, "%0".into(), current)
+            .unwrap();
+        // A first-server attach resumes after the second server already owns @0.
+        assert!(!hub.verify_server_generation(Some(&generation), || engine.server_generation()));
+        assert!(observers
+            .ensure_for_pane(
+                engine.clone(),
+                &master,
+                window.index,
+                "%0".into(),
+                physical.clone()
+            )
+            .is_err());
+        assert!(hub.reattach_title(&physical, "%0", true, "stale").is_none());
+        let (output, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(attached
+            .observe_terminal_output(output, physical, Some("%0"))
+            .is_err());
+        let replacement = hub
+            .snapshot_for_target("ws", "second-window", None, Some("%0"), Some(&id))
+            .0
+            .unwrap();
+        assert_eq!(replacement.tmux_window_name, "second-window");
+        assert_eq!(replacement.session_id, "second-client");
+        assert_eq!(replacement.osc_title.as_deref(), Some("Second server"));
+        assert_eq!(
+            replacement.program_status.unwrap().app.as_deref(),
+            Some("codex")
+        );
         // Pre-generation files retain unaddressed rows only.
         let mut file: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

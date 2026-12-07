@@ -761,19 +761,8 @@ impl TerminalService {
 
     /// Return every active connection and one detached candidate per physical
     /// window. A failed inventory leaves an active handle at its known position.
-    pub async fn workspace_candidates(
-        &self,
-        workspace: &str,
-        project_name: Option<&str>,
-        workspace_name: Option<&str>,
-    ) -> Vec<WorkspaceTerminalCandidate> {
-        let mut masters = self.workspace_tmux_masters(workspace).await;
-        if let Some((project, name)) = project_name.zip(workspace_name) {
-            let hint = self.tmux_engine.get_session_name_from_names(project, name);
-            if !masters.contains(&hint) {
-                masters.push(hint);
-            }
-        }
+    pub async fn workspace_candidates(&self, workspace: &str) -> Vec<WorkspaceTerminalCandidate> {
+        let masters = self.workspace_tmux_masters(workspace).await;
         let sessions: Vec<_> = self
             .sessions
             .lock()
@@ -1259,6 +1248,36 @@ mod tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         infra::Migrator::up(&db, None).await.unwrap();
         TerminalService::new_with_db(Arc::new(db))
+    }
+
+    #[tokio::test]
+    async fn workspace_master_names_use_repository_identity_and_legacy_guid() {
+        let service = setup_service().await;
+        let db = service.db.as_deref().unwrap();
+        let project = infra::db::repo::ProjectRepo::new(db)
+            .create("Paperwork".into(), "/tmp/paperwork".into(), 0, None, None)
+            .await
+            .unwrap();
+        let canonical = service
+            .tmux_engine
+            .get_session_name_from_names("Paperwork", "Main");
+        let legacy = service.tmux_engine.get_session_name(&project.guid);
+        let display_names = Some(("Display only", "Other label"));
+        assert_eq!(
+            service
+                .workspace_master_names(&project.guid, display_names)
+                .await,
+            vec![canonical.clone(), legacy.clone()]
+        );
+        assert_eq!(
+            service
+                .workspace_master_names("unregistered", display_names)
+                .await,
+            vec![service.tmux_engine.get_session_name("unregistered")]
+        );
+        let mut known = vec![canonical, legacy];
+        known.sort();
+        assert_eq!(service.workspace_tmux_masters(&project.guid).await, known);
     }
 
     fn side_chat_params(
