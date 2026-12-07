@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useEffect } from "react";
+import { act, useEffect, useState } from "react";
+import { NextIntlClientProvider } from "next-intl";
+import zh from "../../../../../messages/zh.json";
+import { TerminalChrome } from "../../components/TerminalChrome";
 import { createRoot, type Root } from "react-dom/client";
 import { useConnectionStore } from "@/features/connection/store/connection-store";
 import { useWebSocketStore } from "@/features/connection/hooks/use-websocket";
@@ -28,7 +31,9 @@ class TestSocket {
   static sockets: TestSocket[] = [];
   readyState = TestSocket.OPEN;
   onmessage?: (event: { data: string }) => void;
+  onopen?: () => void;
   onclose?: () => void;
+  onerror?: () => void;
   constructor(readonly url: string) {
     TestSocket.sockets.push(this);
     progress.dispatchEvent(new Event("socket"));
@@ -48,7 +53,7 @@ class TestSocket {
   }
 }
 
-function domTest(name: string, run: (root: Root) => Promise<void>) {
+function domTest(name: string, run: (root: Root, container: HTMLElement) => Promise<void>) {
   test(name, async () => {
     clearTerminalProgramStatuses();
     const dom = new Window({ url: "http://localhost/" });
@@ -62,9 +67,10 @@ function domTest(name: string, run: (root: Root) => Promise<void>) {
       Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]),
     );
     Object.assign(globalThis, globals);
-    const root = createRoot(dom.document.createElement("div") as unknown as HTMLElement);
+    const container = dom.document.createElement("div") as unknown as HTMLElement;
+    const root = createRoot(container);
     try {
-      await run(root);
+      await run(root, container);
     } finally {
       await act(async () => root.unmount());
       clearTerminalProgramStatuses();
@@ -104,7 +110,7 @@ domTest(
     };
     useWebSocketStore.setState({ connectionState: "connected", send: send as typeof before.send });
     let controls: ReturnType<typeof useTerminalWebSocket>;
-    const errors: string[] = [];
+    const errors: Array<string | undefined> = [];
     function Pane() {
       const current = useTerminalWebSocket({
         url: "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane",
@@ -359,16 +365,24 @@ for (const outcome of [
   "absent",
   "unique replacement",
   "replacement failed",
+  "replacement reconnects",
+  "replacement retries exhausted",
   "different window",
   "scope change",
   "invalidated again",
+  "early close",
+  "close after scope change",
+  "unmount",
 ]) {
   domTest(
     `a pre-miss PTY ACK after main reconnect requires one exact window check (${outcome})`,
-    async (root) => {
+    async (root, container) => {
       const before = useConnectionStore.getState();
       const wsBefore = useWebSocketStore.getState();
-      const unique = outcome === "unique replacement" || outcome === "replacement failed";
+      const retryTransport =
+        outcome === "replacement reconnects" || outcome === "replacement retries exhausted";
+      const unique =
+        outcome === "unique replacement" || outcome === "replacement failed" || retryTransport;
       const requests: unknown[] = [];
       const send = async (action: string, data: unknown) => {
         requests.push([action, data]);
@@ -384,10 +398,11 @@ for (const outcome of [
         connectionState: "connected",
         send: send as typeof wsBefore.send,
       });
-      const errors: string[] = [];
+      const errors: Array<string | undefined> = [];
       const views: string[] = [];
       let controls!: ReturnType<typeof useTerminalWebSocket>;
       function Pane() {
+        const [failed, setFailed] = useState(false);
         const current = useTerminalWebSocket({
           url: "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane",
           sessionId: "sess",
@@ -399,14 +414,53 @@ for (const outcome of [
           },
           onError: (error) => {
             errors.push(error);
+            setFailed(true);
             progress.dispatchEvent(new Event("error"));
           },
           reconnectDelay: 1,
-          reconnectAttempts: 0,
+          reconnectAttempts: retryTransport ? 2 : 0,
         });
         useEffect(() => {
           controls = current;
         });
+        if (failed && outcome === "invalidated again") {
+          return (
+            <NextIntlClientProvider
+              locale="zh"
+              timeZone="UTC"
+              messages={{ Terminal: { chrome: zh.Terminal.chrome } }}
+            >
+              <TerminalChrome
+                uiStatus="error"
+                sessionId="sess"
+                workspaceId="w"
+                isConnected={false}
+                onRetry={() => {
+                  setFailed(false);
+                  current.disconnect(true);
+                  current.connect();
+                }}
+                onCreateNew={() => {}}
+                containerRef={{ current: null }}
+                currentTheme={{}}
+                isDark={false}
+                isSearchVisible={false}
+                closeSearch={() => {}}
+                onOpenSearch={() => {}}
+                searchInputRef={{ current: null }}
+                terminalSearchInputId="search"
+                searchQuery=""
+                searchStats={{ current: 0, total: 0 }}
+                searchHasMatch={null}
+                handleSearchQueryChange={() => {}}
+                runSearch={() => false}
+                showScrollDown={false}
+                onScrollToBottom={() => {}}
+                onPointerModifierStateChange={() => {}}
+              />
+            </NextIntlClientProvider>
+          );
+        }
         return null;
       }
       const row = (id: string, revision: number) =>
@@ -459,18 +513,44 @@ for (const outcome of [
             });
           if (unique) {
             await until("socket", absent);
-            const replacement = TestSocket.sockets.at(-1)!;
+            let replacement = TestSocket.sockets.at(-1)!;
             expect(replacement.id).toBe("@9");
-            if (outcome === "replacement failed") {
+            if (retryTransport) {
+              for (let retry = 0; retry < 2; retry++) {
+                replacement.onopen?.();
+                replacement.onerror?.();
+                await until("socket", () => replacement.drop());
+                replacement = TestSocket.sockets.at(-1)!;
+                expect(replacement.id).toBe("@9");
+                expect(errors).toBeEmpty();
+                expect(views).toBeEmpty();
+              }
+              replacement.onopen?.();
+            }
+            if (outcome === "replacement retries exhausted") {
+              replacement.onerror?.();
+              replacement.drop();
+            } else if (outcome === "replacement failed") {
               replacement.receive({
                 type: "terminal_error",
                 error: "tmux window @9 is absent from this workspace",
               });
+              replacement.onerror?.();
               replacement.drop();
             } else ack(replacement, "@9", 36, "working");
           } else if (outcome === "absent" || outcome === "scope change") {
             if (outcome === "absent") await until("error", absent);
             else absent();
+            proof.drop();
+          } else if (
+            outcome === "early close" ||
+            outcome === "close after scope change" ||
+            outcome === "unmount"
+          ) {
+            if (outcome === "unmount") await act(async () => root.render(null));
+            if (outcome === "close after scope change")
+              useConnectionStore.getState().bumpConnectionEpoch();
+            proof.onerror?.();
             proof.drop();
           } else {
             ack(proof, outcome === "different window" ? "@3" : "@2", 21, "blocked");
@@ -484,22 +564,52 @@ for (const outcome of [
             oscTitle: "Review @2",
           });
           expect(views).toEqual(["attached"]);
-        } else if (outcome === "unique replacement") {
+        } else if (outcome === "unique replacement" || outcome === "replacement reconnects") {
           expect(getAttachedTerminalWindow("w", "pane")).toBe("@9");
           expect(views).toEqual(["attached"]);
         } else {
           expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
           expect(views).toBeEmpty();
         }
-        expect(errors.length).toBe(
-          outcome === "absent" || outcome === "replacement failed" ? 1 : 0,
+        const fallbackError = [
+          "different window",
+          "invalidated again",
+          "early close",
+          "replacement retries exhausted",
+        ].includes(outcome);
+        expect(errors).toEqual(
+          fallbackError
+            ? [undefined]
+            : outcome === "absent"
+              ? ["tmux window @2 is absent from this workspace"]
+              : outcome === "replacement failed"
+                ? ["tmux window @9 is absent from this workspace"]
+                : [],
         );
         expect(requests).toEqual(
           unique || outcome === "absent"
             ? [["terminal_workspace_candidates", { workspace_id: "w" }]]
             : [],
         );
-        expect(TestSocket.sockets).toHaveLength(unique ? 3 : 2);
+        expect(TestSocket.sockets).toHaveLength(retryTransport ? 5 : unique ? 3 : 2);
+        if (outcome === "invalidated again") {
+          const labels = zh.Terminal.chrome;
+          const buttons = [...container.querySelectorAll("button")];
+          expect(container.textContent).toContain(labels.status.restoreFailed);
+          expect(buttons.map((button) => button.textContent)).toEqual([
+            labels.actions.new,
+            labels.actions.retry,
+          ]);
+          await act(async () => {
+            buttons[1]!.click();
+            ack(TestSocket.sockets.at(-1)!, "@2", 27, "working");
+          });
+          expect(getAttachedTerminalWindow("w", "pane")).toBe("@2");
+          expect(views).toEqual(["attached"]);
+          expect(errors).toHaveLength(1);
+          expect(requests).toBeEmpty();
+          expect(TestSocket.sockets).toHaveLength(3);
+        }
       } finally {
         useWebSocketStore.setState(wsBefore, true);
         useConnectionStore.setState(before, true);
