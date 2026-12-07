@@ -1,5 +1,18 @@
 /** Shared Git DTOs. Prefer production web wire shapes where clients overlap. */
 
+export type DiscoveredGitRepository = {
+  path: string;
+  relative_path: string;
+  name: string;
+  branch: string | null;
+  detached_head: string | null;
+};
+
+export type GitRepositoryDiscovery = {
+  repositories: DiscoveredGitRepository[];
+  complete: boolean;
+};
+
 export type GitStatusResponse = {
   has_uncommitted_changes: boolean;
   has_merge_conflicts: boolean;
@@ -202,6 +215,7 @@ export type GitCommitRequest = {
 
 export type GitGenerateCommitMessageRequest = {
   path: string;
+  stream_id?: string;
 };
 
 export type GitPathFilesRequest = {

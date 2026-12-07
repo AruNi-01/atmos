@@ -279,6 +279,7 @@ pub enum WsAction {
     MdLiveAgentDispatchResult,
 
     // ===== Git 操作 =====
+    GitDiscoverRepositories,
     /// 获取 Git 状态（未提交/未推送的更改）
     GitGetStatus,
     /// 批量获取 Git 状态

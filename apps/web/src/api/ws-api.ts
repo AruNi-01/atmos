@@ -1,6 +1,7 @@
 "use client";
 
-import { wsRequest } from "@/api/ws/request";
+import { wsRequest, wsRequestForComputerScope } from "@/api/ws/request";
+import { getComputerQueryScope } from "@/api/query/query-scope";
 import type { TerminalSideChatRecord } from "@atmos/api-types/ws/dto/terminal";
 import type {
   Workspace,
@@ -498,7 +499,7 @@ export const gitApi = {
     patch: string,
     fileStatus: string,
   ): Promise<GitPatchChunkResponse> => {
-    return wsRequest("git_stage_patch_chunk", {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_stage_patch_chunk", {
       path,
       file_path: filePath,
       patch,
@@ -515,7 +516,7 @@ export const gitApi = {
     patch: string,
     fileStatus: string,
   ): Promise<GitPatchChunkResponse> => {
-    return wsRequest("git_restore_patch_chunk", {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_restore_patch_chunk", {
       path,
       file_path: filePath,
       patch,
@@ -527,7 +528,7 @@ export const gitApi = {
    * 提交更改
    */
   commit: async (path: string, message: string): Promise<GitCommitResponse> => {
-    return wsRequest("git_commit", {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_commit", {
       path,
       message,
     });
@@ -536,36 +537,42 @@ export const gitApi = {
   /**
    * 生成 Git commit message
    */
-  generateCommitMessage: async (path: string): Promise<GitGenerateCommitMessageResponse> => {
-    return wsRequest("git_generate_commit_message", { path });
+  generateCommitMessage: async (
+    path: string,
+    streamId: string,
+  ): Promise<GitGenerateCommitMessageResponse> => {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_generate_commit_message", {
+      path,
+      stream_id: streamId,
+    });
   },
 
   /**
    * 推送到远程
    */
   push: async (path: string): Promise<{ success: boolean }> => {
-    return wsRequest("git_push", { path });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_push", { path });
   },
 
   /**
    * 暂存文件
    */
   stage: async (path: string, files: string[]): Promise<{ success: boolean }> => {
-    return wsRequest("git_stage", { path, files });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_stage", { path, files });
   },
 
   /**
    * 取消暂存
    */
   unstage: async (path: string, files: string[]): Promise<{ success: boolean }> => {
-    return wsRequest("git_unstage", { path, files });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_unstage", { path, files });
   },
 
   /**
    * 放弃工作区更改
    */
   discardUnstaged: async (path: string, files: string[]): Promise<{ success: boolean }> => {
-    return wsRequest("git_discard_unstaged", {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_discard_unstaged", {
       path,
       files,
     });
@@ -575,7 +582,7 @@ export const gitApi = {
    * 放弃未追踪文件
    */
   discardUntracked: async (path: string, files: string[]): Promise<{ success: boolean }> => {
-    return wsRequest("git_discard_untracked", {
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_discard_untracked", {
       path,
       files,
     });
@@ -585,21 +592,21 @@ export const gitApi = {
    * 拉取变更
    */
   pull: async (path: string): Promise<{ success: boolean }> => {
-    return wsRequest("git_pull", { path });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_pull", { path });
   },
 
   /**
    * 获取远程变更
    */
   fetch: async (path: string): Promise<{ success: boolean }> => {
-    return wsRequest("git_fetch", { path });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_fetch", { path });
   },
 
   /**
    * 同步本地与远端（已发布分支会先 pull 再 push；未发布分支会直接 publish/push）
    */
   sync: async (path: string): Promise<{ success: boolean }> => {
-    return wsRequest("git_sync", { path });
+    return wsRequestForComputerScope(getComputerQueryScope(), "git_sync", { path });
   },
 };
 
@@ -666,7 +673,7 @@ export const wsProjectApi = {
   /**
    * 验证项目路径
    */
-  validatePath: async (path: string): Promise<FsValidateGitPathResponse> => {
+  validatePath: async (path: string) => {
     return wsRequest("project_validate_path", {
       path,
     });

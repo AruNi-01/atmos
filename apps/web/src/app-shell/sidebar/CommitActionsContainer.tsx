@@ -41,15 +41,8 @@ export function CommitActionsContainer({
   workspaceId,
   projectId,
 }: CommitActionsContainerProps) {
-  const {
-    setCurrentRepoPath,
-    commitChanges,
-    pushChanges,
-    pullChanges,
-    fetchChanges,
-    syncChanges,
-    stageAllUnstaged,
-  } = useGitStore();
+  const { commitChanges, pushChanges, pullChanges, fetchChanges, syncChanges, stageAllUnstaged } =
+    useGitStore();
 
   const { enqueueAgentChatPrompt, setPendingAgentChatMode } = useDialogStore();
   const agentHasAgents = useAgentChatStatusStore((s) => s.hasInstalledAgents);
@@ -65,19 +58,19 @@ export function CommitActionsContainer({
   const isBranchPublished = worktreeQuery.data?.is_branch_published ?? true;
   const gitStatus = statusQuery.data ?? null;
 
-  React.useEffect(() => {
-    setCurrentRepoPath(currentProjectPath);
-  }, [currentProjectPath, setCurrentRepoPath]);
-
   const hasChanges =
     stagedFiles.length > 0 || unstagedFiles.length > 0 || untrackedFiles.length > 0;
 
   const stageAllUnstagedFn = React.useCallback(async () => {
-    await stageAllUnstaged(unstagedFiles.map((f) => f.path));
-  }, [stageAllUnstaged, unstagedFiles]);
+    await stageAllUnstaged(
+      unstagedFiles.map((f) => f.path),
+      currentProjectPath,
+    );
+  }, [currentProjectPath, stageAllUnstaged, unstagedFiles]);
 
   return (
     <CommitActions
+      key={currentProjectPath}
       className={className}
       variant={variant}
       currentProjectPath={currentProjectPath}
@@ -91,12 +84,12 @@ export function CommitActionsContainer({
       isBranchPublished={isBranchPublished}
       gitStatus={gitStatus}
       hasChanges={hasChanges}
-      commitChanges={commitChanges}
-      pushChanges={pushChanges}
+      commitChanges={(message) => commitChanges(message, currentProjectPath)}
+      pushChanges={() => pushChanges(currentProjectPath)}
       stageAllUnstaged={stageAllUnstagedFn}
-      pullChanges={pullChanges}
-      fetchChanges={fetchChanges}
-      syncChanges={syncChanges}
+      pullChanges={() => pullChanges(currentProjectPath)}
+      fetchChanges={() => fetchChanges(currentProjectPath)}
+      syncChanges={() => syncChanges(currentProjectPath)}
       agentHasAgents={agentHasAgents}
       agentIsConnected={agentIsConnected}
       agentIsBusy={agentIsBusy}

@@ -12,6 +12,7 @@ import {
   DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -27,6 +28,7 @@ import {
 } from "@workspace/ui";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 
+import type { ChangesRepositoryPicker } from "@/features/git/components/ChangesRepositoryCards";
 import { useGitLogInfinite } from "@/features/git/hooks/use-git-log-infinite";
 import { useSidebarUiPrefs } from "@/shared/stores/use-ui-pref-hooks";
 import { cn } from "@/shared/lib/utils";
@@ -48,7 +50,7 @@ interface ChangesScopeMenuProps {
   onOpenHistory?: () => void;
 }
 
-interface ChangesToolbarProps extends ChangesScopeMenuProps {
+interface ChangesToolbarProps extends ChangesScopeMenuProps, Partial<ChangesRepositoryPicker> {
   className?: string;
   isBusy?: boolean;
   onStageAll?: () => Promise<void> | void;
@@ -225,6 +227,8 @@ export function ChangesToolbar({
   onTrashUntracked,
   open,
   repoPath,
+  repositories = [],
+  onSelectRepository,
   branchKey,
   scope,
   selectedCommitHash,
@@ -306,7 +310,32 @@ export function ChangesToolbar({
               <SlidersHorizontal className="size-3.5" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-40">
+          <DropdownMenuContent align="end" className="w-56">
+            {repositories.length > 0 ? (
+              <>
+                <DropdownMenuLabel className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                  {t("changes.repositories.section")}
+                </DropdownMenuLabel>
+                <DropdownMenuGroup className="max-h-48 overflow-y-auto">
+                  {repositories.map((repo) => (
+                    <DropdownMenuItem
+                      key={repo.path}
+                      role="menuitemradio"
+                      aria-checked={repo.path === repoPath}
+                      className="cursor-pointer"
+                      title={repo.path}
+                      onSelect={() => onSelectRepository?.(repo.path)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {repo.relative_path || repo.name}
+                      </span>
+                      {repo.path === repoPath ? <Check className="size-3.5 shrink-0" /> : null}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+              </>
+            ) : null}
             <DropdownMenuLabel className="px-2 py-1 text-xs font-medium text-muted-foreground">
               {t("changes.view.section")}
             </DropdownMenuLabel>

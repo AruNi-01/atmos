@@ -153,7 +153,9 @@
       "validation": {
         "validating": "Validating path...",
         "gitRepo": "Git repository detected",
-        "notGitRepo": "Warning: Directory is not a Git repository",
+        "nestedGitRepo": "Git repository found in a subfolder",
+        "gitScanIncomplete": "The search for Git repositories is incomplete.",
+        "notGitRepo": "No Git repositories in this directory or its subfolders.",
         "invalid": "Invalid directory path"
       },
       "submit": "Import and Enter Atmos",
@@ -2041,6 +2043,19 @@
         "noCommitChanges": "Commit {commit} has no file changes",
         "noChangesAgainst": "No changes against {compareRef}",
         "noChangesDetected": "No changes detected",
+        "repositories": {
+          "section": "Git Repos",
+          "more": "More Git Repos",
+          "detached": "Detached · {commit}",
+          "unknownBranch": "Branch unavailable",
+          "checking": "Checking for Git repositories…",
+          "failed": "Could not check for Git repositories.",
+          "incomplete": "Some directories could not be checked.",
+          "empty": "No Git repositories in this directory.",
+          "refresh": "Scan again",
+          "disconnected": "Connect to check for Git repositories.",
+          "notAvailable": "This repository is unavailable."
+        },
         "compareWithDefaultBranch": "Compare with default branch ({branch})",
         "branchChanges": "Branch changes",
         "commitChanges": "Commit {commit} changes",
@@ -2813,7 +2828,9 @@
         }
       },
       "validation": {
-        "warningNotGitRepo": "This path does not look like a Git repository.",
+        "nestedGitRepoDetected": "Git repository found in a subfolder",
+        "gitScanIncomplete": "The search for Git repositories is incomplete.",
+        "warningNotGitRepo": "No Git repositories in this directory or its subfolders.",
         "invalidPath": "Enter a valid project path.",
         "failed": "Failed to validate project.",
         "validating": "Validating project...",

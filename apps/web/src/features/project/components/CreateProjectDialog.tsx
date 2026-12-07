@@ -1,5 +1,6 @@
 "use client";
 
+import { getProjectGitValidation } from "@/features/project/lib/project-git-validation";
 import React, { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import {
@@ -40,66 +41,68 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({ isOpen
   const [validationError, setValidationError] = useState<string | null>(null);
   const [validationInfo, setValidationInfo] = useState<{
     isGitRepo: boolean;
+    hasNestedGitRepo: boolean;
     defaultBranch: string | null;
   } | null>(null);
   const [showFileBrowser, setShowFileBrowser] = useState(false);
   const [isPickingDirectory, setIsPickingDirectory] = useState(false);
 
-  // 当路径改变时验证
   useEffect(() => {
-    if (path && isConnected) {
-      const timeoutId = setTimeout(() => {
-        handleValidate();
-      }, 500); // 防抖
-      return () => clearTimeout(timeoutId);
-    }
-  }, [path, isConnected]);
-
-  const handleValidate = async () => {
-    if (!path) return;
-
-    setIsValidating(true);
-    setValidationError(null);
     setValidationInfo(null);
-
-    try {
-      const result = await wsProjectApi.validatePath(path);
-
-      if (result.is_valid) {
-        if (result.suggested_name && !name) {
-          setName(result.suggested_name);
+    setValidationError(null);
+    setIsValidating(Boolean(path && isConnected));
+    if (!path || !isConnected) return;
+    let current = true;
+    const timeoutId = setTimeout(async () => {
+      try {
+        const result = await wsProjectApi.validatePath(path);
+        if (!current) return;
+        if (!result.is_valid) {
+          setValidationError(result.error || t("validation.invalidPath"));
+          return;
         }
+        if (result.suggested_name) {
+          const suggestedName = result.suggested_name;
+          setName((previous) => previous || suggestedName);
+        }
+        const gitValidation = getProjectGitValidation(result);
         setValidationInfo({
-          isGitRepo: result.is_git_repo,
+          isGitRepo: gitValidation === "root",
+          hasNestedGitRepo: gitValidation === "nested",
           defaultBranch: result.default_branch,
         });
-
-        if (!result.is_git_repo) {
-          setValidationError(t("validation.warningNotGitRepo"));
+        if (gitValidation === "empty" || gitValidation === "incomplete") {
+          setValidationError(
+            t(
+              gitValidation === "incomplete"
+                ? "validation.gitScanIncomplete"
+                : "validation.warningNotGitRepo",
+            ),
+          );
         }
-      } else {
-        setValidationError(result.error || t("validation.invalidPath"));
+      } catch (error) {
+        if (current)
+          setValidationError(error instanceof Error ? error.message : t("validation.failed"));
+      } finally {
+        if (current) setIsValidating(false);
       }
-    } catch (e) {
-      setValidationError(e instanceof Error ? e.message : t("validation.failed"));
-    } finally {
-      setIsValidating(false);
-    }
-  };
+    }, 500);
+    return () => {
+      current = false;
+      clearTimeout(timeoutId);
+    };
+  }, [path, isConnected, t]);
 
   const handleFileBrowserSelect = (
     selectedPath: string,
-    isGitRepo: boolean,
+    _isGitRepo: boolean,
     suggestedName: string | null,
   ) => {
     setPath(selectedPath);
     if (suggestedName) {
       setName(suggestedName);
     }
-    setValidationInfo({
-      isGitRepo,
-      defaultBranch: null, // Will be updated by validation
-    });
+
     setShowFileBrowser(false);
   };
 
@@ -208,9 +211,14 @@ export const CreateProjectDialog: React.FC<CreateProjectDialogProps> = ({ isOpen
               {/* 验证信息 */}
               {validationInfo && !validationError && (
                 <div className="space-y-1 text-xs">
-                  {validationInfo.isGitRepo ? (
+                  {validationInfo.isGitRepo || validationInfo.hasNestedGitRepo ? (
                     <p className="flex items-center gap-1 text-green-600 dark:text-green-400">
-                      <span>✓</span> {t("validation.gitRepoDetected")}
+                      <span>✓</span>{" "}
+                      {t(
+                        validationInfo.isGitRepo
+                          ? "validation.gitRepoDetected"
+                          : "validation.nestedGitRepoDetected",
+                      )}
                       {validationInfo.defaultBranch && (
                         <span className="text-muted-foreground">
                           {t("validation.branch", { branch: validationInfo.defaultBranch })}

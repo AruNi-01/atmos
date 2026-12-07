@@ -26,10 +26,10 @@ describe("ChangesToolbar commit scope", () => {
 describe("ChangesPanel commit scope", () => {
   test("selects commit scope, compares against ref, and opens commit diffs", () => {
     expect(panel).toContain("handleSelectCommitScope");
-    expect(panel).toContain("compareAgainstRef");
-    expect(panel).toContain('buildDiffGroupPath("commit")');
+    expect(panel).toContain('computeCompareParams("ref", null, selectedCommitHash)');
+    expect(panel).toContain('buildDiffGroupPath("commit", {');
     expect(panel).toContain("onSelectCommit={handleSelectCommitScope}");
-    expect(panel).toContain('pendingScopeRequest.scope === "commit"');
-    expect(panel).toContain("handleSelectCommitScope(pendingScopeRequest.commitHash)");
+    expect(panel).toContain("repoPath: currentProjectPath");
+    expect(panel).toContain("commitRef: commitHash.trim()");
   });
 });

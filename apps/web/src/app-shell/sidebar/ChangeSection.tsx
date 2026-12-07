@@ -53,6 +53,7 @@ export interface ChangeSectionProps {
   viewMode?: "list" | "tree";
   selectedFilePath?: string | null;
   hideHeader?: boolean;
+  diffGroupPath?: string;
   onOpenDiffFile?: (args: {
     kind: ChangeSectionProps["kind"];
     groupPath: string;
@@ -280,13 +281,14 @@ export const ChangeSection = React.memo<ChangeSectionProps>(function ChangeSecti
   viewMode = "list",
   selectedFilePath,
   hideHeader = false,
+  diffGroupPath,
   onOpenDiffFile,
 }) {
   const t = useTranslations("AppShell.chrome");
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const [confirmingActionKey, setConfirmingActionKey] = useState<string | null>(null);
   const [runningActionKey, setRunningActionKey] = useState<string | null>(null);
-  const groupPath = buildDiffGroupPath(kind as DiffChangeGroupKind);
+  const groupPath = diffGroupPath ?? buildDiffGroupPath(kind as DiffChangeGroupKind);
   const editorContextId = contextId ?? workspaceId;
   const selectedDiffFilePath = useEditorStore((s) => {
     if (selectedFilePath !== undefined) return selectedFilePath ?? undefined;

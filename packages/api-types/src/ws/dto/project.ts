@@ -1,5 +1,11 @@
 import type { WorkspaceLabelModel, WorkspaceModel } from "./workspace";
 import type { GroupModel } from "./group";
+import type { FsValidateGitPathResponse } from "./fs";
+
+export type ProjectValidatePathResponse = FsValidateGitPathResponse & {
+  has_nested_git_repo?: boolean;
+  git_scan_complete?: boolean;
+};
 
 /** Shared project models (prefer production web nullability). */
 

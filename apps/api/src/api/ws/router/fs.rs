@@ -65,6 +65,43 @@ impl WsMessageService {
         }))
     }
 
+    pub(super) async fn handle_project_validate_path(
+        &self,
+        req: FsValidateGitPathRequest,
+    ) -> Result<Value> {
+        let path = self.fs_engine.expand_path(&req.path)?;
+        tokio::task::spawn_blocking(move || {
+            let result = core_engine::FsEngine::new().validate_git_path(&path);
+            let discovery = result
+                .is_valid
+                .then(|| core_engine::GitEngine::new().discover_repositories(&path, true));
+            let (is_git_repo, has_nested_git_repo, git_scan_complete) = match discovery {
+                Some(Ok(scan)) => {
+                    let root_matches = scan
+                        .repositories
+                        .first()
+                        .is_some_and(|repo| repo.relative_path.is_empty());
+                    let nested_matches = !root_matches && !scan.repositories.is_empty();
+                    (root_matches, nested_matches, scan.complete)
+                }
+                Some(Err(_)) => (false, false, false),
+                None => (false, false, true),
+            };
+
+            json!({
+                "is_valid": result.is_valid,
+                "is_git_repo": is_git_repo,
+                "suggested_name": result.suggested_name,
+                "default_branch": result.default_branch.filter(|_| is_git_repo),
+                "error": result.error,
+                "has_nested_git_repo": has_nested_git_repo,
+                "git_scan_complete": git_scan_complete,
+            })
+        })
+        .await
+        .map_err(|err| ServiceError::Processing(err.to_string()))
+    }
+
     fn read_file(&self, req: FsReadFileRequest) -> Result<FsReadFileResponse> {
         let path = self.fs_engine.expand_path(&req.path)?;
 

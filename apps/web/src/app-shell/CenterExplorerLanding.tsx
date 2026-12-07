@@ -3,6 +3,7 @@
 import React from "react";
 import { useTranslations } from "next-intl";
 import {
+  Button,
   cn,
   FilePlus2,
   getFileIconProps,
@@ -53,7 +54,11 @@ import {
 import { useGitChangedFilesQuery } from "@/features/git/hooks/use-git-changed-files-query";
 import { useGitStatusQuery } from "@/features/git/hooks/use-git-status-query";
 import { useOpenGitHistoryCenterTab } from "@/features/git/hooks/use-open-git-history-center-tab";
-import { useChangesScopeBridge } from "@/features/git/store/use-changes-scope-bridge";
+import { ChangesDiscoverySkeleton } from "@/features/git/components/ChangesDiscoverySkeleton";
+import {
+  ChangesRepositoryCards,
+  type ChangesRepositoryPicker,
+} from "@/features/git/components/ChangesRepositoryCards";
 import { useGitLog, useGithubPRList } from "@/features/github/hooks/use-github";
 import { useOpenGithubCenterTab } from "@/features/github/hooks/use-open-github-center-tab";
 import {
@@ -351,21 +356,27 @@ function FilesExplorerLanding({
   );
 }
 
+type LandingRepositoryPicker = ChangesRepositoryPicker & {
+  state: "checking" | "failed" | "incomplete" | "disconnected" | null;
+  refresh: () => void;
+};
+
 function ChangesExplorerLanding({
   contextId,
   repoPath,
   className,
+  repositoryPicker,
 }: {
   contextId: string;
   repoPath: string | null;
   className?: string;
+  repositoryPicker?: LandingRepositoryPicker;
 }) {
   const t = useTranslations("appShell.centerExplorer");
   const tChanges = useTranslations("AppShell.chrome.changes");
   const { openGitHistoryTab } = useOpenGitHistoryCenterTab();
   const { openPullRequestTab } = useOpenGithubCenterTab();
-  const requestChangesScope = useChangesScopeBridge((s) => s.requestScope);
-  const requestCommitScope = useChangesScopeBridge((s) => s.requestCommitScope);
+  const discoveryState = repositoryPicker?.state;
   const gitLog = useGitLog({
     repoPath,
     limit: CENTER_EXPLORER_COMMIT_LIMIT,
@@ -456,32 +467,53 @@ function ChangesExplorerLanding({
 
   const openChangeStatus = React.useCallback(
     (scope: "branch" | "staged" | "unstaged") => {
-      const groupPath = buildDiffGroupPath(scope);
-      requestChangesScope(scope);
+      if (!repoPath) return;
+      const groupPath = buildDiffGroupPath(scope, { repoPath });
       setCenterExplorerCollapsed("changes", false, groupPath);
       void useEditorStore.getState().openFile(groupPath, contextId, {
         preview: false,
       });
       activateCenterChromeTab(contextId, groupPath, { placement: "focused" });
     },
-    [contextId, requestChangesScope],
+    [contextId, repoPath],
   );
 
   const openRecentCommit = React.useCallback(
     (commitHash: string) => {
-      const groupPath = buildDiffGroupPath("commit");
-      requestCommitScope(commitHash);
+      if (!repoPath) return;
+      const groupPath = buildDiffGroupPath("commit", { repoPath, commitRef: commitHash });
       setCenterExplorerCollapsed("changes", false, groupPath);
       void useEditorStore.getState().openFile(groupPath, contextId, {
         preview: false,
       });
       activateCenterChromeTab(contextId, groupPath, { placement: "focused" });
     },
-    [contextId, requestCommitScope],
+    [contextId, repoPath],
   );
+
+  if (discoveryState === "checking") {
+    return (
+      <ExplorerLandingShell kind="changes" className={className}>
+        <ChangesDiscoverySkeleton surface="landing" />
+      </ExplorerLandingShell>
+    );
+  }
 
   return (
     <ExplorerLandingShell kind="changes" className={className}>
+      {repositoryPicker ? (
+        <ChangesRepositoryCards selectedPath={repoPath} {...repositoryPicker} />
+      ) : null}
+      {discoveryState || !repoPath ? (
+        <div className="flex items-center gap-2 px-2 text-xs text-muted-foreground" role="status">
+          <span>{tChanges(`repositories.${discoveryState ?? "empty"}`)}</span>
+          {discoveryState === "failed" || discoveryState === "incomplete" ? (
+            <Button size="xs" variant="ghost" onClick={repositoryPicker?.refresh}>
+              {tChanges("repositories.refresh")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {changeStatusRows.length > 0 ? (
         <div data-center-explorer-change-status-list="" className="flex flex-col">
           {changeStatusRows.map((row) => (
@@ -548,12 +580,14 @@ function ChangesExplorerLanding({
         </div>
       ) : null}
 
-      <ExplorerLandingRow
-        testId="graph-history"
-        icon={<GitGraph className="size-4" />}
-        title={t("graphHistory")}
-        onSelect={() => openGitHistoryTab()}
-      />
+      {repoPath ? (
+        <ExplorerLandingRow
+          testId="graph-history"
+          icon={<GitGraph className="size-4" />}
+          title={t("graphHistory")}
+          onSelect={() => openGitHistoryTab(null, repoPath)}
+        />
+      ) : null}
     </ExplorerLandingShell>
   );
 }
@@ -564,12 +598,14 @@ export function CenterExplorerLanding({
   rootPath = null,
   repoPath = null,
   className,
+  repositoryPicker,
 }: {
   kind: CenterExplorerKind;
   contextId: string;
   rootPath?: string | null;
   repoPath?: string | null;
   className?: string;
+  repositoryPicker?: LandingRepositoryPicker;
 }) {
   if (kind === "files") {
     return (
@@ -581,5 +617,12 @@ export function CenterExplorerLanding({
       />
     );
   }
-  return <ChangesExplorerLanding contextId={contextId} repoPath={repoPath} className={className} />;
+  return (
+    <ChangesExplorerLanding
+      contextId={contextId}
+      repoPath={repoPath}
+      className={className}
+      repositoryPicker={repositoryPicker}
+    />
+  );
 }

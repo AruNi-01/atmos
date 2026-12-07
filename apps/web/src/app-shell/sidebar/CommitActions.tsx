@@ -1,5 +1,8 @@
 "use client";
 
+import { isComputerQueryScopeCurrent } from "@/api/ws/request";
+import { getComputerQueryScope } from "@/api/query/query-scope";
+import { buildConflictResolveRepoPath } from "@/features/editor/store/editor-store-paths";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
@@ -277,10 +280,13 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
       return;
     }
 
-    await openEditorFile(EDITOR_CONFLICT_RESOLVE_ALL_PATH, workspaceId || undefined, {
+    const editorPath = currentProjectPath
+      ? buildConflictResolveRepoPath(currentProjectPath)
+      : EDITOR_CONFLICT_RESOLVE_ALL_PATH;
+    await openEditorFile(editorPath, workspaceId || undefined, {
       preview: false,
     });
-  }, [conflictedFiles.length, openEditorFile, t, workspaceId]);
+  }, [conflictedFiles.length, currentProjectPath, openEditorFile, t, workspaceId]);
 
   const handleCopyConflictPrompt = useCallback(async () => {
     const repoPath = currentProjectPath ?? t("commitActions.conflictPromptFallbackRepoPath");
@@ -341,12 +347,14 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
   const handleCommit = async () => {
     if (!commitMessage.trim()) return;
 
+    const computerScope = getComputerQueryScope();
     setIsCommitting(true);
     try {
       if (stagedFiles.length === 0 && unstagedFiles.length > 0) {
         await stageAllUnstaged();
       }
 
+      if (!isComputerQueryScopeCurrent(computerScope)) return;
       await commitChanges(commitMessage);
       setCommitMessage("");
     } catch (e) {
@@ -369,6 +377,7 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
       return;
     }
 
+    const computerScope = getComputerQueryScope();
     let resolvedGitCommitLlmProviderLabel = gitCommitLlmProviderLabel;
 
     // If we have a cached provider, set generating state immediately for better UX
@@ -387,6 +396,10 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
       resolvedGitCommitLlmProviderLabel = gitCommitLlmProviderLabel;
     }
 
+    if (!isComputerQueryScopeCurrent(computerScope)) {
+      setIsGeneratingCommitMessage(false);
+      return;
+    }
     if (resolvedGitCommitLlmProviderLabel) {
       // Set generating state again if it wasn't set above (first time)
       if (!gitCommitLlmProviderLabel) {
@@ -394,6 +407,7 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
         setIsGeneratingCommitMessage(true);
       }
       let streamedMessage = "";
+      const streamId = crypto.randomUUID();
 
       if (commitMessageStreamUnsubscribeRef.current) {
         commitMessageStreamUnsubscribeRef.current();
@@ -404,19 +418,15 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
       commitMessageStreamUnsubscribeRef.current = useWebSocketStore
         .getState()
         .onEvent("git_commit_message_chunk", (payload) => {
-          const chunk =
-            typeof payload === "object" && payload !== null
-              ? (payload as { chunk?: unknown }).chunk
-              : undefined;
-
-          if (typeof chunk !== "string" || chunk.length === 0) return;
+          const chunk = payload.chunk;
+          if (payload.stream_id !== streamId || !chunk) return;
 
           streamedMessage += chunk;
           setCommitMessage(streamedMessage);
         });
 
       try {
-        const result = await gitApi.generateCommitMessage(currentProjectPath);
+        const result = await gitApi.generateCommitMessage(currentProjectPath, streamId);
         const finalMessage = result.message?.trim();
         if (finalMessage) {
           setCommitMessage(finalMessage);
@@ -497,10 +507,11 @@ export const CommitActions: React.FC<CommitActionsProps> = ({
       return;
     }
 
+    if (!isComputerQueryScopeCurrent(computerScope)) return;
     setAiPopoverOpen(false);
     const shouldForceNewSession = acpNewSession || !agentIsConnected;
     const skillPath = "~/.atmos/skills/.system/git-commit/SKILL.md";
-    const prompt = `Read the skill instructions at ${skillPath} and follow the full workflow: analyze the diff, generate a conventional commit message, and execute the git commit. Do not ask for confirmation.`;
+    const prompt = `Read the skill instructions at ${skillPath} and follow the full workflow: analyze the diff, generate a conventional commit message, and execute the git commit. Run every Git operation in the repository at ${JSON.stringify(currentProjectPath)}. Do not ask for confirmation.`;
     const contextName =
       basenameFromPath(currentWorkspace?.localPath) ??
       currentProject?.name ??

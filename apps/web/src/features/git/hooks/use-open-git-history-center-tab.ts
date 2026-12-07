@@ -9,16 +9,18 @@ import { useCenterPaintContextId } from "@/app-shell/center-space/use-center-pai
 export function useOpenGitHistoryCenterTab() {
   const paintContextId = useCenterPaintContextId();
   const selectCommit = useGitHistoryCenterTabStore((state) => state.selectCommit);
+  const setRepository = useGitHistoryCenterTabStore((state) => state.setRepository);
 
   const openGitHistoryTab = React.useCallback(
-    (commitHash?: string | null) => {
+    (commitHash: string | null, repoPath: string) => {
       if (!paintContextId) return;
+      setRepository(paintContextId, repoPath);
       if (commitHash) selectCommit(paintContextId, commitHash);
       activateCenterChromeTab(paintContextId, GIT_HISTORY_TAB_VALUE, {
         placement: "focused",
       });
     },
-    [paintContextId, selectCommit],
+    [paintContextId, selectCommit, setRepository],
   );
 
   return { openGitHistoryTab };

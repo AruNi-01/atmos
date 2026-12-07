@@ -291,6 +291,8 @@ pub struct GitCommitRequest {
 pub struct GitGenerateCommitMessageRequest {
     /// 仓库路径
     pub path: String,
+    #[serde(default)]
+    pub stream_id: Option<String>,
 }
 
 /// Git commit message 生成响应
@@ -469,4 +471,8 @@ pub struct GitHistoryRequest {
 
 fn default_git_history_limit() -> usize {
     100
+}
+#[derive(Debug, Deserialize)]
+pub struct GitDiscoverRepositoriesRequest {
+    pub root_path: String,
 }

@@ -4,7 +4,7 @@ import type { LocalModelStatus } from "./local-model";
 /** Notification payloads that are not already in a domain DTO module. */
 
 export type GitCommitMessageChunkNotification = {
-  stream_id?: string;
+  stream_id?: string | null;
   chunk?: string;
   done?: boolean;
   error?: string | null;

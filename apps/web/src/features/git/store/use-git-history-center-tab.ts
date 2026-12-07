@@ -6,6 +6,8 @@ import { GIT_HISTORY_TAB_VALUE } from "../types";
 type GitHistoryCenterTabStore = {
   visibleByContext: Record<string, boolean>;
   selectedCommitByContext: Record<string, string | null>;
+  repositoryByContext: Record<string, string>;
+  setRepository: (contextId: string, repoPath: string) => void;
   open: (contextId: string) => void;
   close: (contextId: string) => void;
   isOpen: (contextId: string) => boolean;
@@ -15,6 +17,13 @@ type GitHistoryCenterTabStore = {
 export const useGitHistoryCenterTabStore = create<GitHistoryCenterTabStore>((set, get) => ({
   visibleByContext: {},
   selectedCommitByContext: {},
+  repositoryByContext: {},
+  setRepository: (contextId, repoPath) => {
+    set((state) => ({
+      repositoryByContext: { ...state.repositoryByContext, [contextId]: repoPath },
+      selectedCommitByContext: { ...state.selectedCommitByContext, [contextId]: null },
+    }));
+  },
   open: (contextId) => {
     if (!contextId) return;
     set((state) => {
@@ -26,9 +35,14 @@ export const useGitHistoryCenterTabStore = create<GitHistoryCenterTabStore>((set
   },
   close: (contextId) => {
     if (!contextId) return;
-    set((state) => ({
-      visibleByContext: { ...state.visibleByContext, [contextId]: false },
-    }));
+    set((state) => {
+      const repositoryByContext = { ...state.repositoryByContext };
+      delete repositoryByContext[contextId];
+      return {
+        visibleByContext: { ...state.visibleByContext, [contextId]: false },
+        repositoryByContext,
+      };
+    });
   },
   isOpen: (contextId) => Boolean(get().visibleByContext[contextId]),
   selectCommit: (contextId, hash) => {

@@ -9,6 +9,7 @@ mod actions;
 mod blame;
 mod changes;
 mod commits;
+mod discovery;
 mod excludes;
 mod history;
 mod patches;

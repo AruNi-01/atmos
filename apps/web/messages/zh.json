@@ -153,7 +153,9 @@
       "validation": {
         "validating": "正在验证路径...",
         "gitRepo": "已检测到 Git 仓库",
-        "notGitRepo": "警告：该目录不是 Git 仓库",
+        "nestedGitRepo": "在子目录中发现 Git 仓库",
+        "gitScanIncomplete": "未能检查所有子目录。",
+        "notGitRepo": "此目录及其子目录中没有 Git 仓库。",
         "invalid": "无效的目录路径"
       },
       "submit": "导入并进入 Atmos",
@@ -2041,6 +2043,19 @@
         "noCommitChanges": "提交 {commit} 没有文件变更",
         "noChangesAgainst": "与 {compareRef} 相比没有变更",
         "noChangesDetected": "未检测到变更",
+        "repositories": {
+          "section": "Git 仓库",
+          "more": "更多 Git 仓库",
+          "detached": "分离状态 · {commit}",
+          "unknownBranch": "无法读取分支",
+          "checking": "正在查找 Git 仓库…",
+          "failed": "无法查找 Git 仓库。",
+          "incomplete": "部分目录未能检查。",
+          "empty": "此目录下没有 Git 仓库。",
+          "refresh": "重新扫描",
+          "disconnected": "连接后查找 Git 仓库。",
+          "notAvailable": "此仓库当前不可用。"
+        },
         "compareWithDefaultBranch": "与默认分支比较（{branch}）",
         "branchChanges": "分支变更",
         "commitChanges": "提交 {commit} 的变更",
@@ -2813,7 +2828,9 @@
         }
       },
       "validation": {
-        "warningNotGitRepo": "这个路径看起来不是一个 Git 仓库。",
+        "nestedGitRepoDetected": "在子目录中发现 Git 仓库",
+        "gitScanIncomplete": "未能检查所有子目录。",
+        "warningNotGitRepo": "此目录及其子目录中没有 Git 仓库。",
         "invalidPath": "请输入有效的项目路径。",
         "failed": "校验项目失败。",
         "validating": "正在校验项目...",
