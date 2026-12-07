@@ -123,11 +123,11 @@ domTest(
       return null;
     }
     const socket = () => TestSocket.sockets.at(-1)!;
-    const ack = (id: string) =>
+    const ack = (id: string, revision = 10) =>
       socket().receive({
         type: "terminal_attached",
         tmux_window_id: id,
-        revision: 10,
+        revision,
         program_status: { state: "working" },
       });
     const missing = (id: string) =>
@@ -184,6 +184,31 @@ domTest(
       });
       expect(useTerminalProgramStatuses.getState().get("w:pane")).toMatchObject({
         state: "working",
+      });
+      await act(async () => {
+        controls.connect(
+          "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane&tmux_window_id=@1",
+        );
+        applyServerTerminalTitle({
+          workspace_id: "w",
+          tmux_window_name: "pane",
+          tmux_window_id: "@1",
+          session_id: "sess",
+          revision: 24,
+          program_status: { state: "working" },
+          osc_title: "New server topic",
+          session_title: "New server topic",
+          dynamic_title: "pi",
+        });
+        expect(useTerminalProgramStatuses.getState().get("w:pane")?.oscTitle).toBeUndefined();
+        ack("@1", 24);
+      });
+      expect(socket().id).toBe("@1");
+      expect(useTerminalProgramStatuses.getState().get("w:pane")?.oscTitle).toBe(
+        "New server topic",
+      );
+      await act(async () => {
+        controls.disconnect();
       });
       await act(async () => {
         controls.connect();

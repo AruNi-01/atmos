@@ -110,3 +110,5 @@ Two simultaneous Web views of the same terminal now retain separate attachment l
 | Host           | Release only the isolated client session allocated by an interrupted attach | Exercise cancellation, partial creation and tmux restart with reused names and IDs, and check the master pane process | Reviewed |
 
 All 43 focused Web tests and 1,470 Rust tests passed. Repeated tests of the mounted WebSocket hook passed 24 times, and the host cleanup regression retained the original master pane PID.
+
+The eighth review exercised a tmux server restart while the main socket stays connected. A versioned title that arrives before attach is held until the new connection confirms the same physical window and revision. Two simultaneous views and unversioned or delayed frames are covered. The independent review passed and the final focused suite passed 49 tests.

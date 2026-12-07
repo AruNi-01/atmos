@@ -19,20 +19,21 @@ import { useTerminalStore } from "@/features/terminal/store/use-terminal-store";
 type TitleUpdate = TerminalTitleUpdatedNotification;
 type DirectReport = { status: TerminalProgramStatus | null; revision?: number };
 type Attachment = {
+  invalidWindows?: Set<string>;
   windowId?: string;
   received: boolean;
   legacyUpdate: boolean;
 };
 const defaultView = {};
-let attachmentOrder = 0;
-type Retirement = number | { missingAt: number };
+type MissingWindow = { replay?: TitleUpdate };
 type PaneFeed = {
   workspace: string;
   name: string;
   windows: Map<string, TitleUpdate>;
   attachments: Map<object, Attachment>;
   direct: Map<string, DirectReport>;
-  retired: Map<string, Retirement>;
+  retired: Map<string, number | MissingWindow>;
+  reusedAt?: Map<string, number>;
   displayed?: string;
   revision?: number;
 };
@@ -68,6 +69,7 @@ export function clearTerminalProgramStatuses(keepAttached = false) {
         }
       }
       feed.retired.clear();
+      feed.reusedAt = undefined;
       continue;
     }
     feeds.delete(paneId);
@@ -173,24 +175,32 @@ function markReplaced(feed: PaneFeed, id: string, revision?: number) {
   );
 }
 
-function missingWindow(workspace: string, id: string) {
+function physicalWindowHistory(workspace: string, id: string) {
   for (const feed of feeds.values()) {
     if (feed.workspace !== workspace) continue;
     const marker = feed.retired.get(id);
     if (typeof marker === "object") return marker;
+    const revision = feed.reusedAt?.get(id);
+    if (revision !== undefined) return revision;
   }
 }
 
 /** A physical miss outranks any queued row, whose revision can predate the inventory read. */
 export function retireMissingTerminalWindow(workspace: string, name: string, id: string) {
-  const marker = { missingAt: attachmentOrder };
+  const marker: MissingWindow = {};
   for (const [paneId, feed] of feeds) {
+    if (feed.workspace !== workspace) continue;
+    feed.reusedAt?.delete(id);
+    // An in-flight PTY can still deliver its pre-miss ACK after another view
+    // has already verified the reused window and lifted this marker.
+    for (const ticket of feed.attachments.values()) {
+      if (!ticket.received) (ticket.invalidWindows ??= new Set()).add(id);
+    }
     if (
-      feed.workspace !== workspace ||
-      (feed.name !== name &&
-        !feed.windows.has(id) &&
-        !feed.retired.has(id) &&
-        !boundWindows(feed).has(id))
+      feed.name !== name &&
+      !feed.windows.has(id) &&
+      !feed.retired.has(id) &&
+      !boundWindows(feed).has(id)
     )
       continue;
     feed.retired.set(id, marker);
@@ -247,9 +257,8 @@ export function beginTerminalProgramAttach(
   const paneId = stableAgentPaneId(workspace, name);
   const feed = feedFor(workspace, name);
   // A retry supersedes only this view's previous callback and retains its verified window.
-  const started = ++attachmentOrder;
   const ticket: Attachment = {
-    ...feed.attachments.get(view),
+    windowId: feed.attachments.get(view)?.windowId,
     received: false,
     legacyUpdate: false,
   };
@@ -258,14 +267,17 @@ export function beginTerminalProgramAttach(
     if (feed.attachments.get(view) !== ticket || feeds.get(paneId) !== feed) return;
     const detached = status === undefined && !windowId;
     if (!detached && ticket.received) return;
-    const missing = windowId ? missingWindow(workspace, windowId) : undefined;
-    if (detached || (missing && started <= missing.missingAt)) {
+    const history = windowId ? physicalWindowHistory(workspace, windowId) : undefined;
+    const missing = typeof history === "object" ? history : undefined;
+    if (detached || (windowId && ticket.invalidWindows?.has(windowId))) {
       feed.attachments.delete(view);
       releaseWindow(feed, ticket.windowId);
       reconcileAttachments(feed, paneId);
       return;
     }
     ticket.received = true;
+    ticket.invalidWindows = undefined;
+    const replay = missing?.replay;
     if (windowId && missing) {
       // A connection started after the host confirmed absence can verify a reused ID.
       for (const peer of feeds.values()) {
@@ -273,6 +285,7 @@ export function beginTerminalProgramAttach(
         peer.retired.delete(windowId);
         forgetWindowSnapshot(peer, windowId);
       }
+      if (revision !== undefined) (feed.reusedAt ??= new Map()).set(windowId, revision);
     }
     const prior = ticket.windowId;
     ticket.windowId = windowId ?? undefined;
@@ -300,6 +313,11 @@ export function beginTerminalProgramAttach(
     }
     reconcileAttachments(feed, paneId);
     if (!ticket.windowId && !boundWindows(feed).size) restoreDirect(feed, paneId, direct);
+    // This ACK and the replay now refer to the same physical window. Its new
+    // incarnation's row revision bounds every title queued from the old server.
+    if (revision !== undefined && replay?.revision !== undefined && replay.revision >= revision) {
+      applyServerTerminalTitle(replay);
+    }
   };
 }
 
@@ -330,7 +348,15 @@ export function applyServerTerminalTitle(update: TitleUpdate) {
   let bound = false;
   const id = update.tmux_window_id;
   if (id) {
-    if (missingWindow(workspace, id)) return;
+    const history = physicalWindowHistory(workspace, id);
+    // Filter before any alias can cache an old incarnation's title for a later mount.
+    if (typeof history === "number" && !isCurrent(update.revision, history)) return;
+    if (typeof history === "object") {
+      // One withheld frame per confirmed miss, even when no view has mounted yet.
+      if (update.revision !== undefined && isCurrent(update.revision, history.replay?.revision))
+        history.replay = update;
+      return;
+    }
     for (const feed of feeds.values()) {
       if (feed.workspace !== workspace || !boundWindows(feed).has(id)) continue;
       bound = true;

@@ -636,6 +636,101 @@ describe("same-name physical tmux windows", () => {
     );
   });
 
+  for (const order of ["before opening", "before the ACK", "after the ACK"]) {
+    it(`restores the reused owner's versioned title when replay arrives ${order}`, () => {
+      const old = begin();
+      old(other, 7, "@reused");
+      const pendingAlias = beginTerminalProgramAttach("ws-1", "old-alias", {});
+      retireMissingTerminalWindow("ws-1", "1", "@reused");
+      old();
+      const report = () => send("@reused", 24, own, "new-name");
+      if (order === "before opening") report();
+      const fresh = begin();
+      if (order === "before the ACK") report();
+      expect(state()).toBeUndefined();
+      expect(readCachedOscTitle("ws-1", "new-name")).toBeUndefined();
+      fresh(own, 24, "@reused");
+      if (order === "after the ACK") report();
+      pendingAlias(other, 15, "@reused");
+      expect(getAttachedTerminalWindow("ws-1", "old-alias")).toBeUndefined();
+      expect(pane()?.oscTitle).toBe("Topic @reused");
+      expect(pane()?.dynamicTitle).toBe("pi");
+      expect(state()).toMatchObject({ ...own, oscTitle: "Topic @reused" });
+      expect(readCachedOscTitle("ws-1", "new-name")).toBeUndefined();
+    });
+  }
+
+  it("never caches a delayed old incarnation under another alias after the reused window is confirmed", () => {
+    const old = begin();
+    old(other, 7, "@reused");
+    retireMissingTerminalWindow("ws-1", "1", "@reused");
+    old();
+    const first = beginTerminalProgramAttach("ws-1", "first", {});
+    first(own, 30, "@reused");
+    send("@reused", 12, other, "prior");
+    const second = beginTerminalProgramAttach("ws-1", "second", {});
+    second(own, 30, "@reused");
+    expect(readCachedOscTitle("ws-1", "first")).toBeUndefined();
+    expect(readCachedOscTitle("ws-1", "second")).toBeUndefined();
+    first();
+    second();
+    send("@reused", 29, other, "prior");
+    expect(readCachedOscTitle("ws-1", "prior")).toBeUndefined();
+    send("@reused", 30, own, "actual");
+    expect(readCachedOscTitle("ws-1", "actual")).toBe("Topic @reused");
+  });
+
+  it("keeps orphan and failed replays private and selects only a row confirmed by the reused owner's ACK", () => {
+    const old = begin();
+    old(other, 5, "@old");
+    retireMissingTerminalWindow("ws-1", "1", "@old");
+    old();
+    const failed = begin();
+    send("@old", 18, other);
+    failed();
+    failed(other, 18, "@old");
+    const superseded = begin();
+    const unrelated = begin();
+    superseded(other, 18, "@old");
+    unrelated(own, 7, "@different");
+    expect(state()).toEqual(own);
+    expect(pane()?.oscTitle).toBeUndefined();
+    unrelated();
+    const fresh = begin();
+    fresh(own, 21, "@old");
+    expect(pane()?.oscTitle).toBeUndefined();
+    expect(state()).toEqual(own);
+    retireMissingTerminalWindow("ws-1", "1", "@old");
+    fresh();
+    const newer = begin();
+    send("@old", 30, own);
+    send("@old", 27, other);
+    newer(other, 29, "@old");
+    expect(state()).toMatchObject(own);
+    expect(pane()?.oscTitle).toBe("Topic @old");
+  });
+
+  it("requires comparable revisions on both the withheld replay and its owner proof", () => {
+    const frame = {
+      workspace_id: "ws-1",
+      tmux_window_name: "1",
+      tmux_window_id: "@old",
+      session_id: "old",
+      osc_title: "Unproven topic",
+      program_status: other,
+    };
+    const first = begin();
+    first(other, 5, "@old");
+    for (const versionedReplay of [true, false]) {
+      retireMissingTerminalWindow("ws-1", "1", "@old");
+      const next = begin();
+      applyServerTerminalTitle({ ...frame, revision: versionedReplay ? 11 : undefined });
+      next(own, versionedReplay ? undefined : 12, "@old");
+      expect(state()).toMatchObject(own);
+      expect(pane()?.oscTitle).toBeUndefined();
+    }
+  });
+
   it("drops cached state of a missing window when a surviving view crosses a main reconnect", () => {
     const view = begin();
     view(other, 9, "@old");
