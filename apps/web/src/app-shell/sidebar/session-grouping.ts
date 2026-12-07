@@ -1,4 +1,4 @@
-import { isTmuxIndexTitle } from "@atmos/shared/terminal";
+import { isTmuxIndexTitle, reportedAgentLabel } from "@atmos/shared/terminal";
 import { createTranslator } from "next-intl";
 import type { AgentSessionStatusSnapshot } from "@atmos/api-types/ws/dto/agent-status";
 import type {
@@ -91,6 +91,8 @@ export type SidebarSessionRow = {
   surface: AgentSessionStatusSnapshot["surface"];
   surfaceId: string | null;
   tool: AgentSessionStatusSnapshot["tool"];
+  programStatus?: AgentSessionStatusSnapshot["program_status"];
+  reportedProvider?: string | null;
   groupKey: WorkspaceAgentGroupKey;
   updatedAt: string;
   title: string;
@@ -160,7 +162,7 @@ export function sessionChatId(
 export function sessionRowTitle(
   snapshot: Pick<
     AgentSessionStatusSnapshot,
-    "session_id" | "surface" | "surface_id" | "tool" | "title"
+    "session_id" | "surface" | "surface_id" | "tool" | "title" | "provider_id" | "program_status"
   >,
   chatTitles: Readonly<Record<string, string>> = {},
   terminalTitles: Readonly<Record<string, string>> = {},
@@ -179,7 +181,7 @@ export function sessionRowTitle(
   if (live && !isTmuxIndexTitle(live)) return live;
   const windowName = terminalSessionTitle(snapshot.session_id);
   if (windowName && !isTmuxIndexTitle(windowName)) return windowName;
-  return "Terminal";
+  return (snapshot.program_status && reportedAgentLabel(snapshot.provider_id)) || "Terminal";
 }
 
 export function formatSessionRowSubtitle(parts: {
@@ -257,6 +259,10 @@ export function buildSidebarSessionRows(input: {
       surface: snapshot.surface,
       surfaceId: snapshot.surface_id,
       tool: snapshot.tool,
+      ...(snapshot.program_status && {
+        programStatus: snapshot.program_status,
+        reportedProvider: snapshot.provider_id,
+      }),
       groupKey: snapshot.group_key,
       updatedAt: snapshot.updated_at,
       title: sessionRowTitle(snapshot, input.chatTitles, input.terminalTitles),

@@ -1,3 +1,4 @@
+import type { TerminalProgramStatus } from "./terminal";
 import type { LocalModelStatus } from "./local-model";
 
 /** Notification payloads that are not already in a domain DTO module. */
@@ -17,13 +18,18 @@ export type LlmProviderTestChunkNotification = {
 };
 
 export type TerminalTitleUpdatedNotification = {
+  /** Host ordering shared with direct PTY snapshots, including explicit clears. */
+  revision?: number;
   workspace_id: string;
   tmux_window_name: string;
   tmux_window_index?: number | null;
+  /** Physical tmux window on this host, stable across reindex and client reconnect. */
+  tmux_window_id?: string | null;
   session_id: string;
   osc_title?: string | null;
   dynamic_title?: string | null;
   session_title?: string | null;
+  program_status?: TerminalProgramStatus | null;
 };
 
 export type AgentStatusClearedNotification = {
@@ -161,6 +167,8 @@ export type AgentToolType =
   | "antigravity"
   | "factory-droid"
   | "kiro"
+  | "devin"
+  | "kilocode"
   | "opencode"
   | "ampcode"
   | "pi"
@@ -171,6 +179,8 @@ export type AgentToolType =
 export type AgentSurface = "terminal" | "chat";
 
 export type AgentStatusChangedNotification = {
+  hook_completed?: boolean;
+  program_status?: TerminalProgramStatus | null;
   session_id: string;
   tool: AgentToolType;
   state: AgentOccupancy;

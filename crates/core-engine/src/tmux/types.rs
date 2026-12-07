@@ -12,6 +12,8 @@ pub struct TmuxSessionInfo {
 /// Information about a tmux window
 #[derive(Debug, Clone, Serialize)]
 pub struct TmuxWindowInfo {
+    #[serde(skip)]
+    pub id: String,
     pub index: u32,
     pub name: String,
     pub active: bool,

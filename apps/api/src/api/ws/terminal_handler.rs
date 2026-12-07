@@ -38,6 +38,7 @@ pub struct TerminalWsQuery {
     pub tmux_window: Option<u32>,
     /// Optional: tmux window name for reconnection (string, will be parsed to u32)
     pub tmux_window_name: Option<String>,
+    pub tmux_window_id: Option<String>,
     /// If true, attach to existing session instead of creating new
     pub attach: Option<bool>,
     /// Optional: project name for human-readable session naming
@@ -104,6 +105,7 @@ pub struct TerminalSessionConfig {
     pub shell: Option<String>,
     pub tmux_window: Option<u32>,
     pub tmux_window_name: Option<String>,
+    pub tmux_window_id: Option<String>,
     pub attach_requested: bool,
     pub project_name: Option<String>,
     pub workspace_name: Option<String>,
@@ -132,7 +134,8 @@ pub async fn terminal_ws_handler(
 
     let attach = query.attach.unwrap_or(false)
         || query.tmux_window.is_some()
-        || query.tmux_window_name.is_some();
+        || query.tmux_window_name.is_some()
+        || query.tmux_window_id.is_some();
 
     info!(
         "Terminal WebSocket upgrade request for session: {} (workspace: {}, attach: {}, tmux_window: {:?}, cwd: {:?})",
@@ -145,6 +148,7 @@ pub async fn terminal_ws_handler(
         shell: query.shell,
         tmux_window: query.tmux_window,
         tmux_window_name: query.tmux_window_name,
+        tmux_window_id: query.tmux_window_id,
         attach_requested: attach,
         project_name: query.project_name,
         workspace_name: query.workspace_name,
@@ -172,6 +176,7 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
         shell,
         tmux_window,
         tmux_window_name,
+        tmux_window_id,
         attach_requested,
         project_name,
         workspace_name,
@@ -252,7 +257,9 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
                 return;
             }
         }
-    } else if attach_requested && (tmux_window.is_some() || tmux_window_name.is_some()) {
+    } else if attach_requested
+        && (tmux_window.is_some() || tmux_window_name.is_some() || tmux_window_id.is_some())
+    {
         // Retry attach a couple times before failing. After app restart, tmux /
         // session resolution can briefly lag; silent create would orphan a live
         // TUI agent, but hard-failing on the first attempt is also too brittle.
@@ -266,6 +273,7 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
                     workspace_id: workspace_id.clone(),
                     tmux_window_index: tmux_window,
                     tmux_window_name: tmux_window_name.clone(),
+                    tmux_window_id: tmux_window_id.clone(),
                     cols: initial_cols,
                     rows: initial_rows,
                     project_name: project_name.clone(),
@@ -376,8 +384,14 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
     };
 
     // Send appropriate response based on whether we actually attached or created
+    let (program_status, revision, tmux_window_id) = terminal_service
+        .program_status_for_session(&session_id)
+        .await;
     if actually_attached {
         let attached_response = TerminalResponse::TerminalAttached {
+            program_status,
+            revision,
+            tmux_window_id,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot: snapshot.clone(),
@@ -387,6 +401,9 @@ async fn handle_terminal_socket(socket: WebSocket, config: TerminalSessionConfig
         }
     } else {
         let created_response = TerminalResponse::TerminalCreated {
+            program_status,
+            revision,
+            tmux_window_id,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot: snapshot.clone(),
@@ -500,7 +517,13 @@ async fn handle_terminal_message(
                 match terminal_msg {
                     ClientTerminalMessage::TerminalCreate { .. } => {
                         // Session already created on connect, just confirm
+                        let (program_status, revision, tmux_window_id) = terminal_service
+                            .program_status_for_session(session_id)
+                            .await;
                         let created_response = TerminalResponse::TerminalCreated {
+                            program_status,
+                            revision,
+                            tmux_window_id,
                             session_id: session_id.to_string(),
                             workspace_id: workspace_id.to_string(),
                             snapshot: None,
@@ -520,7 +543,13 @@ async fn handle_terminal_message(
                             ws_id, tmux_window
                         );
                         // Just confirm the current session
+                        let (program_status, revision, tmux_window_id) = terminal_service
+                            .program_status_for_session(session_id)
+                            .await;
                         let attached_response = TerminalResponse::TerminalAttached {
+                            program_status,
+                            revision,
+                            tmux_window_id,
                             session_id: session_id.to_string(),
                             workspace_id: ws_id,
                             snapshot: None,

@@ -18,12 +18,25 @@ use agent::{
 
 use crate::service::agent_status::{AgentToolType, CHILD_STOP_TITLE};
 
-pub(crate) fn hook_payload_is_permission(payload: &Value) -> bool {
-    matches!(classify_hook(None, payload), HookKind::Permission)
+pub(crate) fn hook_payload_is_permission(tool: AgentToolType, payload: &Value) -> bool {
+    matches!(classify_hook(Some(tool), payload), HookKind::Permission)
 }
 
 pub(crate) fn hook_event_key(payload: &Value) -> String {
     collapse_event(&event_name(payload))
+}
+
+/// Gemini can issue simultaneous BeforeTool calls with identical arguments and no call ID.
+/// Stamp the HTTP input once so both Observer activity and the waiting reply use the same ID.
+pub fn prepare_gemini_hook(mut payload: Value) -> Value {
+    if matches!(
+        hook_event_key(&payload).as_str(),
+        "beforetool" | "pretooluse"
+    ) && extracted_tool_call_id(&payload).is_none()
+    {
+        payload["tool_use_id"] = Value::String(new_id());
+    }
+    payload
 }
 
 /// Stable id for one approval. The same payload must produce the same id
@@ -66,7 +79,7 @@ pub(crate) fn hook_payload_to_events_for(
     payload: &Value,
 ) -> Vec<AgentEvent> {
     match classify_hook(tool, payload) {
-        HookKind::Ignore => Vec::new(),
+        HookKind::Ignore | HookKind::NativePermission => Vec::new(),
         HookKind::PromptSubmit => {
             if let Some(id) = extract_child_agent_id(payload) {
                 vec![AgentEvent::ToolCallUpdated {
@@ -110,6 +123,7 @@ enum HookKind {
     ToolOk,
     ToolError,
     Permission,
+    NativePermission,
     CloseTurn,
     ChildStart,
     ChildStop,
@@ -175,12 +189,27 @@ fn classify_hook(tool: Option<AgentToolType>, payload: &Value) -> HookKind {
             HookKind::ToolOk
         }
         "posttoolusefailure" => HookKind::ToolError,
+        "permissionrequest" if tool == Some(AgentToolType::Devin) => HookKind::NativePermission,
+        "permissionasked" | "permissionupdated" | "questionasked"
+            if tool == Some(AgentToolType::Kilocode) =>
+        {
+            HookKind::NativePermission
+        }
+        "permissionreplied" | "permissionv2replied" | "questionrejected" | "questionv2rejected"
+            if tool == Some(AgentToolType::Kilocode) =>
+        {
+            HookKind::Ignore
+        }
+
         "permissionrequest" | "permissionasked" | "questionasked" | "permissionupdated" => {
             HookKind::Permission
         }
         // OpenCode deny ends the turn (occupancy TerminalIdle). A grant stays running.
-        "permissionreplied" => {
-            if permission_reply_denies(payload) {
+        "questionrejected" | "questionv2rejected" => HookKind::CloseTurn,
+        "permissionreplied" | "permissionv2replied" => {
+            if super::opencode::permission_replied_state(payload)
+                == Some(crate::service::agent_status::AgentOccupancy::Idle)
+            {
                 HookKind::CloseTurn
             } else {
                 HookKind::Ignore
@@ -192,7 +221,13 @@ fn classify_hook(tool: Option<AgentToolType>, payload: &Value) -> HookKind {
         "stop" | "stopfailure" | "sessionend" | "agentend" | "afteragent" | "sessionidle"
         | "sessionerror" | "sessionshutdown" | "onsessionend" | "afteragentresponse"
         | "precompress" | "postllmcall" => HookKind::CloseTurn,
-        "notification" => classify_notification(tool, payload),
+        "notification" => classify_notification(
+            matches!(
+                tool,
+                Some(AgentToolType::Gemini | AgentToolType::Antigravity)
+            ),
+            payload,
+        ),
         _ => {
             if payload.get("type").and_then(|v| v.as_str()) == Some("tool.execute.before") {
                 HookKind::ToolPending
@@ -397,25 +432,12 @@ fn raw_tool_params(payload: &Value) -> AgentToolParams {
     AgentToolParams::Other { value }
 }
 
-fn permission_reply_denies(payload: &Value) -> bool {
-    let response = payload
-        .get("properties")
-        .and_then(|value| value.as_object())
-        .and_then(|properties| {
-            properties
-                .get("response")
-                .or_else(|| properties.get("decision"))
-                .or_else(|| properties.get("outcome"))
-        })
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    matches!(
-        response,
-        "reject" | "reject_once" | "reject_always" | "denied" | "deny"
-    )
+/// These notifications describe a CLI-owned prompt. Only the native terminal can answer it.
+pub(super) fn reports_native_permission(payload: &Value) -> bool {
+    classify_notification(true, payload) == HookKind::NativePermission
 }
 
-fn classify_notification(tool: Option<AgentToolType>, payload: &Value) -> HookKind {
+fn classify_notification(native: bool, payload: &Value) -> HookKind {
     let kind = payload
         .get("notification_type")
         .or_else(|| payload.get("notificationType"))
@@ -423,6 +445,14 @@ fn classify_notification(tool: Option<AgentToolType>, payload: &Value) -> HookKi
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    if native {
+        return match collapse_event(&kind).as_str() {
+            "toolpermission" | "permissionrequest" | "permissionprompt" => {
+                HookKind::NativePermission
+            }
+            _ => HookKind::Ignore,
+        };
+    }
     if kind.contains("permission") || kind.contains("elicitation") {
         return HookKind::Permission;
     }
@@ -446,14 +476,6 @@ fn classify_notification(tool: Option<AgentToolType>, payload: &Value) -> HookKi
         || lower.contains("approve")
         || lower.contains("approval")
     {
-        return HookKind::Permission;
-    }
-    // Gemini and Antigravity treat every Notification as a permission, including
-    // a status line that is not itself the word "permission".
-    if matches!(
-        tool,
-        Some(AgentToolType::Gemini) | Some(AgentToolType::Antigravity)
-    ) {
         return HookKind::Permission;
     }
     HookKind::Ignore
@@ -807,7 +829,7 @@ fn non_empty_field(value: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn extracted_tool_call_id(payload: &Value) -> Option<String> {
+fn explicit_call_id(payload: &Value) -> Option<String> {
     const KEYS: &[&str] = &[
         "tool_use_id",
         "toolUseId",
@@ -816,6 +838,10 @@ fn extracted_tool_call_id(payload: &Value) -> Option<String> {
         "call_id",
         "callId",
     ];
+    non_empty_field(payload, KEYS)
+}
+
+fn extracted_tool_call_id(payload: &Value) -> Option<String> {
     for source in [
         payload,
         payload.get("tool_input").unwrap_or(&Value::Null),
@@ -823,18 +849,13 @@ fn extracted_tool_call_id(payload: &Value) -> Option<String> {
         payload.get("toolCall").unwrap_or(&Value::Null),
         payload.get("tool_call").unwrap_or(&Value::Null),
     ] {
-        for key in KEYS {
-            if let Some(id) = source
-                .get(*key)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(id.to_string());
-            }
+        if let Some(id) = explicit_call_id(source) {
+            return Some(id);
         }
     }
-    None
+    payload
+        .get("toolCall")
+        .and_then(|call| non_empty_field(call, &["id"]))
 }
 
 fn tool_call_id(payload: &Value) -> String {
@@ -1104,6 +1125,7 @@ fn permission_description(tool: &str, input: &Value, questions: &[AgentAskQuesti
     }
     for key in [
         "command",
+        "CommandLine",
         "cmd",
         "description",
         "file_path",
@@ -1195,6 +1217,18 @@ fn tool_input(payload: &Value) -> Option<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_keeps_nested_vendor_ids_when_arming_a_permission_request() {
+        for mut payload in [
+            json!({"tool_input":{"tool_call_id":"a"}}),
+            json!({"toolCall":{"id":"a"}}),
+        ] {
+            payload["hook_event_name"] = json!("BeforeTool");
+            assert_eq!(prepare_gemini_hook(payload.clone()), payload);
+            assert_eq!(hook_permission_request_id(&payload), "a");
+        }
+    }
 
     #[test]
     fn grok_subagent_start_becomes_subagent_tool() {

@@ -6,13 +6,14 @@ use crate::service::agent_status::{
     AgentOccupancy, AgentStatusContext, AgentStatusService, AgentToolType, OccupancyUpdateKind,
 };
 
-fn permission_replied_state(payload: &Value) -> Option<AgentOccupancy> {
+pub(super) fn permission_replied_state(payload: &Value) -> Option<AgentOccupancy> {
     let response = payload
         .get("properties")
         .and_then(|v| v.as_object())
         .and_then(|properties| {
             properties
-                .get("response")
+                .get("reply")
+                .or_else(|| properties.get("response"))
                 .or_else(|| properties.get("decision"))
                 .or_else(|| properties.get("outcome"))
         })
@@ -34,9 +35,22 @@ pub(super) fn handle_event(
     payload: &Value,
     ctx: &AgentStatusContext,
 ) {
-    let event_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    handle_provider_event(service, payload, ctx, AgentToolType::Opencode);
+}
 
-    let session_id = resolve_session_id(payload, AgentToolType::Opencode, ctx);
+pub(super) fn handle_provider_event(
+    service: &AgentStatusService,
+    payload: &Value,
+    ctx: &AgentStatusContext,
+    tool: AgentToolType,
+) {
+    let event_type = payload
+        .get("type")
+        .or_else(|| payload.get("hook_event_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let session_id = resolve_session_id(payload, tool, ctx);
     let project_path = extract_cwd(payload).map(String::from);
 
     debug!(
@@ -50,15 +64,34 @@ pub(super) fn handle_event(
     );
 
     match event_type {
+        "agent.completed" if tool == AgentToolType::Kilocode => {
+            service.update_state(
+                &session_id,
+                tool,
+                AgentOccupancy::Idle,
+                project_path,
+                ctx,
+                OccupancyUpdateKind::CompletedTurn,
+            );
+        }
+        "session.idle"
+            if tool == AgentToolType::Kilocode
+                && service
+                    .sessions
+                    .read()
+                    .get(&session_id)
+                    .is_some_and(|row| row.hook_completed) => {}
         "session.created" | "session.idle" | "session.error" => {
             service.update_state(
                 &session_id,
-                AgentToolType::Opencode,
+                tool,
                 AgentOccupancy::Idle,
                 project_path,
                 ctx,
                 if event_type == "session.created" {
                     OccupancyUpdateKind::NewTurn
+                } else if tool == AgentToolType::Kilocode {
+                    OccupancyUpdateKind::QuietIdle
                 } else {
                     OccupancyUpdateKind::TerminalIdle
                 },
@@ -67,14 +100,17 @@ pub(super) fn handle_event(
         "chat.message" | "UserPromptSubmit" => {
             service.update_state(
                 &session_id,
-                AgentToolType::Opencode,
+                tool,
                 AgentOccupancy::Running,
                 project_path,
                 ctx,
                 OccupancyUpdateKind::NewTurn,
             );
         }
-        "agent.running"
+        // The plugin normalizes a native request into a blocking hook. Its
+        // receiver projects permission above this running state until answered.
+        "PermissionRequest"
+        | "agent.running"
         | "message.part.delta"
         | "message.part.updated"
         | "message.updated"
@@ -84,7 +120,7 @@ pub(super) fn handle_event(
             if current != Some(AgentOccupancy::Running) {
                 service.update_state(
                     &session_id,
-                    AgentToolType::Opencode,
+                    tool,
                     AgentOccupancy::Running,
                     project_path,
                     ctx,
@@ -95,28 +131,58 @@ pub(super) fn handle_event(
         "permission.asked" | "permission.updated" | "question.asked" => {
             service.update_state(
                 &session_id,
-                AgentToolType::Opencode,
+                tool,
                 AgentOccupancy::PermissionRequest,
                 project_path,
                 ctx,
                 OccupancyUpdateKind::Permission,
             );
         }
-        "permission.replied" => {
-            if let Some(next_state) = permission_replied_state(payload) {
+        "permission.replied"
+        | "permission.v2.replied"
+        | "question.replied"
+        | "question.v2.replied"
+        | "question.rejected"
+        | "question.v2.rejected" => {
+            if let Some(id) = payload
+                .pointer("/properties/requestID")
+                .or_else(|| payload.pointer("/properties/permissionID"))
+                .and_then(Value::as_str)
+            {
+                service.finish_native_hook_wait(&session_id, id);
+            }
+            // Kilo also forwards replies from child sessions. A denied child tool
+            // cannot finish the lead turn while the agent continues working.
+            if tool == AgentToolType::Kilocode {
+                let awaiting = service
+                    .sessions
+                    .read()
+                    .get(&session_id)
+                    .is_some_and(|row| row.state == AgentOccupancy::PermissionRequest);
+                if awaiting {
+                    service.update_state(
+                        &session_id,
+                        tool,
+                        AgentOccupancy::Running,
+                        project_path,
+                        ctx,
+                        OccupancyUpdateKind::Progress,
+                    );
+                }
+                return;
+            }
+            let next_state = match event_type {
+                "question.replied" | "question.v2.replied" => Some(AgentOccupancy::Running),
+                "question.rejected" | "question.v2.rejected" => Some(AgentOccupancy::Idle),
+                _ => permission_replied_state(payload),
+            };
+            if let Some(next_state) = next_state {
                 let kind = if next_state == AgentOccupancy::Idle {
                     OccupancyUpdateKind::TerminalIdle
                 } else {
                     OccupancyUpdateKind::Progress
                 };
-                service.update_state(
-                    &session_id,
-                    AgentToolType::Opencode,
-                    next_state,
-                    project_path,
-                    ctx,
-                    kind,
-                );
+                service.update_state(&session_id, tool, next_state, project_path, ctx, kind);
             }
         }
         _ => {
@@ -128,6 +194,72 @@ pub(super) fn handle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kilo_child_denial_releases_only_that_wait_and_preserves_the_lead_turn() {
+        use crate::service::agent_hooks::AgentHooksService;
+        use crate::service::agent_status::HookPermissionOpen;
+        use std::sync::Arc;
+        let status = Arc::new(AgentStatusService::new());
+        let hooks = AgentHooksService::new(status.clone());
+        let ctx = AgentStatusContext {
+            pane_id: Some("ws:kilo".into()),
+            ..Default::default()
+        };
+        hooks.handle_kilo_event(
+            &serde_json::json!({"type":"chat.message","prompt":"lead"}),
+            &ctx,
+        );
+        let request = serde_json::json!({"hook_event_name":"PermissionRequest","session_id":"child","tool_use_id":"child-request","tool_name":"bash"});
+        hooks.handle_kilo_event(&request, &ctx);
+        let Some(HookPermissionOpen::Wait(mut wait)) =
+            hooks.open_permission_wait(&request, AgentToolType::Kilocode, &ctx)
+        else {
+            panic!("missing child wait");
+        };
+        hooks.handle_kilo_event(&serde_json::json!({"type":"permission.replied","properties":{"sessionID":"child","requestID":"child-request","reply":"reject"}}), &ctx);
+        assert!(matches!(
+            wait.rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(status.get_all_sessions()[0].state, AgentOccupancy::Running);
+        let activity = &status.get_all_activity()[0];
+        assert!(activity.pending_permission.is_none());
+        assert!(activity.turns[0].ended_at.is_none());
+        assert!(!status.get_all_sessions()[0].hook_completed);
+    }
+
+    #[test]
+    fn kilo_only_marks_finished_assistant_turns_complete() {
+        let service = AgentStatusService::new();
+        let ctx = AgentStatusContext {
+            pane_id: Some("ws:kilo".into()),
+            ..Default::default()
+        };
+        let tool = AgentToolType::Kilocode;
+        for (event, state, completed) in [
+            ("session.created", AgentOccupancy::Idle, false),
+            ("chat.message", AgentOccupancy::Running, false),
+            ("agent.completed", AgentOccupancy::Idle, true),
+            ("session.idle", AgentOccupancy::Idle, true),
+            ("chat.message", AgentOccupancy::Running, false),
+            ("session.error", AgentOccupancy::Idle, false),
+            ("session.idle", AgentOccupancy::Idle, false),
+        ] {
+            handle_provider_event(
+                &service,
+                &serde_json::json!({"type":event, "properties":{"sessionID":"s"}}),
+                &ctx,
+                tool,
+            );
+            let row = &service.get_all_sessions()[0];
+            assert_eq!(
+                (row.tool, row.state, row.hook_completed),
+                (tool, state, completed),
+                "{event}"
+            );
+        }
+    }
 
     #[test]
     fn opencode_permission_events_request_permission() {

@@ -1,6 +1,8 @@
 import terminalAgents from "@atmos/resources/terminal-agents/builtin_agents.json";
 import type { TerminalTitleAgent } from "@atmos/shared/terminal";
 
+import type { TerminalPaneAgent } from "../types";
+
 type BuiltinAgentManifestEntry = {
   id: string;
   label: string;
@@ -12,7 +14,7 @@ type BuiltinAgentManifestEntry = {
  * Built-in terminal agents as title matchers.
  * Same command tokens the pane toolbar uses (`grok`, `grok-*`, `claude`, …).
  */
-const BUILTIN_TERMINAL_TITLE_AGENTS: readonly TerminalTitleAgent[] = (
+export const BUILTIN_TERMINAL_TITLE_AGENTS: readonly TerminalPaneAgent[] = (
   terminalAgents as BuiltinAgentManifestEntry[]
 ).map((agent) => ({
   id: agent.id,
@@ -27,6 +29,12 @@ const BUILTIN_TERMINAL_TITLE_AGENTS: readonly TerminalTitleAgent[] = (
  * omitted, so a typed `grok` / `grok-1.0.46` still brands Grok Build when the
  * center tab or exit check was not given the quick-open catalog.
  */
+export function mergeBuiltinTerminalTitleAgents(
+  configured: readonly TerminalPaneAgent[],
+): TerminalPaneAgent[];
+export function mergeBuiltinTerminalTitleAgents(
+  configured: readonly TerminalTitleAgent[] | undefined,
+): TerminalTitleAgent[];
 export function mergeBuiltinTerminalTitleAgents(
   configured: readonly TerminalTitleAgent[] | undefined,
 ): TerminalTitleAgent[] {

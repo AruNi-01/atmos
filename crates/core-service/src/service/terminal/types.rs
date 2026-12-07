@@ -89,6 +89,9 @@ pub(super) struct SessionHandle {
     pub(super) workspace_id: String,
     pub(super) tmux_session: Option<String>,
     pub(super) tmux_window_index: Option<u32>,
+    /// Physical id of the linked window. Indices and names can be reused.
+    pub(super) tmux_window_id: Option<String>,
+    pub(super) tmux_pane_id: Option<String>,
     pub(super) client_session: Option<String>,
     pub(super) session_type: SessionType,
     pub(super) project_name: Option<String>,
@@ -127,6 +130,8 @@ pub struct SessionDetail {
     pub terminal_name: Option<String>,
     pub tmux_session: Option<String>,
     pub tmux_window_index: Option<u32>,
+    #[serde(skip)]
+    pub tmux_window_id: Option<String>,
     pub cwd: Option<String>,
     pub terminal_kind: TerminalKind,
     pub side_chat_id: Option<String>,
@@ -134,6 +139,53 @@ pub struct SessionDetail {
     pub source_tmux_window_name: Option<String>,
     /// Seconds since the session was created
     pub uptime_secs: u64,
+}
+
+/// A live attachment or a detached master window available for reconnection.
+pub enum TerminalCandidateSource {
+    Active(SessionDetail),
+    Detached {
+        master: String,
+        window: core_engine::TmuxWindowInfo,
+        metadata: core_engine::TmuxWindowAtmosMetadata,
+    },
+}
+
+pub struct WorkspaceTerminalCandidate {
+    pub source: TerminalCandidateSource,
+    pub title: Option<super::TerminalTitleUpdate>,
+    pub revision: Option<u64>,
+}
+
+impl SessionDetail {
+    /// Session handles keep their original link. Project its current position
+    /// in the master, where the original index may now refer to a sibling.
+    pub(super) fn refresh_tmux_position(
+        &mut self,
+        windows: &[core_engine::TmuxWindowInfo],
+    ) -> bool {
+        let window = if let Some(id) = &self.tmux_window_id {
+            windows.iter().find(|w| &w.id == id)
+        } else if let Some(name) = &self.terminal_name {
+            let mut matching = windows.iter().filter(|w| &w.name == name);
+            let first = matching.next();
+            if matching.next().is_some() {
+                return false;
+            }
+            first
+        } else {
+            windows
+                .iter()
+                .find(|w| Some(w.index) == self.tmux_window_index)
+        };
+        let Some(window) = window else {
+            return false;
+        };
+        self.tmux_window_id = Some(window.id.clone());
+        self.tmux_window_index = Some(window.index);
+        self.terminal_name = Some(window.name.clone());
+        true
+    }
 }
 
 impl SessionHandle {
@@ -147,6 +199,7 @@ impl SessionHandle {
             terminal_name: self.terminal_name.clone(),
             tmux_session: self.tmux_session.clone(),
             tmux_window_index: self.tmux_window_index,
+            tmux_window_id: self.tmux_window_id.clone(),
             cwd: self.cwd.clone(),
             terminal_kind: self.terminal_kind.clone(),
             side_chat_id: self.side_chat_id.clone(),
@@ -210,12 +263,24 @@ pub enum TerminalResponse {
         session_id: String,
         workspace_id: String,
         snapshot: Option<TmuxPaneSnapshot>,
+        #[serde(default)]
+        program_status: Option<super::TerminalProgramStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_window_id: Option<String>,
     },
     /// Terminal session attached (reconnected)
     TerminalAttached {
         session_id: String,
         workspace_id: String,
         snapshot: Option<TmuxPaneSnapshot>,
+        #[serde(default)]
+        program_status: Option<super::TerminalProgramStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_window_id: Option<String>,
     },
     /// Terminal output data
     TerminalOutput { session_id: String, data: String },
@@ -269,6 +334,7 @@ pub struct AttachSessionParams {
     pub session_id: String,
     pub workspace_id: String,
     pub tmux_window_index: Option<u32>,
+    pub tmux_window_id: Option<String>,
     pub tmux_window_name: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -434,6 +500,8 @@ mod tests {
             workspace_id: "ws-guid".to_string(),
             tmux_session: None,
             tmux_window_index: None,
+            tmux_window_id: None,
+            tmux_pane_id: None,
             client_session: None,
             session_type: SessionType::Simple,
             project_name: Some("Atmos".to_string()),
@@ -447,6 +515,31 @@ mod tests {
             created_at: Instant::now(),
             simple_root_pid,
         }
+    }
+
+    #[test]
+    fn legacy_named_handle_moves_with_its_unique_window_and_rejects_duplicates() {
+        let window = |id: &str, index, name: &str| core_engine::TmuxWindowInfo {
+            id: id.into(),
+            index,
+            name: name.into(),
+            panes: 1,
+            active: false,
+        };
+        let mut session = sample_handle(None).to_detail("legacy");
+        session.tmux_window_index = Some(2);
+        let windows = [window("@7", 2, "sibling"), window("@8", 3, "run-1")];
+        let original = session.clone();
+        assert!(session.refresh_tmux_position(&windows));
+        assert_eq!(session.tmux_window_index, Some(3));
+        assert_eq!(session.tmux_window_id.as_deref(), Some("@8"));
+        let mut ambiguous = original.clone();
+        assert!(
+            !ambiguous.refresh_tmux_position(&[window("@8", 3, "run-1"), window("@7", 2, "run-1")])
+        );
+        assert!(!original
+            .clone()
+            .refresh_tmux_position(&[window("@7", 2, "sibling")]));
     }
 
     #[test]
@@ -488,6 +581,8 @@ mod tests {
             workspace_id: "proj-or-ws".to_string(),
             tmux_session: Some("atmos_main".to_string()),
             tmux_window_index: Some(3),
+            tmux_window_id: Some("@9".to_owned()),
+            tmux_pane_id: Some("%10".to_owned()),
             client_session: Some("atmos_client_x".to_string()),
             session_type: SessionType::Tmux,
             project_name: None,

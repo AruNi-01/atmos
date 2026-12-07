@@ -102,7 +102,7 @@ describe("pickRepresentativeTerminalPaneId", () => {
 });
 
 describe("resolveTerminalCenterTabPresentation", () => {
-  it("uses custom tab title and suppresses agent icon", () => {
+  it("keeps a custom tab title and the selected pane’s detected agent icon", () => {
     const panes = {
       a: pane({
         id: "a",
@@ -121,8 +121,8 @@ describe("resolveTerminalCenterTabPresentation", () => {
       }),
     ).toEqual({
       displayTitle: "My Tab",
-      toolbarAgent: undefined,
-      sourcePaneId: null,
+      toolbarAgent: expect.objectContaining({ id: claudeAgent.id }),
+      sourcePaneId: "a",
       sessionOscTitle: undefined,
     });
   });
@@ -278,6 +278,49 @@ describe("resolveTerminalCenterTabPresentation", () => {
     expect(result.displayTitle).toBe("debugging auth");
     expect(result.displayTitle).not.toContain("Claude Code");
     expect(result.toolbarAgent?.id).toBe("claude");
+  });
+
+  it("keeps the native topic separator on manually launched OpenCode and Kilo", () => {
+    for (const [command, title] of [
+      ["opencode", "OC | Fix tests"],
+      ["kilo", "Kilo CLI | Fix tests"],
+    ] as const) {
+      const current = pane({ id: "a", label: "5", dynamicTitle: command, oscTitle: title });
+      expect(resolvePaneTitleForCenterTab(current).displayTitle).toBe(title);
+      expect(resolvePaneToolbarTitle(current).displayTitle).toBe(title);
+    }
+  });
+
+  it("discards unrelated pipelines even with a persisted agent brand", () => {
+    const current = pane({
+      id: "a",
+      label: "1",
+      agent: claudeAgent,
+      dynamicTitle: "node",
+      oscTitle: "git status | cat",
+    });
+    expect(resolvePaneToolbarTitle(current).displayTitle).not.toContain("git status");
+  });
+
+  it("keeps numeric OSC and custom titles without leaking the attach index", () => {
+    const options = {
+      fallbackTitle: "6",
+      layout: "a",
+      panes: {
+        a: pane({ id: "a", label: "6", tmuxWindowName: "6", dynamicTitle: "node" }),
+      },
+    };
+    expect(resolveTerminalCenterTabPresentation(options).displayTitle).toBe("Terminal");
+    for (const oscTitle of ["6", "topic; phase"]) {
+      const current = { ...options.panes.a, oscTitle };
+      expect(resolvePaneToolbarTitle(current).displayTitle).toBe(oscTitle);
+      expect(
+        resolveTerminalCenterTabPresentation({ ...options, panes: { a: current } }).displayTitle,
+      ).toBe(oscTitle);
+    }
+    expect(
+      resolveTerminalCenterTabPresentation({ ...options, customTitle: "6" }).displayTitle,
+    ).toBe("6");
   });
 
   it("shows the last cwd instead of the tmux window index", () => {
@@ -488,5 +531,127 @@ describe("resolveTerminalCenterTabPresentation", () => {
     });
     expect(result.displayTitle).toBe("My Grok");
     expect(result.toolbarAgent?.label).toBe("My Grok");
+  });
+});
+
+describe("reported pane identity", () => {
+  const panes = {
+    a: pane({
+      id: "a",
+      label: "1",
+      dynamicTitle: "node",
+      agent: codexAgent,
+      oscTitle: "Release checklist",
+    }),
+  };
+  const options = { panes, fallbackTitle: "Terminal" };
+
+  it("resolves exact app IDs, built-in aliases and user-defined executables ahead of stale detection", () => {
+    for (const [app, id] of [
+      ["claude-code", "claude"],
+      ["factory-droid", "droid"],
+      ["kiro-cli", "kiro"],
+      ["pi", "pi"],
+    ]) {
+      expect(
+        resolveTerminalCenterTabPresentation({ ...options, reportedApp: app }).toolbarAgent?.id,
+      ).toBe(id);
+    }
+    const custom = {
+      id: "internal-bot",
+      label: "Internal bot",
+      command: "/usr/local/bin/internal",
+      iconType: "custom" as const,
+    };
+    for (const app of [
+      "internal-bot",
+      "internal",
+      "internal.exe",
+      "INTERNAL.CMD",
+      "internal.bat",
+      "internal.sh",
+    ]) {
+      expect(
+        resolveTerminalCenterTabPresentation({
+          ...options,
+          reportedApp: app,
+          configuredAgents: [custom],
+        }).toolbarAgent?.id,
+      ).toBe(custom.id);
+    }
+  });
+
+  it("uses the reported identity for unconfigured agents and preserves terminal titles", () => {
+    for (const reportedApp of ["mcode", "MCODE.EXE", "mcode.cmd", "mcode.bat", "mcode.sh"]) {
+      const minimax = resolveTerminalCenterTabPresentation({ ...options, reportedApp });
+      expect(minimax.toolbarAgent).toMatchObject({
+        id: "minimax-code",
+        label: "MiniMax Code",
+        command: "",
+        iconType: "built-in",
+      });
+      expect(minimax.displayTitle).toBe("Release checklist");
+    }
+    const named = resolveTerminalCenterTabPresentation({
+      ...options,
+      reportedApp: "goose",
+      customTitle: "Review queue",
+    });
+    expect(named.displayTitle).toBe("Review queue");
+    expect(named.toolbarAgent?.id).toBe("goose");
+    const configured = { id: "mcode", command: "mycmd", label: "My agent", iconType: "custom" };
+    const overridden = resolveTerminalCenterTabPresentation({
+      ...options,
+      reportedApp: "mcode",
+      configuredAgents: [configured],
+    });
+    expect(overridden.toolbarAgent).toMatchObject(configured);
+    for (const app of ["hugo", "agent", "node", "node.exe", "cmd.exe", "cargo"]) {
+      expect(
+        resolveTerminalCenterTabPresentation({ ...options, reportedApp: app }).toolbarAgent,
+      ).toBeUndefined();
+    }
+  });
+
+  it("preserves rename and OSC text, and never brands unknown programs with the previous agent", () => {
+    expect(
+      resolveTerminalCenterTabPresentation({ ...options, reportedApp: "pi" }).displayTitle,
+    ).toBe("Release checklist");
+    expect(
+      resolveTerminalCenterTabPresentation({ ...options, reportedApp: "pi", customTitle: "QA" })
+        .displayTitle,
+    ).toBe("QA");
+    const named = resolveTerminalCenterTabPresentation({
+      ...options,
+      customTitle: "Review queue",
+      reportedApp: "codex",
+    });
+    expect(named.displayTitle).toBe("Review queue");
+    expect(named.toolbarAgent?.id).toBe("codex");
+    expect(
+      resolveTerminalCenterTabPresentation({ ...options, reportedApp: null }).toolbarAgent,
+    ).toBeUndefined();
+    expect(
+      resolveTerminalCenterTabPresentation({
+        ...options,
+        panes: { a: { ...panes.a, dynamicTitle: "claude" } },
+        reportedApp: null,
+      }).toolbarAgent?.id,
+    ).toBe("claude");
+    const unknown = resolveTerminalCenterTabPresentation({
+      ...options,
+      reportedApp: "custom-build-tool",
+    });
+    expect(unknown.toolbarAgent).toBeUndefined();
+    expect(unknown.displayTitle).toContain("Release checklist");
+    expect(resolveTerminalCenterTabPresentation(options).toolbarAgent?.id).toBe("codex");
+  });
+
+  it("uses the session name from Pi's structured OSC title", () => {
+    const result = resolvePaneTitleForCenterTab(
+      { ...panes.a, oscTitle: "π - Release - prep - atmos" },
+      { reportedApp: "pi" },
+    );
+    expect(result.displayTitle).toBe("Release - prep");
   });
 });

@@ -1,6 +1,8 @@
 /** Minimal session shape for idle dismissal matching (avoids heavy store imports in tests). */
 export type IdleDismissableSession = {
   state: string;
+  program_status?: { state?: string } | null;
+  hook_completed?: boolean;
   session_id: string;
   pane_id?: string | null;
   source_pane_id?: string | null;
@@ -50,7 +52,8 @@ export function collectSessionIdsForPane(
   const entries = sessions instanceof Map ? sessions.entries() : sessions;
   const toRemove: string[] = [];
   for (const [id, session] of entries) {
-    if (idleOnly && session.state !== "idle") continue;
+    if (idleOnly && (session.state !== "idle" || session.program_status || session.hook_completed))
+      continue;
     if (sessionBelongsToPane(id, session, paneId, includeSource)) {
       toRemove.push(id);
     }
@@ -113,6 +116,25 @@ export function resolveAgentStateForPaneId(
     if (session.state === "running") hasRunning = true;
   }
   return hasRunning ? "running" : "idle";
+}
+
+/** A completion belongs to its pane even when the harness uses an independent session id. */
+export function hasPaneCompletion(
+  sessions: ReadonlyMap<string, IdleDismissableSession>,
+  paneId: string,
+  source: "hook" | "program",
+): boolean {
+  const id = paneId.trim();
+  if (!id) return false;
+  for (const [key, session] of sessions) {
+    if (
+      session.state === "idle" &&
+      (source === "hook" ? session.hook_completed : session.program_status?.state === "done") &&
+      sessionBelongsToPane(key, session, id, false)
+    )
+      return true;
+  }
+  return false;
 }
 
 /** Aggregate live agent state for one Agent Chat id (`chat:{id}` or surface_id). */

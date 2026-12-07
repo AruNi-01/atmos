@@ -47,6 +47,8 @@ export const AGENT_TOOL = {
   ANTIGRAVITY: "antigravity",
   FACTORY_DROID: "factory-droid",
   KIRO: "kiro",
+  DEVIN: "devin",
+  KILOCODE: "kilocode",
   OPENCODE: "opencode",
   AMPCODE: "ampcode",
   PI: "pi",
@@ -55,7 +57,7 @@ export const AGENT_TOOL = {
   AGENT: "agent",
 } as const;
 
-export type AgentToolType = (typeof AGENT_TOOL)[keyof typeof AGENT_TOOL];
+export type AgentToolType = AgentStatusChangedNotification["tool"];
 
 export const AGENT_TOOL_LABELS: Record<AgentToolType, string> = {
   [AGENT_TOOL.CLAUDE_CODE]: "Claude Code",
@@ -65,6 +67,8 @@ export const AGENT_TOOL_LABELS: Record<AgentToolType, string> = {
   [AGENT_TOOL.ANTIGRAVITY]: "Antigravity",
   [AGENT_TOOL.FACTORY_DROID]: "Factory Droid",
   [AGENT_TOOL.KIRO]: "Kiro",
+  [AGENT_TOOL.DEVIN]: "Devin",
+  [AGENT_TOOL.KILOCODE]: "Kilo Code",
   [AGENT_TOOL.OPENCODE]: "OpenCode",
   [AGENT_TOOL.AMPCODE]: "AMP",
   [AGENT_TOOL.PI]: "Pi",
@@ -81,6 +85,8 @@ export const AGENT_TOOL_ICON_IDS: Record<AgentToolType, string> = {
   [AGENT_TOOL.ANTIGRAVITY]: "antigravity",
   [AGENT_TOOL.FACTORY_DROID]: "factory-droid",
   [AGENT_TOOL.KIRO]: "kiro",
+  [AGENT_TOOL.DEVIN]: "devin",
+  [AGENT_TOOL.KILOCODE]: "kilocode",
   [AGENT_TOOL.OPENCODE]: "opencode",
   [AGENT_TOOL.AMPCODE]: "amp",
   [AGENT_TOOL.PI]: "pi",
@@ -90,9 +96,11 @@ export const AGENT_TOOL_ICON_IDS: Record<AgentToolType, string> = {
 };
 
 export interface AgentStatusRecord {
+  hook_completed?: boolean;
   session_id: string;
   tool: AgentToolType;
   state: AgentOccupancy;
+  program_status?: AgentStatusChangedNotification["program_status"];
   timestamp: string;
   project_path?: string | null;
   /** effectiveContextId: workspace GUID or project GUID */
@@ -184,6 +192,8 @@ export const useAgentStatusStore = create<AgentStatusStore>((set, get) => ({
             session_id: update.session_id,
             tool: update.tool,
             state: update.state,
+            program_status: update.program_status,
+            hook_completed: update.hook_completed,
             timestamp: update.timestamp,
             project_path: update.project_path,
             context_id: update.context_id,
@@ -211,7 +221,10 @@ export const useAgentStatusStore = create<AgentStatusStore>((set, get) => ({
         if (!session_ids?.length) return;
         set((state) => {
           const sessions = new Map(state.sessions);
-          for (const id of session_ids) sessions.delete(id);
+          for (const id of session_ids) {
+            if (hydrateInFlight) clearedDuringHydrate.add(id);
+            sessions.delete(id);
+          }
           return { sessions };
         });
         // Do NOT clear sticky attention here. Idle session sweeps must not drop
@@ -400,7 +413,7 @@ export const useAgentStatusStore = create<AgentStatusStore>((set, get) => ({
 
     set((state) => {
       const session = state.sessions.get(sessionId);
-      if (!session || session.state === AGENT_STATE.IDLE) return state;
+      if (!session || session.program_status || session.state === AGENT_STATE.IDLE) return state;
       previous = session;
       optimistic = { ...session, state: AGENT_STATE.IDLE };
       const sessions = new Map(state.sessions);
@@ -493,7 +506,7 @@ export const useAgentStatusStore = create<AgentStatusStore>((set, get) => ({
       set((state) => {
         const sessions = new Map(state.sessions);
         for (const [id, s] of sessions) {
-          if (s.state === AGENT_STATE.IDLE) {
+          if (!s.program_status && !s.hook_completed && s.state === AGENT_STATE.IDLE) {
             sessions.delete(id);
           }
         }
@@ -507,9 +520,11 @@ export const useAgentStatusStore = create<AgentStatusStore>((set, get) => ({
 
 let hydrateGeneration = 0;
 let hydrateInFlight = false;
+const clearedDuringHydrate = new Set<string>();
 const ackedDuringHydrate = new Set<string>();
 
 function beginHydrateWindow(): number {
+  clearedDuringHydrate.clear();
   ackedDuringHydrate.clear();
   hydrateInFlight = true;
   return ++hydrateGeneration;
@@ -518,6 +533,7 @@ function beginHydrateWindow(): number {
 function invalidateHydrateWindow() {
   hydrateGeneration += 1;
   hydrateInFlight = false;
+  clearedDuringHydrate.clear();
   ackedDuringHydrate.clear();
 }
 
@@ -599,7 +615,7 @@ async function hydrateHookSnapshots(
   set((state) => {
     const sessions = new Map(state.sessions);
     for (const s of initialSessions) {
-      if (!sessions.has(s.session_id)) {
+      if (!sessions.has(s.session_id) && !clearedDuringHydrate.has(s.session_id)) {
         sessions.set(s.session_id, s);
       }
     }

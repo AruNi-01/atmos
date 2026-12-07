@@ -65,6 +65,7 @@ export function footerAgentStatusBadgeClass(bucket: FooterAgentOverviewBucket): 
 export function footerBucketForAgentState(input: {
   agentState: AgentOccupancy | string | null | undefined;
   attentionReason?: AttentionReason | null;
+  programStatus?: AgentStatusRecord["program_status"];
 }): FooterAgentOverviewBucket | null {
   const agentState = input.agentState;
   if (agentState !== "idle" && agentState !== "running" && agentState !== "permission_request") {
@@ -73,6 +74,7 @@ export function footerBucketForAgentState(input: {
   const key = resolveWorkspaceAgentGroupKey({
     agentState,
     attentionReason: input.attentionReason ?? null,
+    programStatus: input.programStatus,
   });
   return key === "done" ? "idle" : key;
 }
@@ -151,6 +153,7 @@ function bucketForSession(
     resolveWorkspaceAgentGroupKey({
       agentState: session.state,
       attentionReason: latch?.reason ?? null,
+      programStatus: session.program_status,
     }),
   );
 }

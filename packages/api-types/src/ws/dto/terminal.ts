@@ -1,3 +1,9 @@
+export type TerminalProgramStatus = {
+  app?: string | null;
+  state: "idle" | "working" | "blocked" | "done" | "error";
+  kind?: "permission" | "question" | "auth" | null;
+};
+
 export type TerminalWorkspaceCandidatesRequest = {
   workspace_id: string;
   project_name?: string | null;
@@ -5,6 +11,8 @@ export type TerminalWorkspaceCandidatesRequest = {
 };
 
 export type TerminalWorkspaceCandidate = {
+  /** Host ordering of this pane's title and program state across lists and notifications. */
+  revision?: number;
   id: string;
   workspace_id: string;
   label: string;
@@ -12,6 +20,8 @@ export type TerminalWorkspaceCandidate = {
   tmux_session?: string | null;
   tmux_window_name?: string | null;
   tmux_window_index?: number | null;
+  /** Physical tmux window on this host, stable across reindex and client reconnect. */
+  tmux_window_id?: string | null;
   session_type?: string | null;
   project_name?: string | null;
   workspace_name?: string | null;
@@ -25,6 +35,7 @@ export type TerminalWorkspaceCandidate = {
   session_title?: string | null;
   dynamic_title?: string | null;
   osc_title?: string | null;
+  program_status?: TerminalProgramStatus | null;
 };
 
 export type TerminalWorkspaceCandidatesResponse = {

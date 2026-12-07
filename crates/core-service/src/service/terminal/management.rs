@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use core_engine::{TmuxPaneCapturePage, TmuxPaneSnapshot, TmuxWindowAtmosMetadata};
@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Result, ServiceError};
 
+use super::mouse_mode_watch::WindowTarget;
 use super::runtime::apply_utf8_env_to_tmux_command;
 use super::text_capture::{
     count_lines, process_captured_pane_text, TranscriptBudget, DEFAULT_CAPTURE_APPROX_LINES,
@@ -16,8 +17,9 @@ use super::text_capture::{
 };
 use super::{
     CapturePanePlainTextParams, CaptureSideContextParams, CapturedPanePlainText,
-    CapturedSideContext, SessionCommand, SessionDetail, SessionHandle, TerminalResourceRoot,
-    TerminalService, TerminalSideChatRecord, TerminalSideChatStatus, UpsertTerminalSideChatParams,
+    CapturedSideContext, SessionCommand, SessionDetail, SessionHandle, TerminalCandidateSource,
+    TerminalResourceRoot, TerminalService, TerminalSideChatRecord, TerminalSideChatStatus,
+    UpsertTerminalSideChatParams, WorkspaceTerminalCandidate,
 };
 
 impl TerminalService {
@@ -546,26 +548,11 @@ impl TerminalService {
                 socket_path: Some(PathBuf::from(&sock)),
             });
 
-            let watch_target = match (handle.tmux_session.clone(), handle.tmux_window_index) {
-                (Some(ts), Some(twi)) => Some((
-                    ts,
-                    twi,
-                    super::TitleIdentity {
-                        workspace_id: handle.workspace_id.clone(),
-                        tmux_window_name: handle.terminal_name.clone().unwrap_or_default(),
-                        tmux_window_index: Some(twi),
-                        session_id: session_id.to_string(),
-                    },
-                )),
-                _ => None,
-            };
             drop(sessions);
-
-            // APP-054: if no other browser client remains on this window, keep
-            // observing DEC mouse modes and title OSC so reattach stays accurate.
-            if let Some((ts, twi, identity)) = watch_target {
-                self.ensure_mouse_mode_watch_if_unattached(&ts, twi, identity)
-                    .await;
+            if handle.tmux_session.is_none() {
+                if let Some(name) = &handle.terminal_name {
+                    self.titles.forget(&handle.workspace_id, name);
+                }
             }
 
             info!(
@@ -598,46 +585,44 @@ impl TerminalService {
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-            // Step 2: Kill the tmux window in the master session.
-            if let (Some(ts), Some(twi)) = (&handle.tmux_session, handle.tmux_window_index) {
-                self.stop_mouse_mode_watch_for_window(ts, twi);
-                if handle.terminal_kind != super::TerminalKind::SideChat {
-                    let source_name = handle.terminal_name.clone().or_else(|| {
-                        self.tmux_engine.list_windows(ts).ok().and_then(|windows| {
-                            windows
-                                .into_iter()
-                                .find(|window| window.index == twi)
-                                .map(|window| window.name)
-                        })
-                    });
-                    if let Some(source_name) = source_name {
-                        if let Err(error) = self
-                            .cleanup_side_chats_for_source(&handle.workspace_id, &source_name)
-                            .await
-                        {
-                            warn!(
-                                "Failed to cleanup child side chats for source {}: {}",
-                                source_name, error
-                            );
+            // Kill only the physical window this client linked at attach time.
+            if let (Some(ts), Some(id)) = (&handle.tmux_session, &handle.tmux_window_id) {
+                let mut destroyed_name = None;
+                if let Err(e) = self.mouse_mode_watches.kill_window(
+                    &self.tmux_engine,
+                    ts,
+                    WindowTarget::Attached {
+                        id,
+                        name: terminal_name.as_deref(),
+                    },
+                    |name| {
+                        if self.titles.has_observed_window(&workspace_id, name) {
+                            return;
                         }
-                    }
-                }
-
-                if let Err(e) = self.tmux_engine.kill_window(ts, twi) {
+                        self.clear_agent_hooks_for_pane(&workspace_id, name);
+                        destroyed_name = Some(name.to_owned());
+                    },
+                ) {
                     warn!("Failed to kill tmux window: {}", e);
                 }
+                if let Some(source) =
+                    destroyed_name.filter(|_| handle.terminal_kind != super::TerminalKind::SideChat)
+                {
+                    if let Err(error) = self
+                        .cleanup_side_chats_for_source(&workspace_id, &source)
+                        .await
+                    {
+                        warn!("Failed to cleanup child side chats for source {source}: {error}");
+                    }
+                }
+            } else if let Some(name) = terminal_name.as_deref() {
+                self.clear_agent_hooks_for_pane(&workspace_id, name);
             }
 
             // Step 3: Best-effort cleanup if the control-mode thread has not
             // already removed the grouped session.
             if let Some(client_session) = &handle.client_session {
                 let _ = self.tmux_engine.kill_session(client_session);
-            }
-
-            // Drop agent-hook rows keyed by the stable ATMOS_PANE_ID so UI
-            // indicators cannot stay "running" after the pane is gone.
-            if let Some(name) = terminal_name.as_deref() {
-                self.clear_agent_hooks_for_pane(&workspace_id, name);
             }
 
             info!(
@@ -686,12 +671,7 @@ impl TerminalService {
 
     /// Kill the "Generate Project Wiki" tmux window in the given session.
     pub fn kill_project_wiki_window(&self, session_name: &str) -> Result<()> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, "Generate Project Wiki")?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-        }
+        self.kill_window_by_name(session_name, "Generate Project Wiki")?;
         Ok(())
     }
 
@@ -724,14 +704,12 @@ impl TerminalService {
 
     /// Kill a tmux window by its user-visible window name in the given session.
     pub fn kill_window_by_name(&self, session_name: &str, tmux_window_name: &str) -> Result<bool> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, tmux_window_name)?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.mouse_mode_watches.kill_window(
+            &self.tmux_engine,
+            session_name,
+            WindowTarget::Name(tmux_window_name),
+            |_| {},
+        )
     }
 
     /// Kill a tmux window and clear matching agent-hook sessions for the stable pane id.
@@ -741,11 +719,16 @@ impl TerminalService {
         session_name: &str,
         tmux_window_name: &str,
     ) -> Result<bool> {
-        let killed = self.kill_window_by_name(session_name, tmux_window_name)?;
-        if killed {
-            self.clear_agent_hooks_for_pane(workspace_id, tmux_window_name);
-        }
-        Ok(killed)
+        self.mouse_mode_watches.kill_window(
+            &self.tmux_engine,
+            session_name,
+            WindowTarget::Name(tmux_window_name),
+            |name| {
+                if !self.titles.has_observed_window(workspace_id, name) {
+                    self.clear_agent_hooks_for_pane(workspace_id, name);
+                }
+            },
+        )
     }
 
     /// Check if a "Code Review" tmux window exists in the given session.
@@ -758,12 +741,7 @@ impl TerminalService {
 
     /// Kill the "Code Review" tmux window in the given session.
     pub fn kill_code_review_window(&self, session_name: &str) -> Result<()> {
-        if let Some(index) = self
-            .tmux_engine
-            .find_window_index_by_name(session_name, "Code Review")?
-        {
-            self.tmux_engine.kill_window(session_name, index)?;
-        }
+        self.kill_window_by_name(session_name, "Code Review")?;
         Ok(())
     }
 
@@ -779,6 +757,103 @@ impl TerminalService {
             .iter()
             .map(|(id, handle)| handle.to_detail(id))
             .collect()
+    }
+
+    /// Return every active connection and one detached candidate per physical
+    /// window. A failed inventory leaves an active handle at its known position.
+    pub async fn workspace_candidates(&self, workspace: &str) -> Vec<WorkspaceTerminalCandidate> {
+        let masters = self.workspace_tmux_masters(workspace).await;
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, handle)| handle.workspace_id == workspace)
+            .map(|(id, handle)| handle.to_detail(id))
+            .collect();
+        let mut inventory = HashMap::new();
+        for master in &masters {
+            match self.tmux_engine.list_windows(master) {
+                Ok(mut windows) => {
+                    windows.sort_by_key(|window| window.index);
+                    inventory.insert(master.clone(), windows);
+                }
+                Err(error) => debug!(%master, %error, "tmux candidate inventory unavailable"),
+            }
+        }
+        let verified = self.verify_title_generation();
+        let snapshot = |name: &str, index: Option<u32>, id: Option<&str>| {
+            if !verified && id.is_some() {
+                return (None, None);
+            }
+            let (row, revision) = self.terminal_title_snapshot(workspace, name, index, id);
+            if !verified && row.as_ref().is_some_and(|r| r.tmux_window_id.is_some()) {
+                return (None, None);
+            }
+            (row, Some(revision))
+        };
+        let mut candidates = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_slots = HashSet::new();
+        for mut session in sessions {
+            if let Some(windows) = session
+                .tmux_session
+                .as_ref()
+                .and_then(|master| inventory.get(master))
+            {
+                if !session.refresh_tmux_position(windows) {
+                    continue;
+                }
+            }
+            if let Some(id) = &session.tmux_window_id {
+                seen_ids.insert(id.clone());
+            }
+            if let Some((master, index)) =
+                session.tmux_session.as_ref().zip(session.tmux_window_index)
+            {
+                seen_slots.insert((master.clone(), index));
+            }
+            let (title, revision) = session
+                .terminal_name
+                .as_deref()
+                .map_or((None, None), |name| {
+                    snapshot(
+                        name,
+                        session.tmux_window_index,
+                        session.tmux_window_id.as_deref(),
+                    )
+                });
+            candidates.push(WorkspaceTerminalCandidate {
+                source: TerminalCandidateSource::Active(session),
+                title,
+                revision,
+            });
+        }
+        for master in masters {
+            for window in inventory.remove(&master).into_iter().flatten() {
+                if seen_slots.contains(&(master.clone(), window.index))
+                    || !seen_ids.insert(window.id.clone())
+                {
+                    continue;
+                }
+                let metadata = self
+                    .tmux_engine
+                    .get_window_atmos_metadata(&master, window.index)
+                    .unwrap_or_default();
+                let (title, revision) =
+                    snapshot(&window.name, Some(window.index), Some(&window.id));
+                candidates.push(WorkspaceTerminalCandidate {
+                    source: TerminalCandidateSource::Detached {
+                        master: master.clone(),
+                        window,
+                        metadata,
+                    },
+                    title,
+                    revision,
+                });
+            }
+        }
+        candidates
     }
 
     /// Clone-only resource roots. PIDs stay inside this projection.
@@ -1175,6 +1250,36 @@ mod tests {
         TerminalService::new_with_db(Arc::new(db))
     }
 
+    #[tokio::test]
+    async fn workspace_master_names_use_repository_identity_and_legacy_guid() {
+        let service = setup_service().await;
+        let db = service.db.as_deref().unwrap();
+        let project = infra::db::repo::ProjectRepo::new(db)
+            .create("Paperwork".into(), "/tmp/paperwork".into(), 0, None, None)
+            .await
+            .unwrap();
+        let canonical = service
+            .tmux_engine
+            .get_session_name_from_names("Paperwork", "Main");
+        let legacy = service.tmux_engine.get_session_name(&project.guid);
+        let display_names = Some(("Display only", "Other label"));
+        assert_eq!(
+            service
+                .workspace_master_names(&project.guid, display_names)
+                .await,
+            vec![canonical.clone(), legacy.clone()]
+        );
+        assert_eq!(
+            service
+                .workspace_master_names("unregistered", display_names)
+                .await,
+            vec![service.tmux_engine.get_session_name("unregistered")]
+        );
+        let mut known = vec![canonical, legacy];
+        known.sort();
+        assert_eq!(service.workspace_tmux_masters(&project.guid).await, known);
+    }
+
     fn side_chat_params(
         workspace_id: String,
         side_chat_id: &str,
@@ -1193,6 +1298,146 @@ mod tests {
             agent_ref_json: None,
             color_hex: "#06b6d4".to_string(),
             status,
+        }
+    }
+
+    #[tokio::test]
+    async fn externally_closed_window_cleans_only_an_unclaimed_logical_pane() {
+        use crate::service::agent_status::{
+            AgentOccupancy, AgentStatusContext, AgentStatusService, AgentToolType,
+            OccupancyUpdateKind,
+        };
+        use crate::service::terminal::{MouseModeWatchRegistry, TerminalKind, TitleHub};
+        use core_engine::TmuxEngine;
+        if !TmuxEngine::check_installed() {
+            return;
+        }
+        for replacement in [None, Some("unrelated"), Some("main")] {
+            let dir = tempfile::Builder::new()
+                .prefix("atms")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let tmux = Arc::new(TmuxEngine::with_socket_dir(dir.path().to_owned()));
+            let mut service = setup_service().await;
+            service.tmux_engine = Arc::clone(&tmux);
+            service.titles = TitleHub::start(dir.path().join("titles.json"));
+            service.mouse_mode_watches =
+                Arc::new(MouseModeWatchRegistry::new(service.titles.clone()));
+            let status = Arc::new(AgentStatusService::new());
+            service.set_agent_status_service(status.clone());
+            tmux.run_tmux_pub(&[
+                "new-session",
+                "-d",
+                "-s",
+                "observed",
+                "-n",
+                "keep",
+                "sleep",
+                "20",
+            ])
+            .unwrap();
+            let id = tmux
+                .run_tmux_pub(&[
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{window_id}",
+                    "-t",
+                    "observed:3",
+                    "-n",
+                    "main",
+                    "sleep",
+                    "20",
+                ])
+                .unwrap();
+            let (_output, _) = service
+                .attach_to_tmux_window(
+                    "client-id".into(),
+                    "ws".into(),
+                    "observed".into(),
+                    3,
+                    None,
+                    80,
+                    24,
+                    true,
+                    None,
+                    None,
+                    Some("main".into()),
+                    None,
+                    TerminalKind::Standard,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            service
+                .upsert_side_chat_record(side_chat_params(
+                    "ws".into(),
+                    "side-owned",
+                    TerminalSideChatStatus::Open,
+                ))
+                .await
+                .unwrap();
+            status.update_state(
+                "ws:main",
+                AgentToolType::Cursor,
+                AgentOccupancy::Running,
+                None,
+                &AgentStatusContext {
+                    pane_id: Some("ws:main".into()),
+                    ..Default::default()
+                },
+                OccupancyUpdateKind::NewTurn,
+            );
+            if replacement.is_none() {
+                tmux.run_tmux_pub(&["kill-window", "-t", "=observed:keep"])
+                    .unwrap();
+            }
+            tmux.run_tmux_pub(&["kill-window", "-t", &id]).unwrap();
+            if let Some(name) = replacement {
+                tmux.run_tmux_pub(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "observed:3",
+                    "-n",
+                    name,
+                    "sleep",
+                    "20",
+                ])
+                .unwrap();
+            }
+            service.destroy_session("client-id").await.unwrap();
+            let name_reused = replacement == Some("main");
+            assert_eq!(!status.get_all_sessions().is_empty(), name_reused);
+            let record = service
+                .side_chat_repo()
+                .unwrap()
+                .get_active_by_side_chat_id("side-owned")
+                .await
+                .unwrap();
+            assert_eq!(record.is_some(), name_reused);
+            if let Some(name) = replacement {
+                assert_eq!(
+                    tmux.run_tmux_pub(&[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        "=observed:3",
+                        "#{window_name}"
+                    ])
+                    .unwrap(),
+                    name
+                );
+            } else {
+                assert!(tmux
+                    .run_tmux_pub(&["list-windows", "-a"])
+                    .unwrap()
+                    .is_empty());
+            }
+            tmux.run_tmux_pub(&["kill-server"]).unwrap();
         }
     }
 

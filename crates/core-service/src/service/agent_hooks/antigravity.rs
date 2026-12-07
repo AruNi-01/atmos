@@ -15,7 +15,6 @@ pub(super) fn with_inferred_event_name(payload: &Value) -> Value {
     if let Some(obj) = next.as_object_mut() {
         if obj
             .get("hook_event_name")
-            .or_else(|| obj.get("hookEventName"))
             .and_then(|v| v.as_str())
             .is_none_or(|s| s.is_empty())
         {
@@ -25,7 +24,7 @@ pub(super) fn with_inferred_event_name(payload: &Value) -> Value {
     next
 }
 
-fn antigravity_event_name(payload: &Value) -> String {
+pub(super) fn antigravity_event_name(payload: &Value) -> String {
     if let Some(name) = payload
         .get("hook_event_name")
         .or_else(|| payload.get("hookEventName"))
@@ -121,7 +120,7 @@ pub(super) fn handle_event(
                 );
             }
         }
-        "Notification" => {
+        "Notification" if super::to_event::reports_native_permission(payload) => {
             service.update_state(
                 &session_id,
                 AgentToolType::Antigravity,
@@ -170,6 +169,7 @@ mod tests {
         let service = AgentStatusService::new();
         let payload = serde_json::json!({
             "hook_event_name": "Notification",
+            "notification_type": "ToolPermission",
             "session_id": "ag-session",
             "cwd": "/tmp/project",
         });

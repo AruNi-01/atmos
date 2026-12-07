@@ -1,6 +1,12 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useSyncExternalStore } from "react";
+import { hostIdFromCenterKey } from "@/app-shell/center-space/center-space";
+import {
+  readCachedTerminalTitles,
+  resolveCachedPaneTitles,
+  subscribeToCachedTerminalTitles,
+} from "../lib/terminal-dynamic-title-cache";
 import { useShallow } from "zustand/react/shallow";
 import {
   FIXED_TERMINAL_TAB_VALUE,
@@ -8,21 +14,28 @@ import {
 } from "@/features/terminal/store/use-terminal-store";
 import {
   getScopeKey,
+  namespacedTmuxWindowName,
+  stableAgentPaneId,
   getTerminalWorkspaceScopeKey,
   getWorkspaceTerminalTabs,
 } from "@/features/terminal/store/terminal-store-helpers";
 import {
   resolveTerminalCenterTabPresentation,
+  pickRepresentativeTerminalPaneId,
   type TerminalCenterTabPresentation,
 } from "@/features/terminal/lib/terminal-center-tab-presentation";
 import type { TerminalPaneAgent, TerminalPaneProps } from "@/features/terminal/types/index";
+import { useTerminalProgramStatuses } from "../store/terminal-program-status-store";
+import { useCodeAgentCustomQuery } from "@/features/settings/hooks/use-settings-bootstrap-query";
+import { BUILTIN_TERMINAL_TITLE_AGENTS } from "../lib/builtin-terminal-title-agents";
 import { useContestedCliOwners } from "./use-contested-cli-owners";
 
+const EMPTY_AGENTS: TerminalPaneAgent[] = [];
 const EMPTY_PANES: Record<string, TerminalPaneProps> = {};
 
 /**
  * Live center-stage terminal tab title + agent icon, driven by the representative pane.
- * Custom tab titles short-circuit to the user override (terminal icon kept).
+ * Custom titles replace the text while retaining the selected pane’s icon.
  *
  * OSC titles are **stabilized** for the center tab: Grok-style realtime prefixes
  * (spinner / activity) are stripped to the fixed session name, and once a session
@@ -46,7 +59,7 @@ export function useTerminalCenterTabPresentation(options: {
     tabId,
     fallbackTitle,
     customTitle: customTitleProp,
-    configuredAgents = [],
+    configuredAgents = EMPTY_AGENTS,
   } = options;
   const contestedOwners = useContestedCliOwners();
   const terminalTabId = tabId || FIXED_TERMINAL_TAB_VALUE;
@@ -58,6 +71,7 @@ export function useTerminalCenterTabPresentation(options: {
       if (!contextId) {
         return {
           panes: EMPTY_PANES,
+          hasLivePanes: false,
           layout: null as null,
           lastActivePaneId: null as string | null,
           maximizedPaneId: null as string | null,
@@ -82,14 +96,54 @@ export function useTerminalCenterTabPresentation(options: {
         panes: hasLivePanes
           ? livePanes!
           : ((persistedTab?.panes as Record<string, TerminalPaneProps> | undefined) ?? EMPTY_PANES),
+        hasLivePanes,
         layout: s.workspaceLayouts[scopeKey] ?? persistedTab?.layout ?? null,
-        lastActivePaneId: s.workspaceActivePaneIds?.[scopeKey] ?? null,
+        lastActivePaneId: s.workspaceActivePaneIds[scopeKey] ?? persistedTab?.activePaneId ?? null,
         maximizedPaneId:
           s.workspaceMaximizedIds?.[scopeKey] ?? persistedTab?.maximizedTerminalId ?? null,
         storeCustomTitle: tab?.customTitle ?? persistedTab?.customTitle,
         storeFallbackTitle: tab?.title ?? persistedTab?.title ?? fallbackTitle,
       };
     }),
+  );
+
+  const representativeId = pickRepresentativeTerminalPaneId(live);
+  const pane = representativeId ? live.panes[representativeId] : undefined;
+  const windowName = pane && namespacedTmuxWindowName(contextId, pane.tmuxWindowName || pane.label);
+  const hostId = hostIdFromCenterKey(contextId);
+  const cached = useSyncExternalStore(
+    subscribeToCachedTerminalTitles,
+    () => (live.hasLivePanes ? undefined : readCachedTerminalTitles(hostId, windowName)),
+    () => undefined,
+  );
+  const scopedCache = useSyncExternalStore(
+    subscribeToCachedTerminalTitles,
+    () =>
+      !live.hasLivePanes && contextId !== hostId
+        ? readCachedTerminalTitles(contextId, windowName)
+        : undefined,
+    () => undefined,
+  );
+  const program = useTerminalProgramStatuses((statuses) =>
+    windowName ? statuses.get(stableAgentPaneId(contextId, windowName)) : undefined,
+  );
+  const reportedApp = program ? (program.app ?? null) : undefined;
+  const custom = useCodeAgentCustomQuery({
+    enabled: Boolean(windowName) && !configuredAgents.length,
+  });
+  const agents = useMemo(
+    () =>
+      configuredAgents.length || !custom.data?.agents
+        ? configuredAgents
+        : custom.data.agents.map((agent) => ({
+            id: agent.id,
+            label: agent.label,
+            command: agent.cmd,
+            iconType: BUILTIN_TERMINAL_TITLE_AGENTS.some((item) => item.id === agent.id)
+              ? ("built-in" as const)
+              : ("custom" as const),
+          })),
+    [configuredAgents, custom.data?.agents],
   );
 
   const customTitle = customTitleProp !== undefined ? customTitleProp : live.storeCustomTitle;
@@ -99,11 +153,21 @@ export function useTerminalCenterTabPresentation(options: {
     const presentation = resolveTerminalCenterTabPresentation({
       fallbackTitle: resolvedFallback,
       customTitle,
-      panes: live.panes,
+      panes:
+        !live.hasLivePanes && (cached || scopedCache) && representativeId
+          ? {
+              ...live.panes,
+              [representativeId]: {
+                ...live.panes[representativeId]!,
+                ...resolveCachedPaneTitles(cached, scopedCache, live.panes[representativeId]),
+              },
+            }
+          : live.panes,
       layout: live.layout,
       lastActivePaneId: live.lastActivePaneId,
       maximizedPaneId: live.maximizedPaneId,
-      configuredAgents,
+      configuredAgents: agents,
+      reportedApp,
       contestedOwners,
       previousSessionOscByPaneId: stickySessionOscByPaneRef.current,
     });
@@ -125,10 +189,15 @@ export function useTerminalCenterTabPresentation(options: {
     resolvedFallback,
     customTitle,
     live.panes,
+    live.hasLivePanes,
+    representativeId,
+    cached,
+    scopedCache,
     live.layout,
     live.lastActivePaneId,
     live.maximizedPaneId,
-    configuredAgents,
+    agents,
+    reportedApp,
     contestedOwners,
   ]);
 }

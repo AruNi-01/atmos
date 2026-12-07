@@ -1,4 +1,5 @@
 "use client";
+import { reportedAgentLabel } from "@atmos/shared/terminal";
 
 import { useMemo, useState, type ReactNode } from "react";
 import { useLocale, useTranslations } from "next-intl";
@@ -257,11 +258,21 @@ function sessionAgentIcon(tool: SidebarSessionRow["tool"]): {
   };
 }
 
-function SessionAgentStatusMark({ sessionId }: { sessionId: string }) {
+function SessionAgentStatusMark({ row }: { row: SidebarSessionRow }) {
+  const { sessionId } = row;
   const sessions = useAgentStatusStore((state) => state.sessions);
   const panes = useAgentAttentionStore((state) => state.panes);
   const attentionFilterMode = useAgentAttentionStore(selectAttentionFilterMode);
+  const hydrated = useAgentStatusStore((state) => state.statusHydrated);
   const view = sessionAgentStatusView(sessionId, sessions, panes, attentionFilterMode);
+  if (
+    !hydrated &&
+    view.kind === "none" &&
+    row.programStatus &&
+    (row.groupKey !== "permission" || row.programStatus.kind === "permission")
+  ) {
+    return <AgentStatusMarkView view={{ kind: "program", status: row.programStatus }} />;
+  }
   return <AgentStatusMarkView view={view} />;
 }
 
@@ -287,7 +298,15 @@ function SessionSidebarRow({
   const chromeT = useTranslations("AppShell.chrome");
   const deleteT = useTranslations("agentSessions.bulk");
   const router = useAppRouter();
-  const agent = sessionAgentIcon(row.tool);
+  const agent = row.reportedProvider
+    ? {
+        registryId: row.reportedProvider,
+        name:
+          reportedAgentLabel(row.reportedProvider) ??
+          row.programStatus?.app ??
+          row.reportedProvider,
+      }
+    : sessionAgentIcon(row.tool);
   const chatId = sidebarChatId(row);
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -366,7 +385,7 @@ function SessionSidebarRow({
           <span className="min-w-0 truncate text-[13px] font-medium text-sidebar-foreground">
             {row.title}
           </span>
-          <SessionAgentStatusMark sessionId={row.sessionId} />
+          <SessionAgentStatusMark row={row} />
         </span>
         <span
           className={cn(

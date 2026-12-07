@@ -9,6 +9,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
 import { ImageAddon } from "@xterm/addon-image";
 import { useTheme } from "next-themes";
+import { useTranslations } from "next-intl";
 
 import "@xterm/xterm/css/xterm.css";
 import "./terminal-grid.css";
@@ -232,6 +233,7 @@ const Terminal = ({
   connectWhileHidden = false,
   ref,
 }: TerminalProps & { ref?: React.Ref<TerminalRef>; onInputWhileReadOnly?: () => void }) => {
+  const t = useTranslations("Terminal.chrome.status");
   const cursorStyle = useTerminalAppearanceSettingsStore((state) => state.cursorStyle);
   const cursorBlink = useTerminalAppearanceSettingsStore((state) => state.cursorBlink);
   const loadTerminalAppearanceSettings = useTerminalAppearanceSettingsStore(
@@ -634,7 +636,7 @@ const Terminal = ({
   const recoverMissingWindowRef = useRef<(() => void) | null>(null);
 
   const handleError = useCallback(
-    (error: string) => {
+    (error = t("restoreFailed")) => {
       onSessionError?.(sessionId, error);
 
       // Session exists but this stored window name is gone (layout saved
@@ -662,7 +664,7 @@ const Terminal = ({
       setStatus("error");
       resetInputReady();
     },
-    [isNewPane, noTmux, onSessionError, resetInputReady, sessionId],
+    [isNewPane, noTmux, onSessionError, resetInputReady, sessionId, t],
   );
 
   const handleAttached = useCallback(
@@ -736,6 +738,7 @@ const Terminal = ({
     disconnect,
   } = useTerminalWebSocket({
     url: wsUrl,
+    programWindowName: noTmux ? undefined : tmuxWindowName || terminalName,
     sessionId,
     workspaceId,
     onOutput: handleOutput,
@@ -748,7 +751,7 @@ const Terminal = ({
   const handleRetryAttach = useCallback(() => {
     setAttachError(null);
     setStatus("connecting");
-    disconnect();
+    disconnect(true);
     // Fresh connect after a failed attach; backend already retried a few times.
     connect();
   }, [connect, disconnect]);
@@ -1253,9 +1256,7 @@ const Terminal = ({
       });
       // Explicit handlers: return false so xterm default title handling still runs.
       osc0HandlerDisposable = terminal.parser.registerOscHandler(0, (data) => {
-        // OSC 0 is "icon name ; window title" or just title
-        const title = data.includes(";") ? data.slice(data.indexOf(";") + 1) : data;
-        emitOscTitle(title);
+        emitOscTitle(data);
         return false;
       });
       osc2HandlerDisposable = terminal.parser.registerOscHandler(2, (data) => {

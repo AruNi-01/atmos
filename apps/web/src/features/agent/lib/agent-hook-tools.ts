@@ -9,6 +9,8 @@ export const AGENT_HOOK_TOOL_KEYS = [
   "factory_droid",
   "kiro",
   "opencode",
+  "devin",
+  "kilocode",
   "ampcode",
   "pi",
   "hermes",
@@ -27,7 +29,8 @@ export type AgentHookInstallSummary = {
 export function summarizeAgentHookInstall(
   report: AgentHookInstallReport | null,
 ): AgentHookInstallSummary {
-  const total = AGENT_HOOK_TOOL_KEYS.length;
+  const keys = report ? AGENT_HOOK_TOOL_KEYS.filter((key) => report[key]) : AGENT_HOOK_TOOL_KEYS;
+  const total = keys.length;
   if (!report) {
     return {
       total,
@@ -36,7 +39,7 @@ export function summarizeAgentHookInstall(
       allInstalled: false,
     };
   }
-  const missingKeys = AGENT_HOOK_TOOL_KEYS.filter((key) => !report[key].installed);
+  const missingKeys = keys.filter((key) => !report[key]?.installed);
   return {
     total,
     installedCount: total - missingKeys.length,

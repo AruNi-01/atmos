@@ -3,10 +3,12 @@ mod antigravity;
 mod claude_code;
 mod codex;
 mod cursor;
+mod devin;
 mod factory_droid;
 mod gemini;
 mod grok_build;
 mod hermes;
+mod kilo;
 mod kiro;
 mod opencode;
 mod pi;
@@ -20,6 +22,9 @@ use tracing::info;
 
 use crate::error::{EngineError, Result};
 
+// v12: Native Cursor and Hermes lifecycle hooks and pane-scoped Kilo completion.
+// v11: Separate Devin compatibility hooks from Claude and install Kilo native plugin.
+// v10: Forward OpenCode permission replies and Gemini tool approval events.
 // v9: Preserve lifecycle session payloads and explicit event headers.
 // v8: OpenCode plugin waits for a panel decision and replies on OpenCode's own API.
 // v7: Gemini and Antigravity tool gates wait for a decision. Permission holds last 10 minutes.
@@ -30,7 +35,7 @@ use crate::error::{EngineError, Result};
 // agent_id traffic can defer lead TerminalIdle until background children finish.
 // v3: optional `${VAR:-}` expansion so Grok's required-env preflight does not
 // skip Atmos hooks when side-chat (or other) vars are unset in the process env.
-pub const CURRENT_HOOK_VERSION: u32 = 9;
+pub const CURRENT_HOOK_VERSION: u32 = 12;
 const LEGACY_HOOK_VERSION: u32 = 1;
 
 /// Canonical tool keys used by install/uninstall APIs and opt-out persistence.
@@ -43,6 +48,8 @@ const HOOK_TOOL_KEYS: &[&str] = &[
     "factory_droid",
     "kiro",
     "opencode",
+    "devin",
+    "kilocode",
     "ampcode",
     "pi",
     "hermes",
@@ -59,6 +66,8 @@ pub struct AgentHookInstallReport {
     pub factory_droid: AgentHookToolStatus,
     pub kiro: AgentHookToolStatus,
     pub opencode: AgentHookToolStatus,
+    pub devin: AgentHookToolStatus,
+    pub kilocode: AgentHookToolStatus,
     pub ampcode: AgentHookToolStatus,
     pub pi: AgentHookToolStatus,
     pub hermes: AgentHookToolStatus,
@@ -242,13 +251,15 @@ pub fn install_all_hooks(port: u16) -> AgentHookInstallReport {
     let factory = factory_droid::install(port);
     let kiro_status = kiro::install(port);
     let opencode = opencode::install(port);
+    let devin = devin::install(port);
+    let kilocode = kilo::install(port);
     let ampcode = ampcode::install(port);
     let pi_status = pi::install(port);
     let hermes_status = hermes::install(port);
     let grok_build_status = grok_build::install(port);
 
     info!(
-        "Agent hook install complete: claude_code={}, codex={}, cursor={}, gemini={}, antigravity={}, factory_droid={}, kiro={}, opencode={}, ampcode={}, pi={}, hermes={}, grok_build={}",
+        "Agent hook install complete: claude_code={}, codex={}, cursor={}, gemini={}, antigravity={}, factory_droid={}, kiro={}, opencode={}, devin={}, kilocode={}, ampcode={}, pi={}, hermes={}, grok_build={}",
         if claude.installed { "ok" } else { "skip" },
         if codex.installed { "ok" } else { "skip" },
         if cursor.installed { "ok" } else { "skip" },
@@ -265,6 +276,8 @@ pub fn install_all_hooks(port: u16) -> AgentHookInstallReport {
         if factory.installed { "ok" } else { "skip" },
         if kiro_status.installed { "ok" } else { "skip" },
         if opencode.installed { "ok" } else { "skip" },
+        if devin.installed { "ok" } else { "skip" },
+        if kilocode.installed { "ok" } else { "skip" },
         if ampcode.installed { "ok" } else { "skip" },
         if pi_status.installed { "ok" } else { "skip" },
         if hermes_status.installed {
@@ -288,6 +301,8 @@ pub fn install_all_hooks(port: u16) -> AgentHookInstallReport {
         factory_droid: factory,
         kiro: kiro_status,
         opencode,
+        devin,
+        kilocode,
         ampcode,
         pi: pi_status,
         hermes: hermes_status,
@@ -306,6 +321,8 @@ pub fn uninstall_all_hooks() -> AgentHookInstallReport {
     let factory = factory_droid::uninstall();
     let kiro_status = kiro::uninstall();
     let opencode = opencode::uninstall();
+    let devin = devin::uninstall();
+    let kilocode = kilo::uninstall();
     let ampcode = ampcode::uninstall();
     let pi_status = pi::uninstall();
     let hermes_status = hermes::uninstall();
@@ -323,6 +340,8 @@ pub fn uninstall_all_hooks() -> AgentHookInstallReport {
         factory_droid: factory,
         kiro: kiro_status,
         opencode,
+        devin,
+        kilocode,
         ampcode,
         pi: pi_status,
         hermes: hermes_status,
@@ -339,6 +358,8 @@ pub fn check_all_hooks() -> AgentHookInstallReport {
     let factory = factory_droid::check();
     let kiro_status = kiro::check();
     let opencode = opencode::check();
+    let devin = devin::check();
+    let kilocode = kilo::check();
     let ampcode = ampcode::check();
     let pi_status = pi::check();
     let hermes_status = hermes::check();
@@ -353,6 +374,8 @@ pub fn check_all_hooks() -> AgentHookInstallReport {
         factory_droid: factory,
         kiro: kiro_status,
         opencode,
+        devin,
+        kilocode,
         ampcode,
         pi: pi_status,
         hermes: hermes_status,
@@ -451,6 +474,15 @@ pub fn sync_installed_hooks(port: u16) -> AgentHookInstallReport {
         disabled.contains("opencode"),
         || opencode::install(port),
     );
+    let devin = ensure_hook_for_tool("devin", devin::check(), disabled.contains("devin"), || {
+        devin::install(port)
+    });
+    let kilocode = ensure_hook_for_tool(
+        "kilocode",
+        kilo::check(),
+        disabled.contains("kilocode"),
+        || kilo::install(port),
+    );
     let ampcode = ensure_hook_for_tool(
         "ampcode",
         ampcode::check(),
@@ -482,6 +514,8 @@ pub fn sync_installed_hooks(port: u16) -> AgentHookInstallReport {
         factory_droid: factory,
         kiro: kiro_status,
         opencode,
+        devin,
+        kilocode,
         ampcode,
         pi: pi_status,
         hermes: hermes_status,
@@ -504,6 +538,8 @@ fn normalize_tool_key(tool: &str) -> Option<&'static str> {
         "factory_droid" => Some("factory_droid"),
         "kiro" => Some("kiro"),
         "opencode" => Some("opencode"),
+        "devin" => Some("devin"),
+        "kilo" | "kilocode" => Some("kilocode"),
         "ampcode" => Some("ampcode"),
         "pi" => Some("pi"),
         "hermes" => Some("hermes"),
@@ -597,6 +633,8 @@ pub fn install_hook(tool: &str, port: u16) -> Option<AgentHookToolStatus> {
         "factory_droid" => factory_droid::install(port),
         "kiro" => kiro::install(port),
         "opencode" => opencode::install(port),
+        "devin" => devin::install(port),
+        "kilocode" => kilo::install(port),
         "ampcode" => ampcode::install(port),
         "pi" => pi::install(port),
         "hermes" => hermes::install(port),
@@ -617,6 +655,8 @@ pub fn uninstall_hook(tool: &str) -> Option<AgentHookToolStatus> {
         "factory_droid" => factory_droid::uninstall(),
         "kiro" => kiro::uninstall(),
         "opencode" => opencode::uninstall(),
+        "devin" => devin::uninstall(),
+        "kilocode" => kilo::uninstall(),
         "ampcode" => ampcode::uninstall(),
         "pi" => pi::uninstall(),
         "hermes" => hermes::uninstall(),
@@ -814,9 +854,12 @@ mod tests {
     }
 
     #[test]
-    fn normalize_tool_key_accepts_grok_aliases() {
+    fn normalize_tool_key_accepts_provider_aliases() {
         assert_eq!(normalize_tool_key("grok-build"), Some("grok_build"));
         assert_eq!(normalize_tool_key("grok_build"), Some("grok_build"));
+        assert_eq!(normalize_tool_key("kilocode"), Some("kilocode"));
+        assert_eq!(normalize_tool_key("kilo"), Some("kilocode"));
+        assert_eq!(normalize_tool_key("devin"), Some("devin"));
         assert_eq!(normalize_tool_key("nope"), None);
     }
 }

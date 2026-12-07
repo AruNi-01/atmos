@@ -18,11 +18,13 @@ import {
 import { FolderGit2, GitBranch, Monitor } from "lucide-react";
 import { useTaskDrawerInsets } from "@/features/task/components/task-github-drawer/use-task-drawer-insets";
 import { AgentIcon } from "@/features/agent/components/AgentIcon";
-import { AGENT_TOOL_ICON_IDS, AGENT_TOOL_LABELS } from "@/features/agent/store/agent-status-store";
+import { AGENT_TOOL_ICON_IDS } from "@/features/agent/store/agent-status-store";
 import {
   observerNodeTitle,
   type ObserverGraphNode,
 } from "@/features/agent/lib/agent-observer-graph";
+import { visibleProgramStatus } from "@/features/agent/lib/workspace-agent-status";
+import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
 import { FooterAgentStatusMark } from "@/features/agent/components/FooterAgentStatusIcon";
 import type { AttentionReason } from "@/features/agent/store/agent-attention-store";
 import { agentStatusBucket, agentTitle, occupancyOf } from "./observer-flow";
@@ -52,8 +54,12 @@ function DrawerGlyph({ node }: { node: ObserverGraphNode }) {
   if (tool) {
     return (
       <AgentIcon
-        registryId={AGENT_TOOL_ICON_IDS[tool] ?? tool}
-        name={AGENT_TOOL_LABELS[tool] ?? agentTitle(node)}
+        registryId={
+          (node.session?.program_status && node.session.provider_id) ||
+          AGENT_TOOL_ICON_IDS[tool] ||
+          tool
+        }
+        name={agentTitle(node)}
         size={20}
       />
     );
@@ -112,6 +118,7 @@ export function ObserverDrawer({
     : t("title");
   const canOpen = Boolean(held && (held.kind === "agent" || held.kind === "subagent"));
   const todos = held?.kind === "agent" ? (held.activity?.todos ?? []) : [];
+  const program = visibleProgramStatus(held?.session);
   const statusBucket = held
     ? agentStatusBucket(held, held.kind === "subagent" ? null : attentionReason)
     : null;
@@ -157,7 +164,11 @@ export function ObserverDrawer({
                           {title}
                         </h2>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                          {statusBucket ? <FooterAgentStatusMark bucket={statusBucket} /> : null}
+                          {program ? (
+                            <TerminalProgramIndicator status={program} />
+                          ) : statusBucket ? (
+                            <FooterAgentStatusMark bucket={statusBucket} />
+                          ) : null}
                           {held.chat ? <span>{t("chat")}</span> : null}
                           {held.sideChat ? <span>{t("sideChat")}</span> : null}
                           {held.kind !== "agent" && held.kind !== "subagent" ? (

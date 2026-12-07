@@ -1,6 +1,7 @@
 // @ts-expect-error bun:test is available at runtime but not in tsconfig types
 import { describe, expect, it } from "bun:test";
 import {
+  contextProgramStatus,
   parseWorkspaceAgentGroupKey,
   resolveHydratedWorkspaceAgentGroupKey,
   resolveRolledAttentionReason,
@@ -11,6 +12,44 @@ import {
 } from "../workspace-agent-status";
 
 describe("resolveWorkspaceAgentStatusView", () => {
+  it("keeps native questions and errors visible alongside running panes", () => {
+    const working = { state: "working" } as const;
+    const waiting = { state: "blocked", kind: "question" } as const;
+    const error = { state: "error" } as const;
+    const base = {
+      context_id: "ws",
+      session_id: "ws:1",
+      timestamp: "",
+      tool: "codex",
+      state: "running",
+    } as const;
+    for (const status of [waiting, error]) {
+      const rows = [
+        { ...base, program_status: working },
+        { ...base, session_id: "ws:2", state: "idle" as const, program_status: status },
+      ];
+      for (const order of [rows, [...rows].reverse()]) {
+        const programStatus = contextProgramStatus(order, ["ws"]);
+        expect(
+          resolveWorkspaceAgentStatusView({
+            agentState: "running",
+            attentionReason: null,
+            attentionFilterMode: false,
+            programStatus,
+          }),
+        ).toEqual({ kind: "program", status });
+        expect(
+          resolveWorkspaceAgentStatusView({
+            agentState: "permission_request",
+            attentionReason: null,
+            attentionFilterMode: false,
+            programStatus,
+          }).kind,
+        ).toBe("permission");
+      }
+    }
+  });
+
   it("prefers sticky attention when filter mode is on", () => {
     expect(
       resolveWorkspaceAgentStatusView({

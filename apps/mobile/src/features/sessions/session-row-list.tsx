@@ -1,3 +1,4 @@
+import { mobileProgramStatusLabel } from "@/features/terminal/terminal-heading";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatRelativeTime } from "@atmos/shared/utils/time";
@@ -187,6 +188,7 @@ function SessionRow({
   row: SessionInboxRow;
 }) {
   const time = row.updatedAt ? formatRelativeTime(row.updatedAt, "en") : null;
+  const statusLabel = mobileProgramStatusLabel(row.programStatus);
   const subtitle = formatSessionRowSubtitle({ ...row, omitPlace });
   const content = (
     <View
@@ -217,6 +219,9 @@ function SessionRow({
             {row.title}
           </Text>
         )}
+        {statusLabel ? (
+          <Text style={[typography.rowMeta, { color: colors.secondaryLabel }]}>{statusLabel}</Text>
+        ) : null}
         {pinned ? (
           <Text style={[typography.rowMeta, { color: colors.secondaryLabel }]}>Pinned</Text>
         ) : null}

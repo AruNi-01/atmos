@@ -253,7 +253,7 @@ fn spawn_non_critical_startup_tasks(
             }
         };
         tracing::info!(
-            "Agent hooks auto-sync: claude_code={}, codex={}, cursor={}, gemini={}, antigravity={}, factory_droid={}, kiro={}, opencode={}, ampcode={}, pi={}, hermes={}, grok_build={}",
+            "Agent hooks auto-sync: claude_code={}, codex={}, cursor={}, gemini={}, antigravity={}, factory_droid={}, kiro={}, opencode={}, devin={}, kilocode={}, ampcode={}, pi={}, hermes={}, grok_build={}",
             label(&report.claude_code),
             label(&report.codex),
             label(&report.cursor),
@@ -262,6 +262,8 @@ fn spawn_non_critical_startup_tasks(
             label(&report.factory_droid),
             label(&report.kiro),
             label(&report.opencode),
+            label(&report.devin),
+            label(&report.kilocode),
             label(&report.ampcode),
             label(&report.pi),
             label(&report.hermes),
@@ -513,8 +515,14 @@ fn add_static_no_store_headers<B>(mut response: HttpResponse<B>) -> HttpResponse
     response
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    core_engine::tmux::program_status::init_or_run_pane()?;
+    run_server()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     install_rustls_crypto_provider();
 
     let cli = Cli::parse();
@@ -602,7 +610,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let terminal_service = Arc::new(TerminalService::new_with_db(Arc::clone(&db)));
     let agent_status_service = Arc::new(AgentStatusService::with_db(Arc::clone(&db)));
     agent_status_service.enable_activity_persistence();
-    let agent_hooks_service = Arc::new(AgentHooksService::new(Arc::clone(&agent_status_service)));
+    let agent_hooks_service = Arc::new(
+        AgentHooksService::new(Arc::clone(&agent_status_service)).with_terminal(&terminal_service),
+    );
     let notification_service = Arc::new(NotificationService::new());
     let automation_service = Arc::new(AutomationService::new(
         Arc::clone(&db),
@@ -783,6 +793,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_status_service.subscribe_events(),
         Arc::clone(&ws_manager),
     );
+    agent_status_service.observe_terminal_programs(Arc::clone(&app_state.terminal_service));
     spawn_terminal_title_forwarder(
         app_state.terminal_service.subscribe_title_events(),
         Arc::clone(&ws_manager),

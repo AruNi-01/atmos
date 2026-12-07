@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useFocusEffect, useIsFocused } from "expo-router";
 import type { MobileWsClient } from "@/api/mobile-ws-client";
+import { terminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import type { TerminalWorkspaceCandidate } from "@/api/types";
 import { wsActions } from "@/api/ws-actions";
 import { LIST_PAGE_SIZE } from "@/features/lists/list-page";
@@ -441,6 +442,7 @@ async function loadSessionCandidates(
   client: MobileWsClient,
   workspaces: SessionWorkspaceRecord[],
 ): Promise<CandidateLoad> {
+  const snapshots = terminalPaneSnapshots(client);
   const byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> = {};
   const failedWorkspaceIds: string[] = [];
   await Promise.all(
@@ -457,6 +459,10 @@ async function loadSessionCandidates(
       }
     }),
   );
+  if (snapshots !== terminalPaneSnapshots(client)) throw new Error("Terminal connection changed");
+  for (const [workspace, candidates] of Object.entries(byWorkspaceId)) {
+    byWorkspaceId[workspace] = snapshots.currentCandidates(workspace, candidates);
+  }
   return { byWorkspaceId, failedWorkspaceIds };
 }
 

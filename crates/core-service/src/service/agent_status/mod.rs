@@ -11,6 +11,8 @@ mod attention_summary;
 mod attention_summary_generate;
 mod catalog;
 mod child_lifecycle;
+mod cursor_shell;
+mod program_status;
 mod session_agent;
 mod workspace_agent_group;
 
@@ -37,6 +39,7 @@ pub use attention_summary::{
     AttentionSummaryStatus,
 };
 pub use attention_summary_generate::generate_attention_summary;
+pub(crate) use cursor_shell::{CursorShellTools, CursorShellWatch};
 pub use session_agent::{
     page_agent_sessions, AgentSessionChatRef, AgentSessionListFilter, AgentSessionLiveSet,
     AgentSessionStatusSnapshot, AGENT_SESSION_PAGE_LIMIT,
@@ -79,6 +82,10 @@ pub enum OccupancyUpdateKind {
     Permission,
     /// Agent reported turn/session finished (Stop, SessionEnd, AgentEnd, …).
     TerminalIdle,
+    /// The same reporting program explicitly transitioned into Done.
+    ProgramDone,
+    /// A terminal hook confirmed a successfully completed turn.
+    CompletedTurn,
     /// Manual force, interrupt inference, stale TTL, or pane teardown.
     ForcedIdle,
     /// Settle Idle after child-only work without a new task-complete notify
@@ -105,10 +112,11 @@ pub(crate) fn agent_notify_intent(
         return Some(AgentAttentionReason::PermissionRequest);
     }
     if state == AgentOccupancy::Idle
-        && matches!(
-            previous_state,
-            Some(AgentOccupancy::Running) | Some(AgentOccupancy::PermissionRequest)
-        )
+        && (kind == OccupancyUpdateKind::ProgramDone
+            || matches!(
+                previous_state,
+                Some(AgentOccupancy::Running | AgentOccupancy::PermissionRequest)
+            ))
     {
         return Some(AgentAttentionReason::TaskComplete);
     }
@@ -143,6 +151,8 @@ pub enum AgentToolType {
     FactoryDroid,
     Kiro,
     Opencode,
+    Devin,
+    Kilocode,
     Ampcode,
     Pi,
     Hermes,
@@ -161,6 +171,8 @@ impl std::fmt::Display for AgentToolType {
             Self::Antigravity => write!(f, "antigravity"),
             Self::FactoryDroid => write!(f, "factory-droid"),
             Self::Kiro => write!(f, "kiro"),
+            Self::Devin => write!(f, "devin"),
+            Self::Kilocode => write!(f, "kilocode"),
             Self::Opencode => write!(f, "opencode"),
             Self::Ampcode => write!(f, "ampcode"),
             Self::Pi => write!(f, "pi"),
@@ -215,36 +227,25 @@ pub struct AgentStatusRecord {
     pub space_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    /// A hook confirmed completion of the current terminal turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_completed: bool,
+    /// Authoritative pane report while a registered terminal agent owns the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<super::terminal::TerminalProgramStatus>,
+    /// The program cleared its record while an actual hook approval was still open.
+    /// Release this temporary row when the last waiter resolves or expires.
+    #[serde(skip)]
+    pub(super) held_for_hook_wait: bool,
+    /// Latest hook occupancy while an independently actionable request has priority.
+    #[serde(skip)]
+    pub(super) underlying_hook_state: Option<AgentOccupancy>,
+    #[serde(skip)]
+    pub(crate) cursor_shell: Option<CursorShellWatch>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentStatusUpdate {
-    pub session_id: String,
-    pub tool: AgentToolType,
-    pub state: AgentOccupancy,
-    pub timestamp: String,
-    pub project_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pane_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub side_chat_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_pane_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hook_version: Option<u32>,
-    #[serde(default)]
-    pub surface: AgentSurface,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub surface_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub space_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-}
+/// The live event carries the same fields as the initial snapshot.
+pub type AgentStatusUpdate = AgentStatusRecord;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -266,8 +267,7 @@ pub(super) struct PendingTerminalIdle {
     tool: AgentToolType,
     project_path: Option<String>,
     ctx: AgentStatusContext,
-    /// When false, flush with QuietIdle (no task-complete notification).
-    fire_completion: bool,
+    kind: OccupancyUpdateKind,
 }
 
 use super::agent_chat::AgentChatMeta;
@@ -292,6 +292,8 @@ pub fn provider_to_tool(provider_id: &str) -> AgentToolType {
         "antigravity" | "antigravity-acp" | "antigravity-cli" | "agy" => AgentToolType::Antigravity,
         "droid" | "factory-droid" | "factory_droid" => AgentToolType::FactoryDroid,
         "kiro" | "kiro-cli" | "kiro-cli-chat" => AgentToolType::Kiro,
+        "devin" | "devin-acp" => AgentToolType::Devin,
+        "kilo" | "kilocode" | "kilo-code" => AgentToolType::Kilocode,
         "opencode" => AgentToolType::Opencode,
         "amp" | "amp-acp" | "ampcode" => AgentToolType::Ampcode,
         "pi" | "pi-acp" => AgentToolType::Pi,
@@ -313,6 +315,8 @@ pub fn host_session_provider(tool: AgentToolType) -> Option<&'static str> {
         AgentToolType::GrokBuild => Some("grok"),
         AgentToolType::Gemini
         | AgentToolType::Antigravity
+        | AgentToolType::Devin
+        | AgentToolType::Kilocode
         | AgentToolType::FactoryDroid
         | AgentToolType::Kiro
         | AgentToolType::Ampcode
@@ -391,6 +395,10 @@ pub fn apply_host_event(service: &AgentStatusService, meta: &AgentChatMeta, even
 
 pub struct AgentStatusService {
     pub(crate) sessions: RwLock<HashMap<String, AgentStatusRecord>>,
+    /// Current reporting programs which do not identify any registered Agent.
+    non_agent_programs: RwLock<HashSet<String>>,
+    /// Last ownership change for panes with a queued pre-collision OSC update.
+    hook_ownership_revisions: Mutex<HashMap<String, u64>>,
     /// Observer turn history. Outlives idle session-row sweep.
     activity: RwLock<HashMap<String, AgentActivity>>,
     /// Sticky attention latches keyed by stable pane id (`{context}:{tmux_window}`).
@@ -418,21 +426,22 @@ pub struct AgentStatusService {
     /// Last inbox bucket enqueued for a pane. Same-bucket progress does not write.
     inbox_buckets: RwLock<HashMap<String, workspace_agent_group::WorkspaceAgentGroupKey>>,
     /// Terminal permission payload waiting for the hook HTTP handler to arm a reply.
-    hook_permission_stash: Mutex<HashMap<String, StashedHookPermission>>,
+    hook_permission_stash: Mutex<HashMap<(String, String), StashedHookPermission>>,
     /// In-flight hook replies. The HTTP handler holds the receiver.
-    hook_permission_tx: Mutex<HashMap<String, ArmedHookPermission>>,
+    hook_permission_tx: Mutex<HashMap<(String, String), ArmedHookPermission>>,
     /// Disk snapshot of Observer turns. Off until the API enables it.
     persist: std::sync::Arc<activity_store::PersistState>,
 }
 
 struct StashedHookPermission {
     session_id: String,
-    request_id: String,
+    pending: AgentPendingPermission,
     tool_input: serde_json::Value,
 }
 
 struct ArmedHookPermission {
     session_id: String,
+    pending: AgentPendingPermission,
     tx: tokio::sync::oneshot::Sender<HookPermissionDecision>,
 }
 
@@ -446,6 +455,34 @@ pub struct HookPermissionWait {
     pub request_id: String,
     pub tool_input: serde_json::Value,
     pub rx: tokio::sync::oneshot::Receiver<HookPermissionDecision>,
+    // The HTTP handler holds the request until the reply, timeout or cancellation.
+    // Drop after rx so a closed receiver is visible to the service.
+    _cleanup: HookWaitCleanup,
+}
+
+struct HookWaitCleanup {
+    status: std::sync::Weak<AgentStatusService>,
+    key: (String, String),
+}
+
+impl Drop for HookWaitCleanup {
+    fn drop(&mut self) {
+        let Some(service) = self.status.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut waits = service.hook_permission_tx.lock();
+            if waits.get(&self.key).is_some_and(|wait| wait.tx.is_closed()) {
+                waits.remove(&self.key)
+            } else {
+                None
+            }
+        };
+        if let Some(removed) = removed {
+            service.refresh_hook_permission(&removed.session_id);
+            service.clear_activity_permission(&removed.session_id);
+        }
+    }
 }
 
 pub enum HookPermissionOpen {
@@ -583,6 +620,8 @@ impl AgentStatusService {
         let (event_tx, _) = broadcast::channel(256);
         Self {
             sessions: RwLock::new(HashMap::new()),
+            non_agent_programs: RwLock::new(HashSet::new()),
+            hook_ownership_revisions: Mutex::new(HashMap::new()),
             activity: RwLock::new(HashMap::new()),
             attention: RwLock::new(HashMap::new()),
             summaries: RwLock::new(HashMap::new()),
@@ -666,14 +705,14 @@ impl AgentStatusService {
     pub(crate) fn stash_hook_permission(
         &self,
         session_id: &str,
-        request_id: &str,
+        request: &agent::AgentPermissionRequest,
         tool_input: serde_json::Value,
     ) {
         self.hook_permission_stash.lock().insert(
-            request_id.to_string(),
+            (session_id.to_owned(), request.request_id.clone()),
             StashedHookPermission {
                 session_id: session_id.to_string(),
-                request_id: request_id.to_string(),
+                pending: activity::pending_from_request(request),
                 tool_input,
             },
         );
@@ -702,20 +741,31 @@ impl AgentStatusService {
         self.queue_activity_save();
     }
 
-    pub(crate) fn open_permission_wait(&self, request_id: &str) -> Option<HookPermissionWait> {
-        let stashed = self.hook_permission_stash.lock().remove(request_id)?;
+    pub(crate) fn open_permission_wait(
+        self: &Arc<Self>,
+        session_id: &str,
+        request_id: &str,
+    ) -> Option<HookPermissionWait> {
+        let key = (session_id.to_owned(), request_id.to_owned());
+        let stashed = self.hook_permission_stash.lock().remove(&key)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.hook_permission_tx.lock().insert(
-            stashed.request_id.clone(),
+            key.clone(),
             ArmedHookPermission {
-                session_id: stashed.session_id,
+                session_id: stashed.session_id.clone(),
+                pending: stashed.pending,
                 tx,
             },
         );
+        self.refresh_hook_permission(&stashed.session_id);
         Some(HookPermissionWait {
-            request_id: stashed.request_id,
+            request_id: request_id.to_owned(),
             tool_input: stashed.tool_input,
             rx,
+            _cleanup: HookWaitCleanup {
+                status: Arc::downgrade(self),
+                key,
+            },
         })
     }
 
@@ -725,55 +775,80 @@ impl AgentStatusService {
         request_id: &str,
         option_id: &str,
     ) -> bool {
+        if session_id.is_empty() && request_id.is_empty() {
+            return false;
+        }
         let decision = hook_permission_decision(option_id);
         let armed = {
             let mut waits = self.hook_permission_tx.lock();
-            let key = if !request_id.is_empty() {
-                if waits
-                    .get(request_id)
-                    .is_some_and(|armed| !session_id.is_empty() && armed.session_id != session_id)
-                {
-                    return false;
-                }
-                Some(request_id.to_string())
-            } else {
-                waits
-                    .iter()
-                    .find(|(_, armed)| armed.session_id == session_id)
-                    .map(|(key, _)| key.clone())
+            let mut matches = waits.keys().filter(|(pane, id)| {
+                (session_id.is_empty() || pane == session_id)
+                    && (request_id.is_empty() || id == request_id)
+            });
+            let Some(key) = matches.next().cloned() else {
+                return false;
             };
-            key.and_then(|key| waits.remove(&key))
+            if matches.next().is_some() {
+                return false;
+            }
+            waits.remove(&key)
         };
         let Some(armed) = armed else {
             return false;
         };
         let sent = armed.tx.send(decision).is_ok();
+        self.refresh_hook_permission(&armed.session_id);
         if sent {
             self.clear_activity_permission(&armed.session_id);
         }
         sent
     }
 
+    /// A native TUI can answer its own request before the Atmos HTTP wait returns.
+    /// Close that receiver without sending a second decision to the CLI.
+    pub(crate) fn finish_native_hook_wait(&self, session_id: &str, request_id: &str) {
+        let key = (session_id.to_owned(), request_id.to_owned());
+        self.hook_permission_stash.lock().remove(&key);
+        let removed = self.hook_permission_tx.lock().remove(&key);
+        if removed.is_some() {
+            self.refresh_hook_permission(session_id);
+            self.clear_activity_permission(session_id);
+        }
+    }
+
+    fn pending_hook_permission(&self, session_id: &str) -> Option<AgentPendingPermission> {
+        self.hook_permission_tx
+            .lock()
+            .values()
+            .filter(|wait| wait.session_id == session_id && !wait.tx.is_closed())
+            .min_by_key(|wait| &wait.pending.request_id)
+            .map(|wait| wait.pending.clone())
+    }
+
     pub(crate) fn clear_activity_permission(&self, session_id: &str) {
+        // A parallel tool can still require an answer after another request resolves.
+        let remaining = self.pending_hook_permission(session_id);
         let now = chrono::Utc::now().to_rfc3339();
         let snapshot = {
             let mut map = self.activity.write();
             let Some(activity) = map.get_mut(session_id) else {
                 return;
             };
-            if activity.pending_permission.is_none()
-                && activity.live_kind != AgentLiveKind::Permission
+            if activity.pending_permission == remaining
+                && (remaining.is_some() || activity.live_kind != AgentLiveKind::Permission)
             {
                 return;
             }
-            activity.pending_permission = None;
-            if activity.live_kind == AgentLiveKind::Permission {
+            if remaining.is_some() {
+                activity.live_kind = AgentLiveKind::Permission;
+            } else if activity.live_kind == AgentLiveKind::Permission {
                 activity.live_kind = if activity.last_state == AgentOccupancy::Idle {
                     AgentLiveKind::Idle
                 } else {
                     AgentLiveKind::Working
                 };
             }
+            activity.pending_permission = remaining;
             activity.last_event_at = now;
             activity.clone()
         };
@@ -887,6 +962,7 @@ impl AgentStatusService {
         if stable_pane_id.is_empty() {
             return Vec::new();
         }
+        self.non_agent_programs.write().remove(stable_pane_id);
         let removed: Vec<String> = {
             let mut sessions = self.sessions.write();
             let to_remove: Vec<String> = sessions
@@ -967,6 +1043,11 @@ impl AgentStatusService {
             surface_id: Some(chat_id.to_string()),
             space_id: None,
             provider_id: Some(provider_id.to_string()),
+            hook_completed: false,
+            program_status: None,
+            held_for_hook_wait: false,
+            underlying_hook_state: None,
+            cursor_shell: None,
         });
     }
 
@@ -988,6 +1069,10 @@ impl AgentStatusService {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
         }?;
+
+        if existing.program_status.is_some() || existing.held_for_hook_wait {
+            return Some(existing);
+        }
 
         // Tombstone the turn so a delayed SubagentStart cannot revive Running.
         self.force_closed_sessions
@@ -1032,7 +1117,11 @@ impl AgentStatusService {
         let mut sessions = self.sessions.write();
         let idle_ids: Vec<String> = sessions
             .iter()
-            .filter(|(_, s)| s.state == AgentOccupancy::Idle)
+            .filter(|(_, s)| {
+                s.program_status.is_none()
+                    && !s.held_for_hook_wait
+                    && s.state == AgentOccupancy::Idle
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in &idle_ids {
@@ -1065,7 +1154,10 @@ impl AgentStatusService {
             let to_remove: Vec<String> = sessions
                 .iter()
                 .filter(|(_, s)| {
-                    if s.state != AgentOccupancy::Idle {
+                    if s.program_status.is_some()
+                        || s.hook_completed
+                        || s.state != AgentOccupancy::Idle
+                    {
                         return false;
                     }
                     chrono::DateTime::parse_from_rfc3339(&s.timestamp)
@@ -1159,7 +1251,13 @@ impl AgentStatusService {
             sessions
                 .iter()
                 .filter(|(_, s)| {
-                    if s.surface == AgentSurface::Chat {
+                    if s.program_status.is_some()
+                        || s.held_for_hook_wait
+                        || s.underlying_hook_state.is_some()
+                        || (s.cursor_shell.is_some()
+                            && s.state == AgentOccupancy::PermissionRequest)
+                        || s.surface == AgentSurface::Chat
+                    {
                         return false;
                     }
                     if s.state == AgentOccupancy::Idle {
@@ -1222,6 +1320,11 @@ impl AgentStatusService {
         ctx: &AgentStatusContext,
         kind: OccupancyUpdateKind,
     ) {
+        // OSC owns occupancy until clear or a genuine new foreground command. Rich
+        // hook activity and actionable replies are collected independently.
+        if self.bind_program_hook(session_id, tool, project_path.as_ref(), ctx) {
+            return;
+        }
         match kind {
             OccupancyUpdateKind::NewTurn => {
                 self.suppress_running_until.write().remove(session_id);
@@ -1245,14 +1348,16 @@ impl AgentStatusService {
                     return;
                 }
             }
-            OccupancyUpdateKind::TerminalIdle if state == AgentOccupancy::Idle => {
+            OccupancyUpdateKind::TerminalIdle | OccupancyUpdateKind::CompletedTurn
+                if state == AgentOccupancy::Idle =>
+            {
                 if self.has_active_children(session_id) {
                     self.arm_pending_terminal_idle(
                         session_id,
                         tool,
                         project_path.clone(),
                         ctx,
-                        true,
+                        kind,
                     );
                     // Close the race: the last child may have stopped between the
                     // active-child check and arming. If the roster is empty now,
@@ -1280,16 +1385,11 @@ impl AgentStatusService {
 
         let timestamp = Utc::now().to_rfc3339();
 
-        let previous_state = {
-            let sessions = self.sessions.read();
-            sessions.get(session_id).map(|s| s.state)
-        };
-
         // Always insert/refresh the session row (including identical Running /
         // PermissionRequest) so the stale-TTL timestamp stays current. Broadcast
         // and notifications are gated below on actual state change.
 
-        let session = AgentStatusRecord {
+        let mut session = AgentStatusRecord {
             session_id: session_id.to_string(),
             tool,
             state,
@@ -1305,17 +1405,42 @@ impl AgentStatusService {
             surface_id: ctx.surface_id.clone(),
             space_id: ctx.space_id.clone(),
             provider_id: ctx.provider_id.clone(),
+            hook_completed: kind == OccupancyUpdateKind::CompletedTurn,
+            program_status: None,
+            held_for_hook_wait: false,
+            underlying_hook_state: None,
+            cursor_shell: None,
         };
 
-        {
+        let previous = {
             let mut sessions = self.sessions.write();
-            sessions.insert(session_id.to_string(), session.clone());
-        }
+            if self.non_agent_programs.read().contains(session_id) {
+                return;
+            }
+            if sessions
+                .get(session_id)
+                .is_some_and(|row| row.program_status.is_some())
+            {
+                return;
+            }
+            if self.has_hook_wait(session_id) {
+                session.underlying_hook_state = Some(state);
+                session.state = AgentOccupancy::PermissionRequest;
+            }
+            sessions
+                .insert(session_id.to_string(), session.clone())
+                .map(|row| (row.state, row.hook_completed))
+        };
 
+        let previous_state = previous.map(|(state, _)| state);
+        let completion_changed =
+            previous.is_some_and(|(_, completed)| completed != session.hook_completed);
+        let state = session.state;
         if state == AgentOccupancy::Idle
             && matches!(
                 kind,
                 OccupancyUpdateKind::TerminalIdle
+                    | OccupancyUpdateKind::CompletedTurn
                     | OccupancyUpdateKind::ForcedIdle
                     | OccupancyUpdateKind::QuietIdle
             )
@@ -1329,26 +1454,10 @@ impl AgentStatusService {
             self.close_activity_turn(session_id);
         }
 
-        let update = AgentStatusUpdate {
-            session_id: session_id.to_string(),
-            tool,
-            state,
-            timestamp,
-            project_path: session.project_path,
-            context_id: ctx.context_id.clone(),
-            pane_id: ctx.pane_id.clone(),
-            terminal_kind: ctx.terminal_kind.clone(),
-            side_chat_id: ctx.side_chat_id.clone(),
-            source_pane_id: ctx.source_pane_id.clone(),
-            hook_version: ctx.hook_version,
-            surface: ctx.surface,
-            surface_id: ctx.surface_id.clone(),
-            space_id: ctx.space_id.clone(),
-            provider_id: ctx.provider_id.clone(),
-        };
+        let update = session;
 
         // Only broadcast / notify when the visible state actually changed.
-        if previous_state != Some(state) {
+        if previous_state != Some(state) || completion_changed {
             self.broadcast_state_update(update.clone());
             self.maybe_raise_attention(previous_state, &update, kind);
 

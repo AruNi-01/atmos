@@ -150,7 +150,9 @@ function CanvasTerminalCardInner({ shape }: { shape: CanvasTerminalShape }) {
     [contextScope, sourceTarget.paintContextId, tmuxWindowName],
   );
 
+  const stablePaneId = stableAgentPaneId(sourceTarget.hostId, shape.props.tmuxWindowName);
   const { displayTitle, toolbarAgent, onTitleChange, onOscTitleChange } = useTerminalToolbarTitle({
+    stablePaneId,
     baseTitle: shape.props.terminalName,
     configuredAgents,
     pinnedAgent: shape.props.paneAgent,
@@ -170,10 +172,10 @@ function CanvasTerminalCardInner({ shape }: { shape: CanvasTerminalShape }) {
   const isRendered = renderedShapeIds.includes(shape.id);
   // Same stable pane key as center-stage terminal panes (`hostId:tmuxWindowName`).
   // Agent hooks + sticky attention are keyed by this id, so canvas terminals must reuse it.
-  const stablePaneId = stableAgentPaneId(sourceTarget.hostId, shape.props.tmuxWindowName);
   const sourcePaneId = stablePaneId;
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(stablePaneId)?.reason ?? null);
-  const agentForSubmit = shape.props.paneAgent ?? toolbarAgent;
+  const agentForSubmit =
+    shape.props.paneAgent ?? (toolbarAgent?.command ? toolbarAgent : undefined);
   const agentSubmitMode = resolveTerminalAgentSubmitMode(agentForSubmit);
   const sideChatAgentOptions = React.useMemo(() => {
     const options = [...configuredAgents];

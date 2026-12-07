@@ -130,6 +130,32 @@ describe("terminal selection", () => {
     expect(entries[0]?.oscTitle).toBe("fix the header");
   });
 
+  test("restores and clears the reported status independently of the displayed title", () => {
+    const program = { app: "claude-code", state: "blocked", kind: "permission" } as const;
+    const initial = mergeTerminalCandidateEntries(
+      "workspace",
+      [
+        candidate({
+          id: "workspace:1",
+          label: "1",
+          tmux_window_name: "1",
+          session_title: "Review",
+          program_status: program,
+        }),
+      ],
+      [],
+    );
+    expect(initial[0]?.programStatus).toEqual(program);
+    const cleared = applyServerTerminalTitle(initial, {
+      workspace_id: "workspace",
+      tmux_window_name: "1",
+      session_title: "Review",
+      program_status: null,
+    });
+    expect(cleared[0]?.programStatus).toBeUndefined();
+    expect(cleared[0]?.sessionOscTitle).toBe("Review");
+  });
+
   test("applies a server title snapshot onto the matching window", () => {
     const entries = applyServerTerminalTitle(
       [

@@ -1,3 +1,10 @@
+/** OSC 7501 projection on the terminal stream's opening frame. */
+type TerminalStreamProgramStatus = {
+  app?: string | null;
+  state: "idle" | "working" | "blocked" | "done" | "error";
+  kind?: "permission" | "question" | "auth" | null;
+};
+
 export type TerminalSize = {
   cols: number;
   rows: number;
@@ -32,6 +39,7 @@ export type TerminalOpenMessage = {
   attach?: boolean;
   tmux_window_name?: string;
   tmux_window_index?: number;
+  tmux_window_id?: string;
   cwd?: string;
   project_name?: string;
   workspace_name?: string;
@@ -54,12 +62,18 @@ export type TerminalServerMessage =
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      tmux_window_id?: string | null;
+      revision?: number | null;
+      program_status?: TerminalStreamProgramStatus | null;
     }
   | {
       type: "terminal_attached";
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      tmux_window_id?: string | null;
+      revision?: number | null;
+      program_status?: TerminalStreamProgramStatus | null;
     }
   | { type: "terminal_output"; session_id: string; data_b64: string }
   | { type: "terminal_closed"; session_id: string }

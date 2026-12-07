@@ -8,9 +8,12 @@ import {
   resetCachedDynamicTitlesForTests,
   writeCachedDynamicTitle,
   writeCachedOscTitle,
+  writeCachedServerTitles,
+  readCachedTerminalTitles,
 } from "../../lib/terminal-dynamic-title-cache";
 import {
   buildPersistedTerminalWorkspaceLayout,
+  hydratePersistedTab,
   mergeServerTerminalTitle,
   normalizeStoredDynamicTitle,
   titlesFromServerSnapshot,
@@ -89,6 +92,14 @@ describe("terminal dynamic title localStorage cache", () => {
     expect(readCachedOscTitle("ws-1", "1")).toBe("Optimize Terminal Tab");
   });
 
+  it("preserves a host retirement through cold reload so legacy titles stay cleared", () => {
+    writeCachedServerTitles("ws-1", "1", {}, true);
+    resetCachedDynamicTitlesForTests();
+    expect(readCachedTerminalTitles("ws-1", "1")?.hostSnapshot).toBe(true);
+    expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
+    expect(readCachedDynamicTitle("ws-1", "1")).toBeUndefined();
+  });
+
   it("clears a cached OSC topic when the live title is empty", () => {
     writeCachedOscTitle("ws-1", "1", "debugging auth");
     writeCachedOscTitle("ws-1", "1", undefined);
@@ -113,6 +124,7 @@ describe("buildPersistedTerminalWorkspaceLayout dynamicTitle", () => {
           "ws-1": [{ id: FIXED_TERMINAL_TAB_VALUE, title: "Term", closable: true }],
         },
         workspaceActiveTerminalTabIds: { "ws-1": FIXED_TERMINAL_TAB_VALUE },
+        workspaceActivePaneIds: { "ws-1": "pane-cwd" },
         workspacePanes: {
           "ws-1": {
             "pane-cwd": pane({
@@ -131,7 +143,12 @@ describe("buildPersistedTerminalWorkspaceLayout dynamicTitle", () => {
       "ws-1",
     );
 
-    const persistedPane = persisted?.tabs[0]?.panes["pane-cwd"] ?? {};
+    const tab = persisted!.tabs[0]!;
+    expect(hydratePersistedTab("ws-1", tab, new Set())?.activePaneId).toBe("pane-cwd");
+    expect(
+      hydratePersistedTab("ws-1", { ...tab, activePaneId: "removed" }, new Set())?.activePaneId,
+    ).toBeNull();
+    const persistedPane = tab.panes["pane-cwd"]!;
     expect(Object.prototype.hasOwnProperty.call(persistedPane, "dynamicTitle")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(persistedPane, "oscTitle")).toBe(false);
   });

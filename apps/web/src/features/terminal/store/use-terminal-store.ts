@@ -674,6 +674,7 @@ export const useTerminalStore = create<TerminalStore>()((set, get) => {
           [scopeKey]: paneId,
         },
       }));
+      get().saveToBackend(workspaceId);
     },
 
     toggleMaximize: (workspaceId: string, id: string, terminalTabId = FIXED_TERMINAL_TAB_VALUE) => {
@@ -923,6 +924,10 @@ export const useTerminalStore = create<TerminalStore>()((set, get) => {
                 ...currentState.workspacePanes,
                 [targetScopeKey!]: hydratedTab.panes,
               },
+              workspaceActivePaneIds: {
+                ...currentState.workspaceActivePaneIds,
+                [targetScopeKey!]: hydratedTab.activePaneId,
+              },
               workspaceLayouts: {
                 ...currentState.workspaceLayouts,
                 [targetScopeKey!]: hydratedTab.layout,
@@ -1119,7 +1124,7 @@ export const useTerminalStore = create<TerminalStore>()((set, get) => {
       }));
       // localStorage only — title changes must not dirty the center layout document.
       writeCachedDynamicTitle(
-        workspaceId,
+        hostIdFromCenterKey(workspaceId),
         panes[paneId].tmuxWindowName || panes[paneId].label,
         next,
       );
@@ -1147,7 +1152,11 @@ export const useTerminalStore = create<TerminalStore>()((set, get) => {
         },
       }));
       // localStorage only — live OSC (spinners/activity) must not dirty the center layout document.
-      writeCachedOscTitle(workspaceId, panes[paneId].tmuxWindowName || panes[paneId].label, next);
+      writeCachedOscTitle(
+        hostIdFromCenterKey(workspaceId),
+        panes[paneId].tmuxWindowName || panes[paneId].label,
+        next,
+      );
     },
 
     setPaneAgent: (workspaceId, paneId, agent, terminalTabId = FIXED_TERMINAL_TAB_VALUE) => {

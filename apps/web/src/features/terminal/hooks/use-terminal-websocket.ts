@@ -1,5 +1,7 @@
 "use client";
 
+import { getComputerQueryScope, type ComputerQueryScope } from "@/api/query/query-scope";
+import { isComputerQueryScopeCurrent } from "@/api/ws/request";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   WsTerminalRequest,
@@ -8,13 +10,27 @@ import type {
   TerminalSnapshot,
 } from "../types/index";
 
+import {
+  beginTerminalProgramAttach,
+  getAttachedTerminalWindow,
+  retireMissingTerminalWindow,
+} from "../lib/terminal-server-title";
+import {
+  findReplacementTerminalWindow,
+  isRetiredTerminalWindow,
+} from "../lib/terminal-attach-recover";
+import { terminalReattachUrl } from "../lib/terminal-ws-url";
+
+type PhysicalTarget = { id: string; verify?: true };
+
 interface UseTerminalWebSocketOptions {
+  programWindowName?: string;
   url: string;
   sessionId: string;
   onOutput: (data: string | Uint8Array) => void;
   onConnected?: () => void;
   onDisconnected?: () => void;
-  onError?: (error: string) => void;
+  onError?: (error?: string) => void;
   onAttached?: (snapshot?: TerminalSnapshot | null) => void;
   reconnectAttempts?: number;
   reconnectDelay?: number;
@@ -33,12 +49,13 @@ interface UseTerminalWebSocketReturn {
   sendDestroy: () => void;
   /** Connect to WebSocket. Pass urlOverride to use a different URL (e.g. with cols/rows). */
   connect: (urlOverride?: string) => void;
-  disconnect: () => void;
+  disconnect: (retrySameAttachment?: boolean) => void;
 }
 
 export function useTerminalWebSocket({
   url,
   sessionId,
+  programWindowName,
   onOutput,
   onConnected,
   onDisconnected,
@@ -49,8 +66,16 @@ export function useTerminalWebSocket({
   workspaceId,
 }: UseTerminalWebSocketOptions): UseTerminalWebSocketReturn {
   const wsRef = useRef<WebSocket | null>(null);
-  const connectRef = useRef<(() => void) | null>(null);
-  const reconnectCountRef = useRef(0);
+  const connectRef = useRef<
+    ((urlOverride?: string, target?: PhysicalTarget, retryCount?: number) => void) | null
+  >(null);
+  const bindingView = useRef({});
+  const releaseBinding = useRef<(() => void) | undefined>(undefined);
+  // Retry keeps the intended physical window. Only a verified absence permits a new lookup.
+  const recovery = useRef<
+    { id: string; scope: ComputerQueryScope; absentError?: string } | undefined
+  >(undefined);
+  const attempt = useRef(0);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   /** Once disconnect() is called, this ref prevents any further reconnection
    *  attempts even from stale onclose handlers of previous WebSocket instances. */
@@ -143,25 +168,33 @@ export function useTerminalWebSocket({
     });
   }, [sessionId, sendMessage]);
 
-  const disconnect = useCallback(() => {
-    // Mark as permanently disconnected - prevents all future reconnection
-    // attempts, even from stale onclose handlers of previous WebSocket instances
-    disconnectedRef.current = true;
-    clearReconnectTimeout();
-    reconnectCountRef.current = reconnectAttempts; // Prevent reconnection
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    setIsConnected(false);
-    setIsReconnecting(false);
-  }, [clearReconnectTimeout, reconnectAttempts, sessionId]);
+  const disconnect = useCallback(
+    (retrySameAttachment = false) => {
+      attempt.current++;
+      if (!retrySameAttachment) {
+        releaseBinding.current?.();
+        releaseBinding.current = undefined;
+        recovery.current = undefined;
+      }
+      // Mark as permanently disconnected - prevents all future reconnection
+      // attempts, even from stale onclose handlers of previous WebSocket instances
+      disconnectedRef.current = true;
+      clearReconnectTimeout();
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setIsConnected(false);
+      setIsReconnecting(false);
+    },
+    [clearReconnectTimeout],
+  );
 
   // Store the effective URL for reconnections (may include cols/rows from initial connect)
   const effectiveUrlRef = useRef(url);
 
   const connect = useCallback(
-    (urlOverride?: string) => {
+    (urlOverride?: string, target?: PhysicalTarget, retryCount = 0) => {
       // Guard against both OPEN and CONNECTING states to prevent duplicate connections.
       // In desktop (Tauri) mode, getRuntimeApiConfig() is async (~50ms IPC round-trip).
       // React Strict Mode double-mounts the component, launching two async IIFEs. Both
@@ -186,19 +219,80 @@ export function useTerminalWebSocket({
         // Reset disconnected flag since connect() is always an intentional call.
         // The flag only prevents stale onclose handlers from triggering reconnection.
         disconnectedRef.current = false;
-        reconnectCountRef.current = 0;
-        const ws = new WebSocket(connectUrl);
+        const started = ++attempt.current;
+        const previous = recovery.current;
+        if (urlOverride && !target) recovery.current = undefined;
+        if (previous && !target && !urlOverride) {
+          if (!isComputerQueryScopeCurrent(previous.scope)) {
+            recovery.current = undefined;
+            return;
+          }
+          if (previous.absentError && programWindowName && workspaceId) {
+            void findReplacementTerminalWindow(
+              workspaceId,
+              programWindowName,
+              previous.id,
+              previous.scope,
+            )
+              .catch(() => undefined)
+              .then((id) => {
+                if (started !== attempt.current || disconnectedRef.current) return;
+                if (!isComputerQueryScopeCurrent(previous.scope)) {
+                  recovery.current = undefined;
+                  return;
+                }
+                if (id) connectRef.current?.(undefined, { id });
+                else onError?.(previous.absentError);
+              });
+            return;
+          }
+          target = { id: previous.id, verify: true };
+        }
+        const ownWindow =
+          workspaceId && programWindowName
+            ? getAttachedTerminalWindow(workspaceId, programWindowName, bindingView.current)
+            : undefined;
+        const explicitWindow = new URL(connectUrl).searchParams.get("tmux_window_id");
+        const boundWindow =
+          target?.id ??
+          (urlOverride ? (explicitWindow ?? ownWindow) : (ownWindow ?? explicitWindow)) ??
+          (workspaceId &&
+            programWindowName &&
+            getAttachedTerminalWindow(workspaceId, programWindowName));
+        const scope = getComputerQueryScope();
+        if (target) recovery.current = { id: target.id, scope };
+        const ws = new WebSocket(terminalReattachUrl(connectUrl, boundWindow, !urlOverride));
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
+        const finishAttach =
+          workspaceId && programWindowName
+            ? beginTerminalProgramAttach(workspaceId, programWindowName, bindingView.current)
+            : undefined;
+        releaseBinding.current = finishAttach;
+        let invalidatedWindow: string | undefined;
+        let attached = false;
+        let reportedAttachError = false;
+        let fatal = false;
+        const reportError = (error?: string) => {
+          if (target && !attached) {
+            if (reportedAttachError) return;
+            reportedAttachError = true;
+          }
+          onError?.(error);
+        };
 
         ws.onopen = () => {
           setIsConnected(true);
           setIsReconnecting(false);
-          reconnectCountRef.current = 0;
           onConnected?.();
         };
 
         ws.onmessage = (event) => {
+          if (wsRef.current !== ws || invalidatedWindow || fatal) return;
+          if (target && !isComputerQueryScopeCurrent(scope)) {
+            disconnect();
+            return;
+          }
           if (typeof event.data !== "string") {
             const bytes = readBinaryMessage(event.data);
             if (bytes?.length) {
@@ -224,13 +318,29 @@ export function useTerminalWebSocket({
                 }
                 break;
               case "terminal_created":
-                if (message.session_id === sessionId) {
-                  onAttached?.(message.snapshot);
-                }
-                break;
               case "terminal_attached":
-                // Session attached (reconnected)
-                if (message.session_id === sessionId) {
+                if (wsRef.current === ws && message.session_id === sessionId) {
+                  if (target && target.id !== message.tmux_window_id) {
+                    invalidatedWindow = target.id;
+                    ws.close();
+                    break;
+                  }
+                  const result = finishAttach?.(
+                    message.program_status,
+                    message.revision,
+                    message.tmux_window_id,
+                  );
+                  if (result === "verify-window" && message.tmux_window_id) {
+                    // This socket opened before a physical miss. Its ACK might
+                    // be queued from the old tmux server or from a host retry.
+                    invalidatedWindow = message.tmux_window_id;
+                    recovery.current = { id: invalidatedWindow, scope };
+                    ws.close();
+                    break;
+                  }
+                  recovery.current = undefined;
+                  attached = true;
+                  retryCount = 0;
                   onAttached?.(message.snapshot);
                 }
                 break;
@@ -243,18 +353,28 @@ export function useTerminalWebSocket({
               case "terminal_destroyed":
                 if (message.session_id === sessionId) {
                   // Session destroyed - no reconnect possible
-                  reconnectCountRef.current = reconnectAttempts; // Prevent reconnect
                   disconnect();
                 }
                 break;
               case "terminal_error":
-                // Fatal for this connection: attach/create already exhausted
-                // server-side retries. Do not auto-reconnect — onopen resets the
-                // reconnect counter, so reconnecting would loop forever and wipe
-                // the error UI. User can Retry manually.
-                reconnectCountRef.current = reconnectAttempts;
+                if (boundWindow && isRetiredTerminalWindow(message.error, boundWindow)) {
+                  recovery.current = { id: boundWindow, absentError: message.error, scope };
+                  if (workspaceId && programWindowName && isComputerQueryScopeCurrent(scope)) {
+                    retireMissingTerminalWindow(workspaceId, programWindowName, boundWindow);
+                  }
+                  if (!target || target.verify) {
+                    finishAttach?.();
+                    wsRef.current = null;
+                    ws.close();
+                    setIsConnected(false);
+                    connectRef.current?.();
+                    break;
+                  }
+                }
+                // Host attach/create failures have already exhausted the host's retries.
+                fatal = true;
                 clearReconnectTimeout();
-                onError?.(message.error);
+                reportError(message.error);
                 break;
             }
           } catch {
@@ -264,6 +384,14 @@ export function useTerminalWebSocket({
         };
 
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          if (
+            !workspaceId ||
+            !programWindowName ||
+            !getAttachedTerminalWindow(workspaceId, programWindowName, bindingView.current)
+          ) {
+            finishAttach?.();
+          }
           setIsConnected(false);
           onDisconnected?.();
 
@@ -273,26 +401,56 @@ export function useTerminalWebSocket({
             return;
           }
 
-          // Attempt to reconnect
-          if (reconnectCountRef.current < reconnectAttempts) {
-            reconnectCountRef.current++;
-            setIsReconnecting(true);
-            reconnectTimeoutRef.current = setTimeout(() => {
-              connectRef.current?.();
-            }, reconnectDelay * reconnectCountRef.current);
-          } else {
+          const pendingTarget = attached ? undefined : target;
+          const verify =
+            invalidatedWindow && !pendingTarget
+              ? { id: invalidatedWindow, verify: true as const }
+              : undefined;
+          const nextTarget = verify ?? pendingTarget;
+          if (nextTarget && !isComputerQueryScopeCurrent(scope)) {
             setIsReconnecting(false);
+            return;
           }
+
+          // A transport drop can retry the same target. A rejected proof, host
+          // error, or exhausted retry budget needs an explicit user action.
+          if (
+            fatal ||
+            (pendingTarget && invalidatedWindow) ||
+            (!verify && retryCount >= reconnectAttempts)
+          ) {
+            setIsReconnecting(false);
+            if (pendingTarget && wsRef.current === ws) reportError();
+            return;
+          }
+          const nextCount = verify ? 0 : retryCount + 1;
+          setIsReconnecting(true);
+          reconnectTimeoutRef.current = setTimeout(
+            () => {
+              if (wsRef.current !== ws || disconnectedRef.current) return;
+              if (nextTarget && !isComputerQueryScopeCurrent(scope)) {
+                setIsReconnecting(false);
+                return;
+              }
+              connectRef.current?.(undefined, nextTarget, nextCount);
+            },
+            reconnectDelay * Math.max(nextCount, 1),
+          );
         };
 
         ws.onerror = () => {
           // Ignore errors from sockets we intentionally closed/replaced during
           // terminal teardown or remounts. These are expected and should not
           // surface as user-facing errors in the parent dialog.
-          if (disconnectedRef.current || wsRef.current !== ws) {
+          if (
+            disconnectedRef.current ||
+            wsRef.current !== ws ||
+            (target && !isComputerQueryScopeCurrent(scope))
+          ) {
             return;
           }
-          onError?.("WebSocket connection error");
+          // The close event reports an unconfirmed target after any host error.
+          if (!target || attached) reportError("WebSocket connection error");
         };
       } catch (err) {
         onError?.(`Failed to connect: ${err}`);
@@ -300,6 +458,7 @@ export function useTerminalWebSocket({
     },
     [
       url,
+      programWindowName,
       sessionId,
       onOutput,
       onConnected,
@@ -318,21 +477,8 @@ export function useTerminalWebSocket({
     connectRef.current = connect;
   }, [connect]);
 
-  // Cleanup on unmount - must also set disconnectedRef to prevent
-  // zombie reconnections from stale onclose handlers.
-  // This cleanup runs BEFORE Terminal.tsx's disconnect() during unmount,
-  // so we need to mark as disconnected here as well.
-  useEffect(() => {
-    return () => {
-      disconnectedRef.current = true;
-      clearReconnectTimeout();
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clearReconnectTimeout]);
+  // Release the verified ID even if this mount ends between socket retries.
+  useEffect(() => () => disconnect(), [disconnect]);
 
   return {
     isConnected,

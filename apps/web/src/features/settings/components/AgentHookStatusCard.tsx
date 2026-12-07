@@ -213,8 +213,8 @@ export function AgentHookStatusCard() {
       });
   }, [hookTargetIdentity, queryScope]);
 
-  const anyInstalled = report && HOOK_TOOL_META.some((tool) => report[tool.key].installed);
-  const anyDetected = report && HOOK_TOOL_META.some((tool) => report[tool.key].detected);
+  const anyInstalled = report && HOOK_TOOL_META.some((tool) => report[tool.key]?.installed);
+  const anyDetected = report && HOOK_TOOL_META.some((tool) => report[tool.key]?.detected);
 
   return (
     <SettingsGroupCard
@@ -267,6 +267,7 @@ export function AgentHookStatusCard() {
       ) : report ? (
         HOOK_TOOL_META.map(({ key, labelKey }) => {
           const tool = report[key];
+          if (!tool) return null;
           const label = t(labelKey as never);
           const isBusy = actingTool === key;
           const statusIcon = tool.detected ? (

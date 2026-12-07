@@ -1,6 +1,7 @@
 import type { PaneAttention } from "@/features/agent/store/agent-attention-store";
 import type { AgentStatusRecord } from "@/features/agent/store/agent-status-store";
 import {
+  needsProgramAttention,
   resolveWorkspaceAgentGroupKey,
   resolveWorkspaceAgentStatusView,
   type WorkspaceAgentGroupKey,
@@ -24,6 +25,7 @@ export function sessionLiveGroupKey(
   const attentionReason = findAttentionReason(sessionId, live, panes);
   const key = resolveWorkspaceAgentGroupKey({
     agentState: live?.state ?? "idle",
+    programStatus: live?.program_status,
     attentionReason,
     groupingHoldActive,
   });
@@ -107,6 +109,7 @@ export function sessionAgentStatusView(
   const live = findLiveSession(sessionId, sessions);
   return resolveWorkspaceAgentStatusView({
     agentState: live?.state ?? "idle",
+    programStatus: live?.program_status,
     attentionReason: findAttentionReason(sessionId, live, panes),
     attentionFilterMode,
   });
@@ -127,7 +130,8 @@ export function sessionMatchesAttentionFilter(
   statusHydrated: boolean,
 ): boolean {
   const live = findLiveSession(sessionId, sessions);
-  if (findAttentionReason(sessionId, live, panes)) return true;
+  if (needsProgramAttention(live?.program_status) || findAttentionReason(sessionId, live, panes))
+    return true;
   if (!statusHydrated && (groupKey === "attention" || groupKey === "permission")) {
     return true;
   }

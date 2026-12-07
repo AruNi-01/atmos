@@ -63,7 +63,7 @@ fn resolve_control_client_name(
     client_session: &str,
     client_pid: u32,
 ) -> Result<String> {
-    let mut command = std::process::Command::new("tmux");
+    let mut command = std::process::Command::new(core_engine::tmux::tmux_bin_for_engine());
     command.args([
         "-u",
         "-f",
@@ -238,8 +238,9 @@ fn spawn_pty_reader(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_control_mode_tmux_session(
     session_id: String,
-    client_session: String,
+    client: core_engine::tmux::TmuxClientSession,
     pane_id: String,
+    mouse_fallback: Option<Arc<TmuxEngine>>,
     socket_path: String,
     cols: u16,
     rows: u16,
@@ -247,12 +248,13 @@ pub(super) fn run_control_mode_tmux_session(
     output_tx: mpsc::UnboundedSender<Vec<u8>>,
     init_tx: oneshot::Sender<Result<String>>,
 ) {
-    if let Err(error) = wait_for_tmux_session(&client_session, &socket_path) {
+    let client_session = client.name();
+    if let Err(error) = wait_for_tmux_session(client_session, &socket_path) {
         let _ = init_tx.send(Err(error));
         return;
     }
 
-    let mut command = std::process::Command::new("tmux");
+    let mut command = std::process::Command::new(core_engine::tmux::tmux_bin_for_engine());
     command
         .arg("-u")
         .arg("-T")
@@ -266,7 +268,7 @@ pub(super) fn run_control_mode_tmux_session(
         .arg(&socket_path)
         .arg("attach-session")
         .arg("-t")
-        .arg(&client_session)
+        .arg(client_session)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -316,15 +318,16 @@ pub(super) fn run_control_mode_tmux_session(
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         let mut passthrough_unwrapper = TmuxPassthroughUnwrapper::default();
-        // Observe DEC mouse modes on the live stream and persist on the pane so
-        // reattach can restore the exact protocol (including 1003 hover) instead
-        // of a fixed guess. Seed from any prior observation on this pane.
-        let tmux = TmuxEngine::new();
-        let mut mouse_modes = tmux
-            .get_pane_mouse_tracking_by_id(&reader_pane_id)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // The session-wide observer normally owns mouse state. Observe it here
+        // only if the observer could not attach.
+        let mut mouse = mouse_fallback.map(|tmux| {
+            let modes = tmux
+                .get_pane_mouse_tracking_by_id(&reader_pane_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            (tmux, modes)
+        });
 
         // Suppress %output until the caller captures the hydration snapshot.
         // Attach/resize/refresh output is tmux replaying the current viewport;
@@ -357,14 +360,16 @@ pub(super) fn run_control_mode_tmux_session(
                         // unwrapper so its state machine stays in sync
                         // with the live stream even while we drop them.
                         let data = passthrough_unwrapper.push(&data);
-                        if !data.is_empty() && mouse_modes.observe_bytes(&data) {
-                            if let Err(error) =
-                                tmux.set_pane_mouse_tracking_by_id(&reader_pane_id, &mouse_modes)
-                            {
-                                debug!(
-                                    "Failed to persist mouse tracking for {}: {}",
-                                    reader_session_id, error
-                                );
+                        if let Some((tmux, modes)) = mouse.as_mut() {
+                            if modes.observe_bytes(&data) {
+                                if let Err(error) =
+                                    tmux.set_pane_mouse_tracking_by_id(&reader_pane_id, modes)
+                                {
+                                    debug!(
+                                        "Failed to persist mouse tracking for {}: {}",
+                                        reader_session_id, error
+                                    );
+                                }
                             }
                         }
                         if !should_forward_control_output(&reader_hydration_complete) {
@@ -484,7 +489,7 @@ pub(super) fn run_control_mode_tmux_session(
     }
 
     let control_client_name =
-        match resolve_control_client_name(&socket_path, &client_session, child.id()) {
+        match resolve_control_client_name(&socket_path, client_session, child.id()) {
             Ok(name) => name,
             Err(error) => {
                 let _ = init_tx.send(Err(error));
@@ -627,7 +632,6 @@ pub(super) fn run_control_mode_tmux_session(
         let _ = handle.join();
     }
 
-    kill_tmux_client_session(&socket_path, &client_session);
     info!("tmux control session thread exited: {}", session_id);
 }
 
@@ -636,7 +640,7 @@ fn wait_for_tmux_session(session_name: &str, socket_path: &str) -> Result<()> {
     let retry_delay = std::time::Duration::from_millis(50);
 
     for attempt in 0..max_retries {
-        let mut check_cmd = std::process::Command::new("tmux");
+        let mut check_cmd = std::process::Command::new(core_engine::tmux::tmux_bin_for_engine());
         check_cmd.args([
             "-u",
             "-f",
@@ -669,23 +673,6 @@ fn write_control_command(
     stdin.write_all(command.as_bytes())?;
     stdin.write_all(b"\n")?;
     stdin.flush()
-}
-
-fn kill_tmux_client_session(socket_path: &str, client_session: &str) {
-    let mut kill_cmd = std::process::Command::new("tmux");
-    kill_cmd.args([
-        "-u",
-        "-f",
-        "/dev/null",
-        "-S",
-        socket_path,
-        "kill-session",
-        "-t",
-        client_session,
-    ]);
-    apply_utf8_env_to_tmux_command(&mut kill_cmd);
-    let _ = kill_cmd.output();
-    debug!("Killed tmux control client session: {}", client_session);
 }
 
 /// Run simple PTY session (NO tmux)

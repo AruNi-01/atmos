@@ -11,6 +11,7 @@ mod child_agent;
 mod claude_code;
 mod codex;
 mod cursor;
+mod devin;
 mod factory_droid;
 mod gemini;
 mod grok_build;
@@ -33,6 +34,7 @@ use super::agent_status::{
 pub(crate) use child_agent::{
     extract_child_agent_id, is_child_start_event, is_child_stop_event, nested_subagent_session_id,
 };
+pub use to_event::prepare_gemini_hook;
 use to_event::{
     codex_defers_permission, hook_event_key, hook_payload_is_permission,
     hook_payload_to_events_for, hook_permission_request_id, hook_tool_input,
@@ -48,16 +50,17 @@ enum HookDecisionGate {
 fn hook_decision_gate(tool: AgentToolType, payload: &Value) -> HookDecisionGate {
     let event = hook_event_key(payload);
     if tool == AgentToolType::Codex
-        && hook_payload_is_permission(payload)
+        && hook_payload_is_permission(tool, payload)
         && codex_defers_permission(payload)
     {
         return HookDecisionGate::Release;
     }
-    if hook_payload_is_permission(payload) {
+    if hook_payload_is_permission(tool, payload) {
         return HookDecisionGate::Hold;
     }
-    let tool_gate = matches!(tool, AgentToolType::Gemini | AgentToolType::Antigravity)
-        && matches!(event.as_str(), "pretooluse" | "beforetool");
+    let tool_gate = (tool == AgentToolType::Gemini
+        && matches!(event.as_str(), "pretooluse" | "beforetool"))
+        || (tool == AgentToolType::Antigravity && antigravity_pre_tool(payload));
     if tool_gate {
         HookDecisionGate::Hold
     } else {
@@ -65,20 +68,72 @@ fn hook_decision_gate(tool: AgentToolType, payload: &Value) -> HookDecisionGate 
     }
 }
 
+/// Antigravity's original CLI payload can omit its event name but includes toolCall.
+fn antigravity_pre_tool(payload: &Value) -> bool {
+    matches!(
+        antigravity::antigravity_event_name(payload).as_str(),
+        "PreToolUse" | "BeforeTool"
+    )
+}
+
+pub fn antigravity_hook_passthrough(payload: &Value) -> Value {
+    if antigravity_pre_tool(payload) {
+        serde_json::json!({ "decision": "ask" })
+    } else {
+        serde_json::json!({})
+    }
+}
+
 /// HTTP ingest context from Atmos tmux headers, mapped onto Status location.
 pub type AtmosContext = AgentStatusContext;
 
 pub struct AgentHooksService {
+    cursor_events: parking_lot::Mutex<()>,
+    terminal: std::sync::Weak<super::terminal::TerminalService>,
+    hermes_approvals: hermes::NativeApprovals,
     status: Arc<AgentStatusService>,
 }
 
 impl AgentHooksService {
     pub fn new(status: Arc<AgentStatusService>) -> Self {
-        Self { status }
+        Self {
+            status,
+            cursor_events: Default::default(),
+            terminal: Default::default(),
+            hermes_approvals: Default::default(),
+        }
     }
 
     pub fn status(&self) -> &AgentStatusService {
         &self.status
+    }
+
+    pub fn with_terminal(mut self, terminal: &Arc<super::terminal::TerminalService>) -> Self {
+        self.terminal = Arc::downgrade(terminal);
+        self
+    }
+
+    fn with_hook_owner<T>(&self, ctx: &AgentStatusContext, apply: impl FnOnce() -> T) -> Option<T> {
+        if ctx.surface != AgentSurface::Chat {
+            if let (Some(pane), Some(terminal)) = (ctx.pane_id.as_deref(), self.terminal.upgrade())
+            {
+                return terminal.with_hook_ambiguity(pane, false, apply);
+            }
+        }
+        Some(apply())
+    }
+
+    fn handle_terminal_event(
+        &self,
+        payload: &Value,
+        ctx: &AgentStatusContext,
+        tool: AgentToolType,
+        handler: impl FnOnce(&AgentStatusService, &Value, &AgentStatusContext),
+    ) {
+        self.with_hook_owner(ctx, || {
+            handler(&self.status, payload, ctx);
+            self.observe(payload, tool, ctx);
+        });
     }
 
     fn observe(&self, payload: &Value, tool: AgentToolType, ctx: &AgentStatusContext) {
@@ -90,14 +145,14 @@ impl AgentHooksService {
                     if ctx.surface != AgentSurface::Chat
                         && matches!(gate, HookDecisionGate::Hold) =>
                 {
-                    Some((request.request_id.clone(), hook_tool_input(payload)))
+                    Some((request, hook_tool_input(payload)))
                 }
                 _ => None,
             };
             self.status.observe_host(&session_id, tool, &event, ctx);
-            if let Some((request_id, tool_input)) = permission {
+            if let Some((request, tool_input)) = permission {
                 self.status
-                    .stash_hook_permission(&session_id, &request_id, tool_input);
+                    .stash_hook_permission(&session_id, request, tool_input);
             }
         }
         if ctx.surface != AgentSurface::Chat && matches!(gate, HookDecisionGate::Release) {
@@ -105,17 +160,14 @@ impl AgentHooksService {
         }
         if ctx.surface != AgentSurface::Chat
             && matches!(gate, HookDecisionGate::Hold)
-            && !hook_payload_is_permission(payload)
+            && !hook_payload_is_permission(tool, payload)
         {
             let request = permission_request_from_hook(payload);
             self.status.present_hook_permission(&session_id, &request);
-            self.status.stash_hook_permission(
-                &session_id,
-                &request.request_id,
-                hook_tool_input(payload),
-            );
+            self.status
+                .stash_hook_permission(&session_id, &request, hook_tool_input(payload));
         }
-        if let Some(native) = lead_native_session_id(payload) {
+        if let Some(native) = lead_native_session_id(payload, tool) {
             self.status.note_native_session(
                 &session_id,
                 native,
@@ -134,77 +186,137 @@ impl AgentHooksService {
         if ctx.surface == AgentSurface::Chat {
             return None;
         }
-        match hook_decision_gate(tool, payload) {
+        self.with_hook_owner(ctx, || match hook_decision_gate(tool, payload) {
             HookDecisionGate::Ignore => None,
             HookDecisionGate::Release => Some(HookPermissionOpen::Immediate(serde_json::json!({}))),
             HookDecisionGate::Hold => {
                 let request_id = hook_permission_request_id(payload);
                 self.status
-                    .open_permission_wait(&request_id)
+                    .open_permission_wait(&resolve_session_id(payload, tool, ctx), &request_id)
                     .map(HookPermissionOpen::Wait)
             }
-        }
+        })
+        .flatten()
     }
 
     pub fn handle_claude_code_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        claude_code::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::ClaudeCode, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::ClaudeCode,
+            claude_code::handle_event,
+        );
     }
 
     pub fn handle_codex_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        codex::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Codex, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Codex, codex::handle_event);
     }
 
     pub fn handle_cursor_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        cursor::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Cursor, ctx);
+        // Cursor can deliver its background sessionStart concurrently with prompt submission.
+        // Bind the native session and update occupancy together before accepting the next hook.
+        let _guard = self.cursor_events.lock();
+        let watch = self
+            .with_hook_owner(ctx, || match cursor::scope(&self.status, payload, ctx) {
+                cursor::Scope::Stale => None,
+                cursor::Scope::ParallelTool(updated) => {
+                    self.observe(payload, AgentToolType::Cursor, ctx);
+                    updated.map(Some)
+                }
+                cursor::Scope::Current => {
+                    if !cursor::handle_event(&self.status, payload, ctx) {
+                        return None;
+                    }
+                    self.observe(payload, AgentToolType::Cursor, ctx);
+                    cursor::replaces_shell_watch(payload).then(|| cursor::shell_tool(payload))
+                }
+            })
+            .flatten();
+        // The watch validates the physical observer again and takes the title hub's pane lock.
+        if let (Some(tools), Some(pane), Some(terminal)) =
+            (watch, ctx.pane_id.as_deref(), self.terminal.upgrade())
+        {
+            terminal.watch_cursor_shell(pane, tools, &self.status);
+        }
     }
 
     pub fn handle_gemini_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        gemini::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Gemini, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Gemini, gemini::handle_event);
     }
 
     pub fn handle_antigravity_event(&self, payload: &Value, ctx: &AgentStatusContext) {
         let payload = antigravity::with_inferred_event_name(payload);
-        antigravity::handle_event(&self.status, &payload, ctx);
-        self.observe(&payload, AgentToolType::Antigravity, ctx);
+        self.handle_terminal_event(
+            &payload,
+            ctx,
+            AgentToolType::Antigravity,
+            antigravity::handle_event,
+        );
     }
 
     pub fn handle_factory_droid_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        factory_droid::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::FactoryDroid, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::FactoryDroid,
+            factory_droid::handle_event,
+        );
     }
 
     pub fn handle_kiro_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        kiro::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Kiro, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Kiro, kiro::handle_event);
+    }
+
+    pub fn handle_devin_event(&self, payload: &Value, ctx: &AgentStatusContext) {
+        self.handle_terminal_event(payload, ctx, AgentToolType::Devin, devin::handle_event);
+    }
+
+    pub fn handle_kilo_event(&self, payload: &Value, ctx: &AgentStatusContext) {
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Kilocode,
+            |status, payload, ctx| {
+                opencode::handle_provider_event(status, payload, ctx, AgentToolType::Kilocode)
+            },
+        );
     }
 
     pub fn handle_opencode_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        opencode::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Opencode, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Opencode,
+            opencode::handle_event,
+        );
     }
 
     pub fn handle_ampcode_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        ampcode::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Ampcode, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Ampcode, ampcode::handle_event);
     }
 
     pub fn handle_pi_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        pi::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Pi, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Pi, pi::handle_event);
     }
 
     pub fn handle_hermes_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        hermes::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Hermes, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Hermes,
+            |status, payload, ctx| {
+                hermes::handle_event(status, &self.hermes_approvals, payload, ctx)
+            },
+        );
     }
 
     pub fn handle_grok_build_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        grok_build::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::GrokBuild, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::GrokBuild,
+            grok_build::handle_event,
+        );
     }
 }
 
@@ -217,7 +329,7 @@ pub(crate) fn resolve_session_id(
     if let Some(ref pane_id) = ctx.pane_id {
         return pane_id.clone();
     }
-    extract_session_id(payload)
+    extract_session_id(payload, tool)
         .map(String::from)
         .unwrap_or_else(|| {
             let cwd = extract_cwd(payload).unwrap_or("unknown");
@@ -244,8 +356,8 @@ pub(crate) fn extract_cwd(payload: &Value) -> Option<&str> {
 /// Lead-session GUID. A Grok child event puts the child session on `sessionId`
 /// together with `subagentType`, and an explicit child id that equals the
 /// session id is that child, not the lead.
-fn lead_native_session_id(payload: &Value) -> Option<&str> {
-    let sid = extract_session_id(payload)?.trim();
+fn lead_native_session_id(payload: &Value, tool: AgentToolType) -> Option<&str> {
+    let sid = extract_session_id(payload, tool)?.trim();
     if sid.is_empty() {
         return None;
     }
@@ -258,12 +370,16 @@ fn lead_native_session_id(payload: &Value) -> Option<&str> {
     Some(sid)
 }
 
-fn extract_session_id(payload: &Value) -> Option<&str> {
+fn extract_session_id(payload: &Value, tool: AgentToolType) -> Option<&str> {
     payload
         .get("session_id")
         .and_then(|v| v.as_str())
         .or_else(|| payload.get("sessionId").and_then(|v| v.as_str()))
         .or_else(|| payload.get("chat_id").and_then(|v| v.as_str()))
+        .or_else(|| match tool {
+            AgentToolType::Cursor => payload["conversation_id"].as_str(),
+            _ => None,
+        })
 }
 
 pub fn terminal_hook_context(mut ctx: AgentStatusContext) -> AgentStatusContext {
@@ -443,14 +559,6 @@ mod observer_align_tests {
         }
 
         match spec.label {
-            "gemini" | "antigravity" => {
-                send(event("Notification", false, json!({})));
-                assert!(
-                    status.get_all_activity()[0].pending_permission.is_some(),
-                    "{} notification should be permission",
-                    spec.label
-                );
-            }
             "factory" => {
                 let before = status.get_all_activity()[0]
                     .turns
@@ -664,6 +772,121 @@ mod observer_align_tests {
     }
 
     #[test]
+    fn opencode_plugin_wait_survives_other_work_and_releases_by_pane_and_request() {
+        let status = Arc::new(AgentStatusService::new());
+        let hooks = AgentHooksService::new(status.clone());
+        let pane = |id: &str| {
+            terminal_hook_context(AgentStatusContext {
+                pane_id: Some(id.into()),
+                context_id: Some("ws".into()),
+                ..Default::default()
+            })
+        };
+        let first = pane("ws:1");
+        let second = pane("ws:2");
+        let arm = |ctx: &AgentStatusContext, id: &str| {
+            let event = json!({"hook_event_name":"PermissionRequest","tool_name":"bash","tool_use_id":id,
+                "session_id":"native-a","tool_input":{"command":"touch marker"}});
+            hooks.handle_opencode_event(&event, ctx);
+            let Some(super::HookPermissionOpen::Wait(wait)) =
+                hooks.open_permission_wait(&event, super::AgentToolType::Opencode, ctx)
+            else {
+                panic!("expected native request");
+            };
+            wait
+        };
+        let state = |pane: &str| {
+            status
+                .get_all_sessions()
+                .into_iter()
+                .find(|row| row.session_id == pane)
+                .unwrap()
+                .state
+        };
+        let mut first_wait = arm(&first, "request");
+        let mut other_wait = arm(&second, "request");
+        let later = arm(&first, "second");
+        assert!(!status.respond_hook_permission("", "", "allow_once"));
+        assert!(!status.respond_hook_permission("", "request", "allow_once"));
+        assert!(!status.respond_hook_permission("ws:1", "", "allow_once"));
+        for other_event in [
+            json!({"type":"session.idle","properties":{"sessionID":"native-b"}}),
+            json!({"type":"tool.execute.before","input":{"tool":"bash"}}),
+        ] {
+            hooks.handle_opencode_event(&other_event, &first);
+            assert_eq!(state("ws:1"), AgentOccupancy::PermissionRequest);
+        }
+        hooks.handle_opencode_event(
+            &json!({"type":"permission.replied","properties":{
+            "requestID":"request","reply":"reject","sessionID":"native-a"}}),
+            &first,
+        );
+        assert_eq!(state("ws:1"), AgentOccupancy::PermissionRequest);
+        assert!(matches!(
+            first_wait.rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        let activity = status
+            .get_all_activity()
+            .into_iter()
+            .find(|a| a.session_id == "ws:1")
+            .unwrap();
+        assert_eq!(activity.pending_permission.unwrap().request_id, "second");
+        assert!(matches!(
+            other_wait.rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        hooks.handle_opencode_event(
+            &json!({"type":"permission.replied","properties":{
+            "requestID":"second","reply":"once","sessionID":"native-a"}}),
+            &first,
+        );
+        assert_eq!(state("ws:1"), AgentOccupancy::Running);
+        assert_eq!(state("ws:2"), AgentOccupancy::PermissionRequest);
+        drop(later);
+        assert!(status.respond_hook_permission("ws:2", "request", "allow_once"));
+        assert_eq!(state("ws:2"), AgentOccupancy::Running);
+        assert!(other_wait.rx.try_recv().unwrap().allow);
+    }
+
+    #[test]
+    fn antigravity_legacy_and_camel_case_tool_payloads_keep_decisions_valid() {
+        let status = Arc::new(AgentStatusService::new());
+        let hooks = AgentHooksService::new(status.clone());
+        let ctx = terminal_hook_context(AgentStatusContext {
+            pane_id: Some("ws:agy".into()),
+            ..Default::default()
+        });
+        for with_name in [true, false] {
+            let mut event = json!({"toolCall":{"id":"a","name":"run_command","args":{"CommandLine":"touch marker"}}});
+            if with_name {
+                event["hookEventName"] = json!("PreToolUse");
+            }
+            hooks.handle_antigravity_event(&event, &ctx);
+            let Some(super::HookPermissionOpen::Wait(mut wait)) =
+                hooks.open_permission_wait(&event, super::AgentToolType::Antigravity, &ctx)
+            else {
+                panic!("missing Antigravity decision");
+            };
+            let activity = status.get_all_activity().remove(0);
+            assert_eq!(
+                activity.pending_permission.unwrap().description,
+                "touch marker"
+            );
+            assert!(status.respond_hook_permission("ws:agy", "a", "allow_once"));
+            assert!(wait.rx.try_recv().unwrap().allow);
+            assert_eq!(
+                super::antigravity_hook_passthrough(&event),
+                json!({"decision":"ask"})
+            );
+        }
+        assert_eq!(
+            super::antigravity_hook_passthrough(&json!({"hookEventName":"Stop"})),
+            json!({})
+        );
+    }
+
+    #[test]
     fn observer_opencode_permission_replied_deny_ends_the_turn() {
         for response in ["reject", "deny"] {
             let status = Arc::new(AgentStatusService::new());
@@ -698,32 +921,71 @@ mod observer_align_tests {
     }
 
     #[test]
-    fn observer_gemini_and_antigravity_notification_message_is_permission() {
-        type HookCaseHandler = fn(&AgentHooksService, &Value, &AgentStatusContext);
-        let cases: [(&str, HookCaseHandler); 2] = [
-            ("gemini", AgentHooksService::handle_gemini_event),
-            ("antigravity", AgentHooksService::handle_antigravity_event),
+    fn native_prompts_do_not_hold_pane_permission_after_the_tool_or_turn_ends() {
+        use super::{AgentToolType, HookPermissionOpen};
+        type Handler = fn(&AgentHooksService, &Value, &AgentStatusContext);
+        let cases: [(AgentToolType, Handler, &str, &str, &str); 2] = [
+            (
+                AgentToolType::Gemini,
+                AgentHooksService::handle_gemini_event,
+                "BeforeTool",
+                "AfterTool",
+                "AfterAgent",
+            ),
+            (
+                AgentToolType::Antigravity,
+                AgentHooksService::handle_antigravity_event,
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+            ),
         ];
-        for (label, handle) in cases {
+        for (tool, handle, pre, post, end) in cases {
             let status = Arc::new(AgentStatusService::new());
-            let service = AgentHooksService::new(status.clone());
+            let hooks = AgentHooksService::new(status.clone());
             let ctx = terminal_hook_context(AgentStatusContext {
-                pane_id: Some(format!("ws-1:{label}-hello")),
-                context_id: Some("ws-1".into()),
-                ..AgentStatusContext::default()
+                pane_id: Some("ws:pane".into()),
+                ..Default::default()
             });
-            handle(
-                &service,
-                &json!({
-                    "hook_event_name": "Notification",
-                    "message": "hello",
-                }),
-                &ctx,
-            );
-            assert!(
-                status.get_all_activity()[0].pending_permission.is_some(),
-                "{label} notification should be a permission"
-            );
+            let send = |name: &str, mut payload: Value| {
+                payload["hook_event_name"] = json!(name);
+                handle(&hooks, &payload, &ctx);
+                hooks.open_permission_wait(&payload, tool, &ctx)
+            };
+            let state = || status.get_all_sessions()[0].state;
+            send("BeforeAgent", json!({"prompt": "verify"}));
+            let native_prompt = json!({
+                "notification_type": "ToolPermission",
+                "message": "Execute shell command?",
+                "details": { "command": "touch marker" },
+            });
+            assert!(send("Notification", native_prompt).is_none());
+            assert_eq!(state(), AgentOccupancy::PermissionRequest);
+            assert!(status.get_all_activity()[0].pending_permission.is_none());
+
+            let tool_call = json!({"tool_name": "shell", "tool_use_id": "call", "tool_input": {"command": "touch marker"}});
+            let Some(HookPermissionOpen::Wait(mut wait)) = send(pre, tool_call.clone()) else {
+                panic!("missing {tool} decision callback");
+            };
+            assert!(status.get_all_activity()[0].pending_permission.is_some());
+            assert!(status.respond_hook_permission("ws:pane", "call", "allow_once"));
+            assert!(wait.rx.try_recv().unwrap().allow);
+            send(post, tool_call);
+            assert_eq!(state(), AgentOccupancy::Running);
+            send(end, json!({"prompt_response": "VERIFIED"}));
+
+            for info in [
+                json!({"notificationType":"PermissionGranted"}),
+                json!({"notification_type":"info", "message":"Permission granted"}),
+                json!({"message":"hello"}),
+                json!({}),
+            ] {
+                assert!(send("Notification", info).is_none());
+                assert_eq!(state(), AgentOccupancy::Idle);
+                let activity = &status.get_all_activity()[0];
+                assert!(activity.pending_permission.is_none());
+                assert_eq!(activity.last_state, AgentOccupancy::Idle);
+            }
         }
     }
 }

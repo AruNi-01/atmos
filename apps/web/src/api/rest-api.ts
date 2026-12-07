@@ -628,6 +628,8 @@ export interface AgentHookInstallReport {
   factory_droid: AgentHookToolStatus;
   kiro: AgentHookToolStatus;
   opencode: AgentHookToolStatus;
+  devin?: AgentHookToolStatus;
+  kilocode?: AgentHookToolStatus;
   ampcode: AgentHookToolStatus;
   pi: AgentHookToolStatus;
   hermes: AgentHookToolStatus;

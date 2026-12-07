@@ -1,3 +1,5 @@
+import type { ComputerQueryScope } from "@/api/query/query-scope";
+
 /**
  * Attach failed because that tmux *window* is gone, while the workspace
  * session is still there.
@@ -19,4 +21,30 @@ export function isRecoverableTerminalAttachMiss(error: string): boolean {
     return true;
   }
   return false;
+}
+
+/** A failed index check or an unavailable tmux server cannot prove the expected window is gone. */
+export function isRetiredTerminalWindow(error: string, expectedId?: string): boolean {
+  return Boolean(
+    expectedId && error.endsWith(`tmux window ${expectedId} is absent from this workspace`),
+  );
+}
+
+export async function findReplacementTerminalWindow(
+  workspace: string,
+  name: string,
+  retired: string,
+  scope: ComputerQueryScope,
+): Promise<string | undefined> {
+  const { wsRequestForComputerScope } = await import("@/api/ws/request");
+  const { candidates } = await wsRequestForComputerScope(scope, "terminal_workspace_candidates", {
+    workspace_id: workspace,
+  });
+  const ids = new Set(
+    candidates
+      .filter((row) => row.workspace_id === workspace && row.tmux_window_name === name)
+      .map((row) => row.tmux_window_id),
+  );
+  const [id] = ids;
+  return ids.size === 1 && id && id !== retired ? id : undefined;
 }

@@ -31,6 +31,13 @@ describe("agent status occupancy fingerprints", () => {
     expect(sessionsOccupancyFingerprint(first)).not.toBe(sessionsOccupancyFingerprint(second));
   });
 
+  it("invalidates the Footer when only the resolved provider changes", () => {
+    const row = session({ session_id: "ws:1", state: "idle", program_status: { state: "done" } });
+    const before = new Map([[row.session_id, { ...row, provider_id: "claude" }]]);
+    const after = new Map([[row.session_id, { ...row, provider_id: "custom" }]]);
+    expect(sessionsOccupancyFingerprint(before)).not.toBe(sessionsOccupancyFingerprint(after));
+  });
+
   it("changes when a watched context starts running", () => {
     const idle = new Map<string, AgentStatusRecord>([
       ["a", session({ session_id: "a", state: "idle", context_id: "ws-a" })],

@@ -274,6 +274,14 @@ impl AgentStatusService {
         self.activity.read().values().cloned().collect()
     }
 
+    pub(crate) fn native_session_id(&self, pane_id: &str, tool: AgentToolType) -> Option<String> {
+        self.activity
+            .read()
+            .get(pane_id)
+            .filter(|activity| activity.tool == tool)
+            .and_then(|activity| activity.native_session_id.clone())
+    }
+
     /// Remember the vendor session GUID so the drawer can load that Agent Session.
     /// A later lead id replaces the previous one (the pane resumed a new CLI session).
     pub(crate) fn note_native_session(
@@ -341,7 +349,7 @@ impl AgentStatusService {
             let sessions = self.sessions.read();
             match sessions.get(session_id) {
                 Some(s) if s.tool == tool => s.clone(),
-                Some(s) if s.state != AgentOccupancy::Idle => return,
+                Some(s) if s.program_status.is_some() || s.state != AgentOccupancy::Idle => return,
                 _ => occupancy_bind(session_id, tool, ctx),
             }
         };
@@ -371,6 +379,15 @@ impl AgentStatusService {
             session_idle,
             session.project_path.as_deref(),
         );
+
+        // Progress or a native reply from another tool can arrive while this
+        // pane is still waiting. Keep its actionable request in the snapshot.
+        if next.pending_permission.is_none() {
+            if let Some(pending) = self.pending_hook_permission(session_id) {
+                next.pending_permission = Some(pending);
+                next.live_kind = AgentLiveKind::Permission;
+            }
+        }
 
         let changed = previous
             .as_ref()
@@ -481,6 +498,11 @@ fn occupancy_bind(
     ctx: &AgentStatusContext,
 ) -> AgentStatusRecord {
     AgentStatusRecord {
+        hook_completed: false,
+        program_status: None,
+        held_for_hook_wait: false,
+        underlying_hook_state: None,
+        cursor_shell: None,
         session_id: session_id.to_string(),
         tool,
         state: AgentOccupancy::Running,
