@@ -112,3 +112,5 @@ Two simultaneous Web views of the same terminal now retain separate attachment l
 All 43 focused Web tests and 1,470 Rust tests passed. Repeated tests of the mounted WebSocket hook passed 24 times, and the host cleanup regression retained the original master pane PID.
 
 The eighth review exercised a tmux server restart while the main socket stays connected. A versioned title that arrives before attach is held until the new connection confirms the same physical window and revision. Two simultaneous views and unversioned or delayed frames are covered. The independent review passed and the final focused suite passed 49 tests.
+
+The ninth review covered a pending terminal acknowledgement after the main socket reconnects. A pane with conflicting evidence rechecks the exact physical window before displaying the title, status or snapshot. If the host confirms that window has closed, the existing workspace lookup can select one unique replacement. The focused Web tests passed all 57 cases, and the mounted hook scenarios passed 120 repeated cases.

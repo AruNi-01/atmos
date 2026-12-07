@@ -269,10 +269,12 @@ export function beginTerminalProgramAttach(
     if (!detached && ticket.received) return;
     const history = windowId ? physicalWindowHistory(workspace, windowId) : undefined;
     const missing = typeof history === "object" ? history : undefined;
-    if (detached || (windowId && ticket.invalidWindows?.has(windowId))) {
+    const invalidated = windowId && ticket.invalidWindows?.has(windowId);
+    if (detached || invalidated) {
       feed.attachments.delete(view);
       releaseWindow(feed, ticket.windowId);
       reconcileAttachments(feed, paneId);
+      if (invalidated) return "verify-window";
       return;
     }
     ticket.received = true;

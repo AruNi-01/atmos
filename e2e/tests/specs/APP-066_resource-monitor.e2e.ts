@@ -275,56 +275,29 @@ function sessionRoot(
   );
 }
 
-async function expandClosedGroupRows(popover: import("@playwright/test").Locator): Promise<void> {
-  const closed = popover.locator(
-    "[data-resource-monitor-table] button[aria-expanded='false']:not([data-resource-monitor-session-trigger]):not([data-resource-monitor-host-trigger]):not([data-resource-monitor-atmos-trigger]):not([data-resource-monitor-disk-trigger])",
-  );
-  if ((await closed.count()) > 0) {
-    await closed.first().click();
-  }
-}
-
 async function revealLocatableSessionButton(
   popover: import("@playwright/test").Locator,
-  page: import("@playwright/test").Page,
-  sessionId?: string,
+  projectId: string,
+  workspaceId: string,
+  sessionId: string,
 ): Promise<import("@playwright/test").Locator> {
-  const sessionButton = sessionId
-    ? sessionRoot(popover, sessionId)
-        .locator("[data-resource-monitor-session-locate]")
-        .or(sessionRoot(popover, sessionId).getByRole("button", { name: /Show this terminal/ }))
-    : popover.getByRole("button", { name: /Show this terminal/ });
-  try {
-    await expect
-      .poll(
-        async () => {
-          if ((await sessionButton.count()) > 0 && (await sessionButton.first().isVisible())) {
-            return "visible";
-          }
-          await expandClosedGroupRows(popover);
-          return "expanded";
-        },
-        { timeout: 45_000 },
-      )
-      .toBe("visible");
-  } catch {
-    const terminal = await readTerminalAttachState(page);
-    const hierarchy = (
-      await popover
-        .locator("[data-resource-monitor-table]")
-        .innerText()
-        .catch(() => "")
-    )
-      .replace(/\s+/g, " ")
-      .slice(0, 400);
-    throw new Error(
-      `no locatable Resource Monitor session (aria Show this terminal). ` +
-        `visible terminal=${terminal.status}${terminal.errorText ? ` (${terminal.errorText})` : ""}; ` +
-        `hierarchy=${hierarchy || "empty"}`,
-    );
+  const project = popover.locator(`[data-resource-monitor-project="${quoteAttr(projectId)}"]`);
+  const workspace = popover.locator(
+    `[data-resource-monitor-workspace="${quoteAttr(workspaceId)}"]`,
+  );
+  for (const group of [project, workspace]) {
+    await expect(group).toBeVisible({ timeout: 45_000 });
+    if ((await group.getAttribute("aria-expanded")) === "false") {
+      await group.click();
+    }
   }
-  await sessionButton.first().scrollIntoViewIfNeeded();
-  return sessionButton.first();
+
+  const row = sessionRoot(popover, sessionId);
+  const locate = { name: /Show this terminal/ };
+  // A session without process rows is itself the locate button.
+  const button = row.and(popover.getByRole("button", locate)).or(row.getByRole("button", locate));
+  await expect(button).toBeVisible({ timeout: 45_000 });
+  return button;
 }
 
 async function expandSessionProcesses(
@@ -615,7 +588,12 @@ test.describe("APP-066 resource monitor", () => {
         timeout: 30_000,
       });
 
-      const sessionButton = await revealLocatableSessionButton(popover, page, target.sessionId);
+      const sessionButton = await revealLocatableSessionButton(
+        popover,
+        projectGuid,
+        createdGuid,
+        target.sessionId,
+      );
       await expect(sessionButton).toBeVisible();
       await expect(sessionButton).toHaveAttribute("aria-label", /Show this terminal/);
       await expect(sessionRoot(popover, target.sessionId).locator("svg.lucide-locate")).toHaveCount(
@@ -782,31 +760,7 @@ test.describe("APP-066 resource monitor", () => {
         timeout: 30_000,
       });
 
-      const workspaceTrigger = popover.locator(
-        `[data-resource-monitor-workspace="${quoteAttr(createdGuid)}"]`,
-      );
-      await expect
-        .poll(
-          async () => {
-            if ((await workspaceTrigger.count()) > 0) return "ready";
-            await expandClosedGroupRows(popover);
-            return "expanding";
-          },
-          { timeout: 45_000 },
-        )
-        .toBe("ready");
-      if ((await workspaceTrigger.getAttribute("aria-expanded")) === "false") {
-        await workspaceTrigger.click();
-      }
-
-      const resourcesTrigger = popover.locator("[data-resource-monitor-project-resources]");
-      if ((await resourcesTrigger.count()) > 0) {
-        if ((await resourcesTrigger.getAttribute("aria-expanded")) === "false") {
-          await resourcesTrigger.click();
-        }
-      }
-
-      await revealLocatableSessionButton(popover, page, target.sessionId);
+      await revealLocatableSessionButton(popover, projectGuid, createdGuid, target.sessionId);
       await expandSessionProcesses(popover, target.sessionId);
 
       const processRows = sessionRoot(popover, target.sessionId).locator(

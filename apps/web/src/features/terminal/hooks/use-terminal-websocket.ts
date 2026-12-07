@@ -21,6 +21,8 @@ import {
 } from "../lib/terminal-attach-recover";
 import { terminalReattachUrl } from "../lib/terminal-ws-url";
 
+type PhysicalTarget = { id: string; verify?: true };
+
 interface UseTerminalWebSocketOptions {
   programWindowName?: string;
   url: string;
@@ -64,7 +66,7 @@ export function useTerminalWebSocket({
   workspaceId,
 }: UseTerminalWebSocketOptions): UseTerminalWebSocketReturn {
   const wsRef = useRef<WebSocket | null>(null);
-  const connectRef = useRef<((urlOverride?: string, replacement?: string) => void) | null>(null);
+  const connectRef = useRef<((urlOverride?: string, target?: PhysicalTarget) => void) | null>(null);
   const bindingView = useRef({});
   const releaseBinding = useRef<(() => void) | undefined>(undefined);
   const retired = useRef<{ id: string; error: string; scope: ComputerQueryScope } | undefined>(
@@ -191,7 +193,7 @@ export function useTerminalWebSocket({
   const effectiveUrlRef = useRef(url);
 
   const connect = useCallback(
-    (urlOverride?: string, replacement?: string) => {
+    (urlOverride?: string, target?: PhysicalTarget) => {
       // Guard against both OPEN and CONNECTING states to prevent duplicate connections.
       // In desktop (Tauri) mode, getRuntimeApiConfig() is async (~50ms IPC round-trip).
       // React Strict Mode double-mounts the component, launching two async IIFEs. Both
@@ -219,7 +221,7 @@ export function useTerminalWebSocket({
         reconnectCountRef.current = 0;
         const started = ++attempt.current;
         const missing = retired.current;
-        if (missing && !replacement && programWindowName && workspaceId) {
+        if (missing && !target && programWindowName && workspaceId) {
           void findReplacementTerminalWindow(
             workspaceId,
             programWindowName,
@@ -233,7 +235,7 @@ export function useTerminalWebSocket({
                 retired.current = undefined;
                 return;
               }
-              if (id) connectRef.current?.(undefined, id);
+              if (id) connectRef.current?.(undefined, { id });
               else onError?.(missing.error);
             });
           return;
@@ -244,7 +246,7 @@ export function useTerminalWebSocket({
             : undefined;
         const explicitWindow = new URL(connectUrl).searchParams.get("tmux_window_id");
         const boundWindow =
-          replacement ??
+          target?.id ??
           (urlOverride ? (explicitWindow ?? ownWindow) : (ownWindow ?? explicitWindow)) ??
           (workspaceId &&
             programWindowName &&
@@ -258,6 +260,8 @@ export function useTerminalWebSocket({
             ? beginTerminalProgramAttach(workspaceId, programWindowName, bindingView.current)
             : undefined;
         releaseBinding.current = finishAttach;
+        let invalidatedWindow: string | undefined;
+        let attached = false;
 
         ws.onopen = () => {
           setIsConnected(true);
@@ -267,7 +271,11 @@ export function useTerminalWebSocket({
         };
 
         ws.onmessage = (event) => {
-          if (wsRef.current !== ws) return;
+          if (wsRef.current !== ws || invalidatedWindow) return;
+          if (target && !isComputerQueryScopeCurrent(scope)) {
+            disconnect();
+            return;
+          }
           if (typeof event.data !== "string") {
             const bytes = readBinaryMessage(event.data);
             if (bytes?.length) {
@@ -295,8 +303,25 @@ export function useTerminalWebSocket({
               case "terminal_created":
               case "terminal_attached":
                 if (wsRef.current === ws && message.session_id === sessionId) {
+                  if (target && target.id !== message.tmux_window_id) {
+                    invalidatedWindow = target.id;
+                    ws.close();
+                    break;
+                  }
                   retired.current = undefined;
-                  finishAttach?.(message.program_status, message.revision, message.tmux_window_id);
+                  const result = finishAttach?.(
+                    message.program_status,
+                    message.revision,
+                    message.tmux_window_id,
+                  );
+                  if (result === "verify-window" && message.tmux_window_id) {
+                    // This socket opened before a physical miss. Its ACK might
+                    // be queued from the old tmux server or from a host retry.
+                    invalidatedWindow = message.tmux_window_id;
+                    ws.close();
+                    break;
+                  }
+                  attached = true;
                   onAttached?.(message.snapshot);
                 }
                 break;
@@ -315,7 +340,7 @@ export function useTerminalWebSocket({
                 break;
               case "terminal_error":
                 if (
-                  !replacement &&
+                  (!target || target.verify) &&
                   boundWindow &&
                   isRetiredTerminalWindow(message.error, boundWindow)
                 ) {
@@ -363,12 +388,23 @@ export function useTerminalWebSocket({
             return;
           }
 
-          // Attempt to reconnect
-          if (reconnectCountRef.current < reconnectAttempts) {
+          // Each invalidated handshake gets one fresh, exact-ID attempt after
+          // the old socket closes. A failed proof must not retry by name.
+          if (target && !attached) {
+            setIsReconnecting(false);
+            return;
+          }
+          const verify = invalidatedWindow;
+          if (verify || reconnectCountRef.current < reconnectAttempts) {
             reconnectCountRef.current++;
             setIsReconnecting(true);
             reconnectTimeoutRef.current = setTimeout(() => {
-              connectRef.current?.();
+              if (wsRef.current !== ws || disconnectedRef.current) return;
+              if (verify && !isComputerQueryScopeCurrent(scope)) {
+                setIsReconnecting(false);
+                return;
+              }
+              connectRef.current?.(undefined, verify ? { id: verify, verify: true } : undefined);
             }, reconnectDelay * reconnectCountRef.current);
           } else {
             setIsReconnecting(false);
@@ -379,7 +415,11 @@ export function useTerminalWebSocket({
           // Ignore errors from sockets we intentionally closed/replaced during
           // terminal teardown or remounts. These are expected and should not
           // surface as user-facing errors in the parent dialog.
-          if (disconnectedRef.current || wsRef.current !== ws) {
+          if (
+            disconnectedRef.current ||
+            wsRef.current !== ws ||
+            (target && !isComputerQueryScopeCurrent(scope))
+          ) {
             return;
           }
           onError?.("WebSocket connection error");

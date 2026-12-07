@@ -9,6 +9,7 @@ import {
   applyServerTerminalTitle,
   clearTerminalProgramStatuses,
   getAttachedTerminalWindow,
+  retireMissingTerminalWindow,
 } from "../terminal-server-title";
 import { useTerminalProgramStatuses } from "../../store/terminal-program-status-store";
 
@@ -351,3 +352,158 @@ domTest(
     expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
   },
 );
+
+for (const outcome of [
+  "same revision",
+  "new revision",
+  "absent",
+  "unique replacement",
+  "replacement failed",
+  "different window",
+  "scope change",
+  "invalidated again",
+]) {
+  domTest(
+    `a pre-miss PTY ACK after main reconnect requires one exact window check (${outcome})`,
+    async (root) => {
+      const before = useConnectionStore.getState();
+      const wsBefore = useWebSocketStore.getState();
+      const unique = outcome === "unique replacement" || outcome === "replacement failed";
+      const requests: unknown[] = [];
+      const send = async (action: string, data: unknown) => {
+        requests.push([action, data]);
+        return {
+          candidates: (unique ? ["@9", "@9"] : ["@8", "@9"]).map((id) => ({
+            workspace_id: "w",
+            tmux_window_name: "pane",
+            tmux_window_id: id,
+          })),
+        };
+      };
+      useWebSocketStore.setState({
+        connectionState: "connected",
+        send: send as typeof wsBefore.send,
+      });
+      const errors: string[] = [];
+      const views: string[] = [];
+      let controls!: ReturnType<typeof useTerminalWebSocket>;
+      function Pane() {
+        const current = useTerminalWebSocket({
+          url: "ws://localhost/ws/terminal/sess?workspace_id=w&tmux_window_name=pane",
+          sessionId: "sess",
+          workspaceId: "w",
+          programWindowName: "pane",
+          onOutput: () => {},
+          onAttached: () => {
+            views.push("attached");
+          },
+          onError: (error) => {
+            errors.push(error);
+            progress.dispatchEvent(new Event("error"));
+          },
+          reconnectDelay: 1,
+          reconnectAttempts: 0,
+        });
+        useEffect(() => {
+          controls = current;
+        });
+        return null;
+      }
+      const row = (id: string, revision: number) =>
+        applyServerTerminalTitle({
+          workspace_id: "w",
+          tmux_window_name: "pane",
+          tmux_window_id: id,
+          session_id: "sess",
+          revision,
+          program_status: { state: "blocked", kind: "permission", app: "pi" },
+          osc_title: "Review " + id,
+          session_title: "Review " + id,
+          dynamic_title: "pi",
+        });
+      const ack = (socket: TestSocket, id: string, revision: number, state: string) =>
+        socket.receive({
+          type: "terminal_attached",
+          tmux_window_id: id,
+          revision,
+          program_status:
+            state === "blocked" ? { app: "pi", state, kind: "permission" } : { app: "pi", state },
+        });
+      try {
+        await act(async () => root.render(<Pane />));
+        await act(async () => controls.connect());
+        const old = TestSocket.sockets[0]!;
+        await act(async () => {
+          retireMissingTerminalWindow("w", "pane", "@2");
+          clearTerminalProgramStatuses(true);
+          row("@2", 21);
+          row("@3", 24);
+          ack(old, "@2", outcome === "same revision" ? 21 : 12, "done");
+        });
+        expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+        expect(useTerminalProgramStatuses.getState().get("w:pane")).toBeUndefined();
+        expect(views).toBeEmpty();
+        expect(old.readyState).toBe(3);
+        await act(async () => {
+          await until("socket", () => old.drop());
+        });
+        const proof = TestSocket.sockets.at(-1)!;
+        expect(proof.id).toBe("@2");
+        await act(async () => {
+          if (outcome === "scope change") useConnectionStore.getState().bumpConnectionEpoch();
+          if (outcome === "invalidated again") retireMissingTerminalWindow("w", "pane", "@2");
+          const absent = () =>
+            proof.receive({
+              type: "terminal_error",
+              error: "tmux window @2 is absent from this workspace",
+            });
+          if (unique) {
+            await until("socket", absent);
+            const replacement = TestSocket.sockets.at(-1)!;
+            expect(replacement.id).toBe("@9");
+            if (outcome === "replacement failed") {
+              replacement.receive({
+                type: "terminal_error",
+                error: "tmux window @9 is absent from this workspace",
+              });
+              replacement.drop();
+            } else ack(replacement, "@9", 36, "working");
+          } else if (outcome === "absent" || outcome === "scope change") {
+            if (outcome === "absent") await until("error", absent);
+            else absent();
+            proof.drop();
+          } else {
+            ack(proof, outcome === "different window" ? "@3" : "@2", 21, "blocked");
+            if (outcome === "invalidated again" || outcome === "different window") proof.drop();
+          }
+        });
+        if (outcome === "same revision" || outcome === "new revision") {
+          expect(getAttachedTerminalWindow("w", "pane")).toBe("@2");
+          expect(useTerminalProgramStatuses.getState().get("w:pane")).toMatchObject({
+            state: "blocked",
+            oscTitle: "Review @2",
+          });
+          expect(views).toEqual(["attached"]);
+        } else if (outcome === "unique replacement") {
+          expect(getAttachedTerminalWindow("w", "pane")).toBe("@9");
+          expect(views).toEqual(["attached"]);
+        } else {
+          expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
+          expect(views).toBeEmpty();
+        }
+        expect(errors.length).toBe(
+          outcome === "absent" || outcome === "replacement failed" ? 1 : 0,
+        );
+        expect(requests).toEqual(
+          unique || outcome === "absent"
+            ? [["terminal_workspace_candidates", { workspace_id: "w" }]]
+            : [],
+        );
+        expect(TestSocket.sockets).toHaveLength(unique ? 3 : 2);
+      } finally {
+        useWebSocketStore.setState(wsBefore, true);
+        useConnectionStore.setState(before, true);
+      }
+    },
+  );
+}
