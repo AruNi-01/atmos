@@ -4,7 +4,10 @@ import type { TerminalWorkspaceCandidate } from "@atmos/api-types/ws/dto/termina
 import type { MobileWsClient } from "./mobile-ws-client";
 import { resetTerminalPaneSnapshots, terminalPaneSnapshots } from "./terminal-pane-snapshots";
 import { wsActions } from "./ws-actions";
-import { mergeTerminalCandidateEntries } from "../features/terminal/terminal-selection";
+import {
+  applyServerTerminalTitle,
+  mergeTerminalCandidateEntries,
+} from "../features/terminal/terminal-selection";
 
 const working: TerminalWorkspaceCandidate = {
   id: "candidate",
@@ -20,19 +23,15 @@ const working: TerminalWorkspaceCandidate = {
 };
 
 function host() {
-  let reply: (page: { candidates: TerminalWorkspaceCandidate[] }) => void = () => {
-    throw new Error("No pending candidate request");
-  };
+  const pending: Array<(page: { candidates: TerminalWorkspaceCandidate[] }) => void> = [];
   const client = {
-    request: () =>
-      new Promise((resolve) => {
-        reply = resolve;
-      }),
+    request: () => new Promise((resolve) => pending.push(resolve)),
   } as unknown as MobileWsClient;
   return {
     client,
     fetch: () => wsActions.terminalWorkspaceCandidates(client, { workspace_id: "ws" }),
-    reply: (candidate: TerminalWorkspaceCandidate) => reply({ candidates: [candidate] }),
+    reply: (candidate: TerminalWorkspaceCandidate, index = 0) =>
+      pending.splice(index, 1)[0]!({ candidates: [candidate] }),
   };
 }
 
@@ -79,7 +78,9 @@ test("a newer live report or clear wins over a late list page, including a close
   conn.reply({ ...waiting, revision: 10 });
   await third;
   expect(snapshots.receive(clear)).toBe(false);
-  expect(snapshots.applyTo([working])[0]?.program_status).toEqual(waiting.program_status);
+  expect(snapshots.currentCandidates("ws", [working])[0]?.program_status).toEqual(
+    waiting.program_status,
+  );
 });
 
 test("reconnect retires outstanding responses; another host and older hosts establish their own state", async () => {
@@ -95,7 +96,7 @@ test("reconnect retires outstanding responses; another host and older hosts esta
   a.reply({ ...working, revision: 1, program_status: { app: "pi", state: "done" } });
   const latest = (await resumed).candidates;
   expect(latest[0]?.program_status?.state).toBe("done");
-  expect(terminalPaneSnapshots(a.client).applyTo([working])[0]?.revision).toBe(1);
+  expect(terminalPaneSnapshots(a.client).currentCandidates("ws", [working])[0]?.revision).toBe(1);
   const otherHost = b.fetch();
   b.reply({ ...working, revision: undefined });
   expect((await otherHost).candidates[0]?.program_status?.state).toBe("working");
@@ -136,4 +137,145 @@ test("older hosts preserve a live approval and clear across delayed candidate pa
   const cold = conn.fetch();
   conn.reply(legacy);
   expect((await cold).candidates[0]?.osc_title).toBe(legacy.osc_title);
+});
+
+test("two legacy requests resolving out of order keep the later result and its sparse metadata", async () => {
+  const conn = host();
+  const legacy = { ...working, revision: undefined };
+  const snapshots = terminalPaneSnapshots(conn.client);
+  snapshots.receive(legacy);
+  const slow = conn.fetch();
+  const fast = conn.fetch();
+  const sparse = {
+    ...legacy,
+    session_title: undefined,
+    dynamic_title: undefined,
+    osc_title: null,
+    program_status: undefined,
+  };
+  conn.reply(sparse, 1);
+  const newest = (await fast).candidates[0]!;
+  expect(newest).toMatchObject({
+    session_title: "First topic",
+    dynamic_title: "pi",
+    osc_title: null,
+    program_status: legacy.program_status,
+  });
+  conn.reply(legacy);
+  expect((await slow).candidates[0]).toEqual(newest);
+
+  const live = { workspace_id: "ws", tmux_window_name: "7", dynamic_title: "Changed" };
+  snapshots.receive(live);
+  const [cached] = snapshots.currentCandidates("ws", [legacy]);
+  expect(cached).toMatchObject({
+    dynamic_title: "Changed",
+    session_title: "First topic",
+    osc_title: null,
+    program_status: legacy.program_status,
+  });
+  const [visible] = applyServerTerminalTitle(
+    mergeTerminalCandidateEntries("ws", [newest], []),
+    live,
+  );
+  expect(visible).toMatchObject({
+    dynamicTitle: "Changed",
+    sessionOscTitle: "First topic",
+    programStatus: legacy.program_status,
+  });
+  const [cleared] = applyServerTerminalTitle([visible!], { ...live, revision: 10 });
+  expect(cleared?.sessionOscTitle).toBeUndefined();
+  expect(cleared?.programStatus).toBeUndefined();
+});
+
+test("same-name windows with different indices keep independent owner revisions and metadata", () => {
+  const snapshots = terminalPaneSnapshots(host().client);
+  const owner = { ...working, id: "attached", tmux_window_index: 1, session_id: "pty1" };
+  const sibling = {
+    ...working,
+    id: "other",
+    tmux_window_index: 2,
+    revision: 15,
+    program_status: null,
+    session_title: undefined,
+  };
+  const alias = { ...owner, id: "second-attachment", session_id: "pty2" };
+  const rows = [sibling, owner, alias];
+  snapshots.receiveCandidates("ws", rows, snapshots.beginRequest());
+  const waiting = {
+    ...owner,
+    revision: 8,
+    program_status: { state: "blocked", kind: "permission" } as const,
+  };
+  expect(snapshots.receive(waiting)).toBe(true);
+  expect(snapshots.receive({ ...waiting, tmux_window_index: undefined, revision: 20 })).toBe(false);
+  const applied = snapshots.currentCandidates("ws", rows);
+  expect(applied.map((r) => r.program_status)).toEqual([
+    null,
+    waiting.program_status,
+    waiting.program_status,
+  ]);
+  const visible = applyServerTerminalTitle(
+    mergeTerminalCandidateEntries("ws", rows, []),
+    { ...waiting, tmux_window_name: "7" },
+    snapshots.isAmbiguous("ws", "7"),
+  );
+  expect(visible.find((e) => e.id === sibling.id)?.programStatus).toBeUndefined();
+  expect(visible.find((e) => e.id === owner.id)?.programStatus).toEqual(waiting.program_status);
+
+  const old = snapshots.beginRequest();
+  const remaining = snapshots.receiveCandidates("ws", [owner], snapshots.beginRequest());
+  expect(remaining[0]?.program_status).toEqual(waiting.program_status);
+  expect(snapshots.receiveCandidates("ws", rows, old)).toEqual(remaining);
+  // With no physical ambiguity a reattached client's new index and UUID retain the logical pane.
+  const reindexed = { ...owner, tmux_window_index: 4, session_id: "another-pty" };
+  expect(
+    snapshots.receiveCandidates("ws", [reindexed], snapshots.beginRequest())[0]?.program_status,
+  ).toEqual(waiting.program_status);
+});
+
+test("pre-inventory reports from two same-name windows stay independent across a sibling retirement", () => {
+  const snapshots = terminalPaneSnapshots(host().client);
+  const firstList = snapshots.beginRequest();
+  const left = { ...working, id: "left", tmux_window_index: 1, revision: 11 };
+  const right = { ...working, id: "right", tmux_window_index: 2, revision: 20 };
+  snapshots.receive(right);
+  const waiting = { state: "blocked", kind: "permission" } as const;
+  snapshots.receive({ ...left, revision: 19, program_status: waiting });
+  const existing = mergeTerminalCandidateEntries("ws", [left, right], []);
+  const replay = {
+    workspace_id: "ws",
+    tmux_window_name: "7",
+    tmux_window_index: 1,
+    program_status: waiting,
+  };
+  const updated = applyServerTerminalTitle(existing, replay);
+  expect(updated.find((entry) => entry.id === "right")?.programStatus).toEqual(
+    working.program_status,
+  );
+  expect(updated.find((entry) => entry.id === "left")?.programStatus).toEqual(waiting);
+  expect(applyServerTerminalTitle(existing, { ...replay, tmux_window_index: undefined })).toEqual(
+    existing,
+  );
+  const rows = snapshots.receiveCandidates("ws", [left, right], firstList);
+  expect(rows[0]?.program_status).toEqual(waiting);
+  expect(rows[1]?.program_status).toEqual(right.program_status);
+
+  // An older inventory plus a late live notification for the removed sibling
+  // must not re-open it or project its higher revision onto the survivor.
+  const stale = snapshots.beginRequest();
+  const latest = snapshots.receiveCandidates("ws", [left], snapshots.beginRequest());
+  expect(snapshots.receive({ ...right, revision: 23 })).toBe(false);
+  expect(snapshots.receiveCandidates("ws", [left, right], stale)).toEqual(latest);
+  expect(snapshots.currentCandidates("ws", [left, right])).toEqual(latest);
+  expect(snapshots.currentCandidates("ws", [left])[0]?.program_status).toEqual(waiting);
+  // Legacy snapshots can omit the index while the name remains unambiguous.
+  const missingIndex = { ...left, tmux_window_index: undefined };
+  expect(
+    snapshots.receiveCandidates("ws", [missingIndex], snapshots.beginRequest())[0]?.program_status,
+  ).toEqual(waiting);
+  // An indexed torn-down window can genuinely be reused for a different program.
+  const replaced = { ...left, revision: 30, program_status: null };
+  expect(
+    snapshots.receiveCandidates("ws", [replaced], snapshots.beginRequest())[0]?.program_status,
+  ).toBeNull();
 });

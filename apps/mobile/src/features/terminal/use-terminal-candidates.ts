@@ -54,7 +54,10 @@ export function useTerminalCandidates({
     const serverEntries = mergeTerminalCandidateEntries(
       workspaceId,
       appWsClient
-        ? terminalPaneSnapshots(appWsClient).applyTo(candidates.data.candidates)
+        ? terminalPaneSnapshots(appWsClient).currentCandidates(
+            workspaceId,
+            candidates.data.candidates,
+          )
         : candidates.data.candidates,
       entries,
     );

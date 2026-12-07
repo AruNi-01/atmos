@@ -109,13 +109,15 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
 
     const unsubscribeTitles = client.subscribeMessages((message) => {
       const update = terminalTitleUpdate(message);
-      if (!update || !terminalPaneSnapshots(client).receive(update)) return;
+      const snapshots = terminalPaneSnapshots(client);
+      if (!update || !snapshots.receive(update)) return;
       useTerminalStore.setState((state) => ({
         entriesByWorkspaceId: {
           ...state.entriesByWorkspaceId,
           [update.workspace_id]: applyServerTerminalTitle(
             state.entriesByWorkspaceId[update.workspace_id] ?? [],
             update,
+            snapshots.isAmbiguous(update.workspace_id, update.tmux_window_name),
           ),
         },
       }));
@@ -123,11 +125,14 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       queryClient.setQueriesData<{ candidates: TerminalWorkspaceCandidate[] }>(
         { queryKey: ["terminal-candidates", serverId, update.workspace_id] },
         (current) =>
-          current && { ...current, candidates: patchCandidateList(current.candidates, update) },
+          current && {
+            ...current,
+            candidates: snapshots.currentCandidates(update.workspace_id, current.candidates),
+          },
       );
       queryClient.setQueriesData<{ byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> }>(
         { queryKey: ["session-terminal-candidates", serverId] },
-        (current) => patchCandidateTitles(current, update),
+        (current) => patchCandidateTitles(current, update, snapshots),
       );
     });
     client.connect();
@@ -169,6 +174,7 @@ function terminalTitleUpdate(message: unknown): TerminalTitleUpdatedNotification
 function patchCandidateTitles(
   current: { byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> } | undefined,
   update: TerminalTitleUpdatedNotification,
+  snapshots: ReturnType<typeof terminalPaneSnapshots>,
 ): { byWorkspaceId: Record<string, TerminalWorkspaceCandidate[]> } | undefined {
   if (!current) return current;
   const list = current.byWorkspaceId[update.workspace_id];
@@ -177,25 +183,7 @@ function patchCandidateTitles(
     ...current,
     byWorkspaceId: {
       ...current.byWorkspaceId,
-      [update.workspace_id]: patchCandidateList(list, update),
+      [update.workspace_id]: snapshots.currentCandidates(update.workspace_id, list),
     },
   };
-}
-
-function patchCandidateList(
-  list: TerminalWorkspaceCandidate[],
-  update: TerminalTitleUpdatedNotification,
-) {
-  return list.map((candidate) =>
-    candidate.tmux_window_name === update.tmux_window_name
-      ? {
-          ...candidate,
-          revision: update.revision,
-          dynamic_title: update.dynamic_title,
-          osc_title: update.osc_title,
-          session_title: update.session_title,
-          ...(update.program_status !== undefined && { program_status: update.program_status }),
-        }
-      : candidate,
-  );
 }

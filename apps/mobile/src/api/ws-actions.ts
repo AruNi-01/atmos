@@ -190,11 +190,13 @@ export const wsActions = {
     },
   ) {
     const snapshots = terminalPaneSnapshots(client);
-    const start = snapshots.requestStart;
+    const start = snapshots.beginRequest();
     const response = await client.request("terminal_workspace_candidates", payload);
     if (snapshots !== terminalPaneSnapshots(client)) throw new Error("Terminal connection changed");
-    for (const candidate of response.candidates) snapshots.receive(candidate, start);
-    return { ...response, candidates: snapshots.applyTo(response.candidates) };
+    return {
+      ...response,
+      candidates: snapshots.receiveCandidates(payload.workspace_id, response.candidates, start),
+    };
   },
   codeAgentCustomGet(client: MobileWsClient) {
     return client.request("code_agent_custom_get");

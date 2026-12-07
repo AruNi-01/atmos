@@ -461,7 +461,7 @@ async function loadSessionCandidates(
   );
   if (snapshots !== terminalPaneSnapshots(client)) throw new Error("Terminal connection changed");
   for (const [workspace, candidates] of Object.entries(byWorkspaceId)) {
-    byWorkspaceId[workspace] = snapshots.applyTo(candidates);
+    byWorkspaceId[workspace] = snapshots.currentCandidates(workspace, candidates);
   }
   return { byWorkspaceId, failedWorkspaceIds };
 }

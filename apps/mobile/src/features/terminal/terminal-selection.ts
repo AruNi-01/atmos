@@ -1,4 +1,5 @@
 import type { TerminalTitleUpdatedNotification } from "@atmos/api-types/ws/dto/events";
+import { paneTitlePatch } from "@/api/terminal-pane-snapshots";
 import type { TerminalWorkspaceCandidate } from "@/api/types";
 import type { MobileTerminalEntry } from "@/stores/terminal-store";
 
@@ -197,18 +198,33 @@ export function serverTitleMatchesEntry(
 export function applyServerTerminalTitle(
   entries: MobileTerminalEntry[],
   update: Partial<TerminalTitleUpdatedNotification>,
+  ambiguousWindow = false,
 ): MobileTerminalEntry[] {
+  const titles = paneTitlePatch(update);
+  // Retained UI entries can identify an ambiguous name before the first
+  // candidate inventory has arrived on a fresh connection.
+  const indices = new Set(
+    entries
+      .filter((entry) => serverTitleMatchesEntry(entry, update))
+      .map((entry) => entry.tmuxWindowIndex)
+      .filter((index) => index != null),
+  );
+  const ambiguous = ambiguousWindow || indices.size > 1;
   return entries.map((entry) => {
     if (!serverTitleMatchesEntry(entry, update)) return entry;
+    if (
+      (entry.tmuxWindowIndex != null &&
+        update.tmux_window_index != null &&
+        entry.tmuxWindowIndex !== update.tmux_window_index) ||
+      (ambiguous && (update.tmux_window_index == null || entry.tmuxWindowIndex == null))
+    )
+      return entry;
     return {
       ...entry,
-      dynamicTitle: cleanTitle(update.dynamic_title),
-      oscTitle: cleanTitle(update.osc_title),
-      sessionOscTitle: cleanTitle(update.session_title),
-      programStatus:
-        update.program_status === undefined
-          ? entry.programStatus
-          : (update.program_status ?? undefined),
+      ...("dynamic_title" in titles && { dynamicTitle: cleanTitle(titles.dynamic_title) }),
+      ...("osc_title" in titles && { oscTitle: cleanTitle(titles.osc_title) }),
+      ...("session_title" in titles && { sessionOscTitle: cleanTitle(titles.session_title) }),
+      ...("program_status" in titles && { programStatus: titles.program_status ?? undefined }),
     };
   });
 }

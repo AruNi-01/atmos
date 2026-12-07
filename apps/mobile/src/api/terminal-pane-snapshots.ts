@@ -6,57 +6,141 @@ type PaneTitles = Pick<
   "revision" | "osc_title" | "dynamic_title" | "session_title" | "program_status"
 >;
 type PaneSnapshot = PaneTitles &
-  Pick<TerminalWorkspaceCandidate, "workspace_id" | "tmux_window_name">;
+  Pick<TerminalWorkspaceCandidate, "workspace_id" | "tmux_window_name" | "tmux_window_index">;
+type Stored = { titles: PaneTitles; order: number };
+type Pane = Map<number | null, Stored>;
 
 const connections = new WeakMap<MobileWsClient, TerminalPaneSnapshots>();
 
+function singleIndex(indices?: Set<number>) {
+  return indices?.size === 1 ? indices.values().next().value : undefined;
+}
+
+function supersedes(next: Stored, current?: Stored) {
+  if (!current) return true;
+  const revision = next.titles.revision;
+  const prior = current.titles.revision;
+  if (revision === undefined) return prior === undefined && next.order >= current.order;
+  return prior === undefined || revision >= prior;
+}
+
+/** Omitted legacy fields are patches. A versioned host always sends a complete snapshot. */
+export function paneTitlePatch(row: PaneTitles): PaneTitles {
+  const full = row.revision !== undefined;
+  return {
+    ...(full && { revision: row.revision }),
+    ...((full || row.dynamic_title !== undefined) && { dynamic_title: row.dynamic_title }),
+    ...((full || row.osc_title !== undefined) && { osc_title: row.osc_title }),
+    ...((full || row.session_title !== undefined) && { session_title: row.session_title }),
+    ...((full || row.program_status !== undefined) && { program_status: row.program_status }),
+  };
+}
+
 /** A candidate request and a live report can finish in either order on the same connection. */
 class TerminalPaneSnapshots {
-  private liveSequence = 0;
-  private readonly panes = new Map<string, { titles: PaneTitles; lastLive: number }>();
+  private sequence = 0;
+  private readonly inventories = new Map<
+    string,
+    { order: number; rows: TerminalWorkspaceCandidate[]; indices: Map<string, Set<number>> }
+  >();
+  private readonly panes = new Map<string, Pane>();
 
-  get requestStart() {
-    return this.liveSequence;
+  beginRequest() {
+    return ++this.sequence;
+  }
+
+  receiveCandidates(workspace: string, rows: TerminalWorkspaceCandidate[], start: number) {
+    const previous = this.inventories.get(workspace);
+    if (previous && start < previous.order) {
+      // A racing request may still carry a higher host revision for a retained pane.
+      // Its older inventory cannot reintroduce a closed window or a retired attachment.
+      const retained = new Map(previous.rows.map((row) => [row.id, row]));
+      for (const row of rows) {
+        const latest = retained.get(row.id);
+        if (
+          row.revision !== undefined &&
+          latest &&
+          latest.tmux_window_name === row.tmux_window_name &&
+          latest.tmux_window_index === row.tmux_window_index
+        )
+          this.receive(row, start);
+      }
+      return this.currentCandidates(workspace, previous.rows);
+    }
+    const indices = new Map<string, Set<number>>();
+    for (const { tmux_window_name: name, tmux_window_index: index } of rows) {
+      if (!name) continue;
+      const set = indices.get(name) ?? new Set<number>();
+      if (index != null) set.add(index);
+      indices.set(name, set);
+    }
+    for (const name of new Set([...(previous?.indices.keys() ?? []), ...indices.keys()])) {
+      const pane = this.panes.get(`${workspace}\0${name}`);
+      if (!pane) continue;
+      const old = previous?.indices.get(name);
+      const surviving = indices.get(name);
+      const index = singleIndex(surviving);
+      // A uniquely named window keeps its state when reindexed. On an initial
+      // inventory, associate pre-inventory name-only reports only if unambiguous.
+      if (surviving && surviving.size <= 1 && (old?.size ?? 0) <= 1) {
+        const inherited = pane.get(singleIndex(old) ?? null);
+        if (inherited && supersedes(inherited, pane.get(index ?? null)))
+          pane.set(index ?? null, inherited);
+      }
+      for (const [known, record] of pane) {
+        if (record.order > start) continue;
+        const retained = known === null ? surviving?.size === 0 : surviving?.has(known);
+        if (!retained) pane.delete(known);
+      }
+    }
+    this.inventories.set(workspace, { order: start, rows, indices });
+    for (const row of rows) this.receive(row, start);
+    return this.currentCandidates(workspace, rows);
+  }
+
+  isAmbiguous(workspace: string, name: string) {
+    const known = this.inventories.get(workspace)?.indices.get(name);
+    if (known?.size) return known.size > 1;
+    const pane = this.panes.get(`${workspace}\0${name}`);
+    return pane ? pane.size - Number(pane.has(null)) > 1 : false;
   }
 
   receive(row: PaneSnapshot, requestStart?: number) {
-    if (!row.tmux_window_name) return true;
-    const key = `${row.workspace_id}\0${row.tmux_window_name}`;
-    const current = this.panes.get(key);
-    if (row.revision === undefined) {
-      if (current?.titles.revision !== undefined) return false;
-      // Older hosts supply no revision. A request started before the latest
-      // notification cannot be used to undo that pane's live state.
-      if (requestStart !== undefined && current && requestStart < current.lastLive) return false;
-    } else if (current?.titles.revision !== undefined && row.revision < current.titles.revision) {
-      return false;
-    }
-    const titles: PaneTitles = {
-      revision: row.revision,
-      dynamic_title: row.dynamic_title,
-      osc_title: row.osc_title,
-      session_title: row.session_title,
+    const name = row.tmux_window_name;
+    if (!name) return true;
+    const key = `${row.workspace_id}\0${name}`;
+    const pane: Pane = this.panes.get(key) ?? new Map();
+    const known = this.inventories.get(row.workspace_id)?.indices.get(name);
+    const index = row.tmux_window_index ?? singleIndex(known) ?? null;
+    if (index === null && this.isAmbiguous(row.workspace_id, name)) return false;
+    const current = pane.get(index);
+    const next = {
+      titles: { ...current?.titles, ...paneTitlePatch(row) },
+      order: requestStart ?? ++this.sequence,
     };
-    if (
-      row.program_status !== undefined ||
-      row.revision !== undefined ||
-      requestStart !== undefined
-    ) {
-      titles.program_status = row.program_status;
-    } else if (current?.titles.program_status !== undefined) {
-      titles.program_status = current.titles.program_status;
-    }
-    const lastLive = requestStart === undefined ? ++this.liveSequence : (current?.lastLive ?? 0);
-    this.panes.set(key, { titles, lastLive });
-    return true;
+    // A legacy patch cannot inherit an ordering token it did not report.
+    if (row.revision === undefined && current?.titles.revision !== undefined) return false;
+    if (!supersedes(next, current)) return false;
+    pane.set(index, next);
+    this.panes.set(key, pane);
+    // Preserve observations for a new index arriving ahead of the next inventory.
+    // A delayed report from a retired sibling cannot update the current screen.
+    return index === null || !known?.size || known.has(index);
   }
 
-  /** Cached candidates retain launch/location metadata but must not replay retired pane fields. */
-  applyTo(candidates: TerminalWorkspaceCandidate[]) {
+  currentCandidates(workspaceId: string, fallback: TerminalWorkspaceCandidate[]) {
+    const candidates = this.inventories.get(workspaceId)?.rows ?? fallback;
     return candidates.map((candidate) => {
-      const current =
-        candidate.tmux_window_name &&
-        this.panes.get(`${candidate.workspace_id}\0${candidate.tmux_window_name}`);
+      const {
+        workspace_id: workspace,
+        tmux_window_name: name,
+        tmux_window_index: index,
+      } = candidate;
+      if (!name) return candidate;
+      const pane = this.panes.get(`${workspace}\0${name}`);
+      const known = this.inventories.get(workspace)?.indices.get(name);
+      if (index == null && this.isAmbiguous(workspace, name)) return candidate;
+      const current = pane?.get(index ?? singleIndex(known) ?? null);
       return current ? { ...candidate, ...current.titles } : candidate;
     });
   }

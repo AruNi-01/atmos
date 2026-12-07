@@ -240,13 +240,18 @@ impl TerminalService {
         session_id: &str,
     ) -> (Option<TerminalProgramStatus>, Option<u64>) {
         let sessions = self.sessions.lock().await;
-        let Some((workspace, window)) = sessions
-            .get(session_id)
-            .and_then(|handle| Some((&handle.workspace_id, handle.terminal_name.as_deref()?)))
-        else {
+        let Some(handle) = sessions.get(session_id) else {
             return (None, None);
         };
-        let (row, revision) = self.titles.snapshot(workspace, window);
+        let Some(window) = handle.terminal_name.as_deref() else {
+            return (None, None);
+        };
+        let (row, revision) = self.titles.snapshot_for_target(
+            &handle.workspace_id,
+            window,
+            handle.tmux_window_index,
+            handle.tmux_pane_id.as_deref(),
+        );
         (row.and_then(|row| row.program_status), Some(revision))
     }
 
@@ -354,8 +359,9 @@ impl TerminalService {
         &self,
         workspace: &str,
         window: &str,
+        window_index: Option<u32>,
     ) -> (Option<TerminalTitleUpdate>, u64) {
-        self.titles.snapshot(workspace, window)
+        self.titles.snapshot(workspace, window, window_index)
     }
 
     fn observe_terminal_output(
@@ -1016,6 +1022,7 @@ impl TerminalService {
                     tmux_session: None,
                     tmux_window_index: None,
                     tmux_window_id: None,
+                    tmux_pane_id: None,
                     client_session: None,
                     session_type: SessionType::Simple,
                     project_name,
@@ -1409,6 +1416,7 @@ impl TerminalService {
                     tmux_session: Some(tmux_session),
                     tmux_window_index: Some(window_index),
                     tmux_window_id: Some(window_id),
+                    tmux_pane_id: Some(pane_id),
                     client_session: Some(client_session_name),
                     session_type: SessionType::Tmux,
                     project_name,

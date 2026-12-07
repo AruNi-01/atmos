@@ -519,9 +519,14 @@ while True:
         let snapshot_when = |marker: &str| {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let snapshot = engine.capture_pane_snapshot("modes", index, None).unwrap();
-                if snapshot.data.contains(marker) {
-                    break snapshot;
+                // tmux reads mode flags and screen content separately. Wait for
+                // the fixture's completed write before sampling either of them.
+                if engine
+                    .capture_pane_text("modes", index, 24)
+                    .unwrap()
+                    .contains(marker)
+                {
+                    break engine.capture_pane_snapshot("modes", index, None).unwrap();
                 }
                 assert!(Instant::now() < deadline, "pane never rendered {marker}");
                 std::thread::sleep(Duration::from_millis(10));

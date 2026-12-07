@@ -218,9 +218,11 @@ impl WsMessageService {
                 resolved_window_name
                     .as_deref()
                     .map_or((None, None), |name| {
-                        let (title, revision) = self
-                            .terminal_service
-                            .terminal_title_snapshot(&workspace_id, name);
+                        let (title, revision) = self.terminal_service.terminal_title_snapshot(
+                            &workspace_id,
+                            name,
+                            session.tmux_window_index,
+                        );
                         (title, Some(revision))
                     });
 
@@ -279,9 +281,11 @@ impl WsMessageService {
                     .get_window_atmos_metadata(&session_name, *window_index)
                     .unwrap_or_default();
 
-                let (stored_title, revision) = self
-                    .terminal_service
-                    .terminal_title_snapshot(&workspace_id, window_name);
+                let (stored_title, revision) = self.terminal_service.terminal_title_snapshot(
+                    &workspace_id,
+                    window_name,
+                    Some(*window_index),
+                );
                 candidates.push(TerminalWorkspaceCandidate {
                     id: format!("tmux:{}:{}", session_name, window_index),
                     workspace_id: workspace_id.clone(),

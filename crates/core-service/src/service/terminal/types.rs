@@ -91,6 +91,7 @@ pub(super) struct SessionHandle {
     pub(super) tmux_window_index: Option<u32>,
     /// Physical id of the linked window. Indices and names can be reused.
     pub(super) tmux_window_id: Option<String>,
+    pub(super) tmux_pane_id: Option<String>,
     pub(super) client_session: Option<String>,
     pub(super) session_type: SessionType,
     pub(super) project_name: Option<String>,
@@ -445,6 +446,7 @@ mod tests {
             tmux_session: None,
             tmux_window_index: None,
             tmux_window_id: None,
+            tmux_pane_id: None,
             client_session: None,
             session_type: SessionType::Simple,
             project_name: Some("Atmos".to_string()),
@@ -500,6 +502,7 @@ mod tests {
             tmux_session: Some("atmos_main".to_string()),
             tmux_window_index: Some(3),
             tmux_window_id: Some("@9".to_owned()),
+            tmux_pane_id: Some("%10".to_owned()),
             client_session: Some("atmos_client_x".to_string()),
             session_type: SessionType::Tmux,
             project_name: None,

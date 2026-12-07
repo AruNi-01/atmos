@@ -71,3 +71,11 @@ Earlier validation had two local gaps. On `f0772f351`, running all mobile files 
 The follow-up review exercised physical window replacement during destruction, native tmux split selection, duplicate completion reports and cold mobile approval restoration. A pending approval is tied to live occupancy for that pane. A retained inbox reminder alone does not restore a permission indicator. The Web regression for the session sidebar now passes. A wider local Web run reported six failing assertions and three module-loading errors that also occurred on the base revision.
 
 The second review covered anonymous reports after a pane rename, late snapshots arriving over a different WebSocket, catalog-only executable aliases, and externally closed tmux windows. The host now assigns a revision to status and title snapshots, including clears. Regression tests exercise reversed delivery, legacy hosts, stale mobile pagination and cleanup after the last tmux window exits. The combined Rust run passed 946 core-service and 205 API tests.
+
+| Third review     | Scope                                                                                     | Verification                                                                            | Status   |
+| ---------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | -------- |
+| Mobile reconnect | Candidate request ordering, optional title fields and native windows with duplicate names | Exercise overlapping requests from older hosts, explicit clears and per-window overlays | Reviewed |
+| Host projections | Candidate and attach snapshots for native windows sharing a name                          | Compare matching, conflicting and unavailable tmux window indices                       | Reviewed |
+| Backend CI       | Real tmux fullscreen and inline capture fixture                                           | Reproduce the mode transition and verify capture after the CLI has rendered its marker  | Reviewed |
+
+The real tmux mode-transition test passed 60 consecutive runs under parallel load. Local regression suites passed all 309 core-engine, 947 core-service, 205 API and 848 isolated mobile tests.

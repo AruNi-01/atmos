@@ -514,7 +514,7 @@ impl TitleHub {
     }
 
     pub fn lookup(&self, workspace_id: &str, window_name: &str) -> Option<TerminalTitleUpdate> {
-        self.snapshot(workspace_id, window_name).0
+        self.snapshot(workspace_id, window_name, None).0
     }
 
     /// An absent row is a current host observation too. The shared watermark
@@ -523,9 +523,32 @@ impl TitleHub {
         &self,
         workspace: &str,
         window: &str,
+        window_index: Option<u32>,
     ) -> (Option<TerminalTitleUpdate>, u64) {
+        self.snapshot_for_target(workspace, window, window_index, None)
+    }
+
+    pub(super) fn snapshot_for_target(
+        &self,
+        workspace: &str,
+        window: &str,
+        window_index: Option<u32>,
+        attached_pane: Option<&str>,
+    ) -> (Option<TerminalTitleUpdate>, u64) {
+        let key = format!("{workspace}\0{window}");
+        // A direct attachment knows its physical pane. Its original index may
+        // have moved or been reused since the client linked that window.
+        let panes =
+            attached_pane.map(|_| self.inner.panes.lock().unwrap_or_else(|e| e.into_inner()));
         let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        let row = records.rows.get(&format!("{workspace}\0{window}"));
+        let row = records.rows.get(&key).filter(|row| {
+            if let (Some(panes), Some(id)) = (&panes, attached_pane) {
+                return panes.get(&key).is_some_and(|pane| pane.pane_id == id);
+            }
+            row.tmux_window_index
+                .zip(window_index)
+                .is_none_or(|(author, target)| author == target)
+        });
         (
             row.cloned(),
             row.map_or(records.revision, |row| row.revision),
@@ -1447,18 +1470,66 @@ mod tests {
     }
 
     #[test]
+    fn indexed_candidates_only_restore_their_own_window_with_a_duplicate_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = TitleHub::start(dir.path().join("titles.json"));
+        let active = TitleIdentity {
+            tmux_window_name: "review".into(),
+            ..identity()
+        };
+        let mut reporter = hub.begin_stream(active, "%3");
+        reporter.observe(b"\x1b]2;Topic\x07\x1b]7501;state=working:app=pi\x07");
+        let (owner, revision) = hub.snapshot("ws", "review", Some(3));
+        let owner = owner.unwrap();
+        assert_eq!(owner.osc_title.as_deref(), Some("Topic"));
+        assert_eq!(
+            owner.program_status.as_ref().unwrap().app.as_deref(),
+            Some("pi")
+        );
+        // Advance the host watermark independently of either same-name window.
+        let legacy = TitleIdentity {
+            tmux_window_name: "legacy".into(),
+            tmux_window_index: None,
+            ..identity()
+        };
+        hub.begin_stream(legacy, "%5")
+            .observe(b"\x1b]2;Legacy topic\x07");
+        let (unknown_index, watermark) = hub.snapshot("ws", "legacy", Some(5));
+        assert!(watermark > revision);
+        assert_eq!(
+            unknown_index.unwrap().osc_title.as_deref(),
+            Some("Legacy topic")
+        );
+        assert_eq!(hub.snapshot("ws", "review", Some(4)), (None, watermark));
+        assert_eq!(
+            hub.snapshot("ws", "review", Some(3)),
+            (Some(owner.clone()), revision)
+        );
+        assert_eq!(
+            hub.snapshot_for_target("ws", "review", Some(3), Some("%99")),
+            (None, watermark)
+        );
+        // The original index may be stale after a move. The physical attachment still owns this observation.
+        assert_eq!(
+            hub.snapshot_for_target("ws", "review", Some(4), Some("%3")),
+            (Some(owner.clone()), revision)
+        );
+        assert_eq!(hub.snapshot("ws", "review", None), (Some(owner), revision));
+    }
+
+    #[test]
     fn pane_snapshots_and_broadcasts_order_replay_moves_clears_and_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("titles.json");
         let hub = TitleHub::start(path.clone());
         let mut live = hub.subscribe();
-        let (_, initial) = hub.snapshot("ws", "3");
+        let (_, initial) = hub.snapshot("ws", "3", None);
         let mut stream = hub.begin_stream(identity(), "%1");
         stream.observe(b"\x1b]7501;state=working:app=pi\x07");
         let first = live.try_recv().unwrap();
         assert!(first.revision > initial);
         assert_eq!(
-            hub.snapshot("ws", "3"),
+            hub.snapshot("ws", "3", None),
             (Some(first.clone()), first.revision)
         );
         stream.observe(b"\x1b]7501;state=working:app=pi\x07");
@@ -1472,19 +1543,19 @@ mod tests {
         assert!(first.revision < cleared.revision && cleared.revision < moved.revision);
         assert_eq!(cleared.tmux_window_name, "3");
         assert_eq!(cleared.program_status, None);
-        assert_eq!(hub.snapshot("ws", "3"), (None, moved.revision));
+        assert_eq!(hub.snapshot("ws", "3", None), (None, moved.revision));
         assert_eq!(
-            hub.snapshot("ws", "new"),
+            hub.snapshot("ws", "new", None),
             (Some(moved.clone()), moved.revision)
         );
         let restarted = TitleHub::start(path);
-        let (restored, revision) = restarted.snapshot("ws", "new");
+        let (restored, revision) = restarted.snapshot("ws", "new", None);
         assert!(revision > moved.revision);
         assert_eq!(restored.unwrap().program_status, None);
         stream.retire();
         let removed = live.try_recv().unwrap();
         assert!(removed.revision > moved.revision);
-        assert_eq!(hub.snapshot("ws", "new"), (None, removed.revision));
+        assert_eq!(hub.snapshot("ws", "new", None), (None, removed.revision));
         assert!(hub.list().is_empty());
     }
 
