@@ -1,0 +1,144 @@
+apps/web/src/features/git/components/ChangesRepositoryCards.tsx
+  s_961933a4fec3f2::t_04cca19c3fa67f 1-9,11-31,33-36,38-58,61-74
+  s_961933a4fec3f2::t_dbe807bd041db6 10,32,37,59-60
+specs/README.md
+  s_961933a4fec3f2::t_50a40bb34dcb9e 167
+apps/web/src/app-shell/workspace-center-frame.tsx
+  s_961933a4fec3f2::t_7403474c39c656 33-39,308,469-506,754-756,774-784,812-821,1037-1044,1067-1073,1258-1262,1293,1296-1304
+  s_961933a4fec3f2::t_c77f7cf3d11ab6 12,32
+apps/web/src/features/editor/store/editor-store-paths.ts
+  s_961933a4fec3f2::t_c60e3ee4bfae55 94-109,178
+  s_961933a4fec3f2::t_1cd350e11186bf 2-6,155-159
+apps/web/src/features/git/store/use-git-history-center-tab.ts
+  s_961933a4fec3f2::t_ceb5fc550f87e9 9-10,20-26,38-45
+crates/core-engine/src/git/discovery.rs
+  s_961933a4fec3f2::t_a0a481c8b589ab 1-123
+  s_961933a4fec3f2::t_a5780aa7fd03cc 198,201-202,210-218
+  s_e7b86682b0aeed::t_964cabd0df2343 137-142,188-195,230-232
+  s_961933a4fec3f2::t_479017baac1d9d 124-136,143-187,196-197,199-200,203-209,219-229,233-235
+apps/api/src/api/ws/message.rs
+  s_961933a4fec3f2::t_a0a481c8b589ab 282
+apps/web/src/features/git/store/use-git-store.ts
+  s_961933a4fec3f2::t_0028297b7f614c 119-132,207-208,212-213,222-223,227-228,231-232,242-243,247-248,257-258,262-263,272-273,277-278,287-288,292-293,302-303,306-307,310-311,314-315,318-319,322-323,327-328,331,341-342,346-347,356-357,361-362,365
+apps/web/src/features/diff/components/GitConflictResolver.tsx
+  s_961933a4fec3f2::t_c60e3ee4bfae55 93,101,104-105,278
+apps/web/src/app-shell/sidebar/ChangesToolbar.tsx
+  s_961933a4fec3f2::t_8f9fae3a72115d 54,231
+  s_961933a4fec3f2::t_43cbb8d32bd7c1 17-18,32,232,314-333
+apps/web/src/app-shell/__tests__/center-explorer-landing.test.ts
+  s_e7b86682b0aeed::t_964cabd0df2343 208,221
+apps/web/src/app-shell/sidebar/__tests__/changes-toolbar-commit-scope.test.ts
+  s_e7b86682b0aeed::t_964cabd0df2343 29-30,32-33
+apps/web/src/features/diff/lib/diff-editor-paths.ts
+  s_961933a4fec3f2::t_99e3ccdac6b8ea 54-76,85
+  s_961933a4fec3f2::t_70eed5df974f76 101-104
+specs/APP/APP-085_changes-git-repositories/PRD.md
+  s_961933a4fec3f2::t_e53e270ff5b9ce 1-11,13-21
+  s_961933a4fec3f2::t_50a40bb34dcb9e 12
+apps/web/src/features/git/hooks/use-changes-repositories.ts
+  s_961933a4fec3f2::t_8f9fae3a72115d 13,44-58,74-76
+  s_961933a4fec3f2::t_04cca19c3fa67f 1-12,14-43,59-62,68-73,77-85
+  s_961933a4fec3f2::t_9602a5314082df 63-67
+apps/web/src/features/project/components/CreateProjectDialog.tsx
+  s_961933a4fec3f2::t_7db8cffc489f44 3,44,52-66,68,70-71,74,77
+  s_961933a4fec3f2::t_c9b04a9093ad3c 76,78-80
+  s_961933a4fec3f2::t_1d22680e671077 75,81,83-87,89-94,98,105,214,216-221
+apps/api/src/api/ws/message/git.rs
+  s_961933a4fec3f2::t_306275cdb51357 475-477
+  s_961933a4fec3f2::t_a2b9cb446315eb 294-295,478
+apps/web/src/features/git/hooks/use-open-git-history-center-tab.ts
+  s_961933a4fec3f2::t_ceb5fc550f87e9 12,15,17,23
+apps/api/src/api/ws/router/fs.rs
+  s_961933a4fec3f2::t_c9b04a9093ad3c 75-76,80-83
+  s_961933a4fec3f2::t_4231308d3e899b 78-79,84-95
+  s_961933a4fec3f2::t_56fc0479d1d676 68-74,77,96-104
+specs/APP/APP-085_changes-git-repositories/TECH.md
+  s_e7b86682b0aeed::t_964cabd0df2343 13
+  s_961933a4fec3f2::t_e53e270ff5b9ce 1-4,6,8-12,14-19
+  s_961933a4fec3f2::t_ff59f18f3e8b52 5,7
+specs/APP/APP-085_changes-git-repositories/BRAINSTORM.md
+  s_961933a4fec3f2::t_e53e270ff5b9ce 1-33
+apps/web/src/features/diff/components/ChangesCodeView.tsx
+  s_961933a4fec3f2::t_8f9fae3a72115d 117
+  s_961933a4fec3f2::t_0028297b7f614c 39,114-116,118-126,130
+apps/web/src/features/git/components/ChangesPanel.tsx
+  s_961933a4fec3f2::t_45753a7672010e 332-334
+  s_961933a4fec3f2::t_41118276c31bfa 80
+  s_961933a4fec3f2::t_84f3ba393c6370 3,23-28,55-58,65,87-98,100-109,125,127,173-180,182,184-193,217-218,222-243,331,354-358,369,374,382,387-388,394,399-400
+specs/APP/APP-085_changes-git-repositories/TEST.md
+  s_961933a4fec3f2::t_e53e270ff5b9ce 1-33
+  s_961933a4fec3f2::t_343f96b999133b 37-43
+  s_961933a4fec3f2::t_536611586d6007 34-36,44-45
+apps/web/src/app-shell/sidebar/ChangeSection.tsx
+  s_961933a4fec3f2::t_99e3ccdac6b8ea 56,284,291
+apps/web/src/app-shell/sidebar/CommitActionsContainer.tsx
+  s_961933a4fec3f2::t_0028297b7f614c 65-69,73,87-88,90-92
+  s_961933a4fec3f2::t_519f9b11b1f9df 44-45
+apps/web/src/features/project/lib/project-git-validation.test.ts
+  s_961933a4fec3f2::t_42f6a5bcb433bd 1-17
+apps/web/src/features/git/lib/changes-repository-selection.ts
+  s_961933a4fec3f2::t_04cca19c3fa67f 1-13
+apps/web/src/features/project/lib/project-git-validation.ts
+  s_961933a4fec3f2::t_42f6a5bcb433bd 1-7
+apps/web/src/features/git/lib/changes-repository-selection.test.ts
+  s_961933a4fec3f2::t_3fc847ccb27dd4 1-53
+apps/web/src/features/welcome/components/OnboardingPage.tsx
+  s_961933a4fec3f2::t_7db8cffc489f44 3,437,453,462,472-475,478
+  s_961933a4fec3f2::t_c9b04a9093ad3c 477,479-481
+  s_961933a4fec3f2::t_e0af58006479f0 476,482,510,1195-1199
+crates/core-engine/src/git/mod.rs
+  s_961933a4fec3f2::t_a0a481c8b589ab 12
+apps/web/src/app-shell/CenterExplorerLanding.tsx
+  s_961933a4fec3f2::t_8f9fae3a72115d 359
+  s_961933a4fec3f2::t_43cbb8d32bd7c1 6,57-60,358,360-362,367,372,378,469-470,477,482-483,490,495-507,574-581,592,599,611-618
+apps/api/src/api/ws/router/git.rs
+  s_961933a4fec3f2::t_b6c0908d4e9954 13-21,60-72,442
+apps/web/messages/en.json
+  s_961933a4fec3f2::t_6f0fd9d4249e83 156-158,2046-2058,2831-2833
+apps/web/messages/zh.json
+  s_961933a4fec3f2::t_4144211bee6e03 156-158,2046-2058,2831-2833
+apps/web/src/api/ws-api.ts
+  s_961933a4fec3f2::t_0033f421ef592d 3-4,502,519,531,540-547,554,561,568,575,585,595,602,609,676
+apps/web/src/app-shell/sidebar/CommitActions.tsx
+  s_961933a4fec3f2::t_040ccbaecead88 3-5,283-286,289,350,357,380,399-402,410,421-422,429,510,514
+packages/api-types/fixtures/actions.server.json
+  s_961933a4fec3f2::t_c9d8bcb76bf558 25
+packages/api-types/src/ws/actions.ts
+  s_961933a4fec3f2::t_397214e6682261 27
+packages/api-types/src/ws/contract/git.ts
+  s_961933a4fec3f2::t_3a925821ad90b4 13,40-43
+packages/api-types/src/ws/contract/project.ts
+  s_961933a4fec3f2::t_bd70c53cbc523a 2,8,35
+packages/api-types/src/ws/dto/events.ts
+  s_961933a4fec3f2::t_6dc8dbd51c2393 6
+packages/api-types/src/ws/dto/git.ts
+  s_961933a4fec3f2::t_9e2e095727deec 3-15,218
+packages/api-types/src/ws/dto/project.ts
+  s_961933a4fec3f2::t_cd18b811c3893f 3-8
+apps/api/src/api/ws/router/mod.rs
+  s_e7b86682b0aeed::t_22c50014b91984 543-546,684-685
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "211e28ec324857b2d9a2cd670aba239a3c1f0c19",
+  "prompts": {},
+  "sessions": {
+    "s_961933a4fec3f2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24e7e-2da4-7de3-899a-08cabc727d3d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    },
+    "s_e7b86682b0aeed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24e73-0d82-7221-934a-39299083c258",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
