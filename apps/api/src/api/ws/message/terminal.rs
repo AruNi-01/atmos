@@ -115,6 +115,8 @@ pub struct TerminalWorkspaceCandidate {
     pub tmux_window_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmux_window_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_window_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

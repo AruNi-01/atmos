@@ -8,10 +8,14 @@ import type {
   TerminalSnapshot,
 } from "../types/index";
 
-import { beginTerminalProgramAttach } from "../store/terminal-program-status-store";
+import {
+  beginTerminalProgramAttach,
+  getAttachedTerminalWindow,
+} from "../lib/terminal-server-title";
+import { terminalReattachUrl } from "../lib/terminal-ws-url";
 
 interface UseTerminalWebSocketOptions {
-  programPaneId?: string;
+  programWindowName?: string;
   url: string;
   sessionId: string;
   onOutput: (data: string | Uint8Array) => void;
@@ -42,7 +46,7 @@ interface UseTerminalWebSocketReturn {
 export function useTerminalWebSocket({
   url,
   sessionId,
-  programPaneId,
+  programWindowName,
   onOutput,
   onConnected,
   onDisconnected,
@@ -191,10 +195,17 @@ export function useTerminalWebSocket({
         // The flag only prevents stale onclose handlers from triggering reconnection.
         disconnectedRef.current = false;
         reconnectCountRef.current = 0;
-        const ws = new WebSocket(connectUrl);
+        const boundWindow =
+          workspaceId &&
+          programWindowName &&
+          getAttachedTerminalWindow(workspaceId, programWindowName);
+        const ws = new WebSocket(terminalReattachUrl(connectUrl, boundWindow, !urlOverride));
         ws.binaryType = "arraybuffer";
         wsRef.current = ws;
-        const finishAttach = programPaneId ? beginTerminalProgramAttach(programPaneId) : undefined;
+        const finishAttach =
+          workspaceId && programWindowName
+            ? beginTerminalProgramAttach(workspaceId, programWindowName)
+            : undefined;
 
         ws.onopen = () => {
           setIsConnected(true);
@@ -231,7 +242,7 @@ export function useTerminalWebSocket({
               case "terminal_created":
               case "terminal_attached":
                 if (wsRef.current === ws && message.session_id === sessionId) {
-                  finishAttach?.(message.program_status, message.revision);
+                  finishAttach?.(message.program_status, message.revision, message.tmux_window_id);
                   onAttached?.(message.snapshot);
                 }
                 break;
@@ -302,7 +313,7 @@ export function useTerminalWebSocket({
     },
     [
       url,
-      programPaneId,
+      programWindowName,
       sessionId,
       onOutput,
       onConnected,

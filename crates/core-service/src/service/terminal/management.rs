@@ -595,6 +595,9 @@ impl TerminalService {
                         name: terminal_name.as_deref(),
                     },
                     |name| {
+                        if self.titles.has_observed_window(&workspace_id, name) {
+                            return;
+                        }
                         self.clear_agent_hooks_for_pane(&workspace_id, name);
                         destroyed_name = Some(name.to_owned());
                     },
@@ -719,7 +722,11 @@ impl TerminalService {
             &self.tmux_engine,
             session_name,
             WindowTarget::Name(tmux_window_name),
-            |name| self.clear_agent_hooks_for_pane(workspace_id, name),
+            |name| {
+                if !self.titles.has_observed_window(workspace_id, name) {
+                    self.clear_agent_hooks_for_pane(workspace_id, name);
+                }
+            },
         )
     }
 

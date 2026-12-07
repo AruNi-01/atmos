@@ -7,6 +7,9 @@ export type MobileTerminalEntry = {
   workspaceId: string;
   label: string;
   tmuxWindowName?: string;
+  tmuxWindowId?: string;
+  fromCandidate?: boolean;
+  tmuxSession?: string;
   tmuxWindowIndex?: number;
   sessionId?: string;
   agentLabel?: string;
@@ -45,6 +48,9 @@ export const useTerminalStore = create<TerminalState>((set) => ({
         [workspaceId]: nextActiveTerminalEntryId(
           entries,
           state.activeEntryIdByWorkspaceId[workspaceId],
+          state.entriesByWorkspaceId[workspaceId]?.find(
+            (entry) => entry.id === state.activeEntryIdByWorkspaceId[workspaceId],
+          )?.sessionId,
         ),
       },
     })),

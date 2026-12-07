@@ -20,6 +20,8 @@ export type TerminalWorkspaceCandidate = {
   tmux_session?: string | null;
   tmux_window_name?: string | null;
   tmux_window_index?: number | null;
+  /** Physical tmux window on this host, stable across reindex and client reconnect. */
+  tmux_window_id?: string | null;
   session_type?: string | null;
   project_name?: string | null;
   workspace_name?: string | null;

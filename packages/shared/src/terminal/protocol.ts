@@ -39,6 +39,7 @@ export type TerminalOpenMessage = {
   attach?: boolean;
   tmux_window_name?: string;
   tmux_window_index?: number;
+  tmux_window_id?: string;
   cwd?: string;
   project_name?: string;
   workspace_name?: string;
@@ -61,6 +62,8 @@ export type TerminalServerMessage =
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      tmux_window_id?: string | null;
+      revision?: number | null;
       program_status?: TerminalStreamProgramStatus | null;
     }
   | {
@@ -68,6 +71,8 @@ export type TerminalServerMessage =
       session_id: string;
       workspace_id: string;
       snapshot?: TerminalSnapshot | null;
+      tmux_window_id?: string | null;
+      revision?: number | null;
       program_status?: TerminalStreamProgramStatus | null;
     }
   | { type: "terminal_output"; session_id: string; data_b64: string }

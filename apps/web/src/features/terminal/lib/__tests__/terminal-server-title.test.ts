@@ -1,10 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { makeCenterSpaceKey } from "@/app-shell/center-space/center-space";
 import {
-  beginTerminalProgramAttach,
-  clearTerminalProgramStatuses,
   paneProgramIndicator,
-  setTerminalProgramStatus,
   useTerminalProgramStatuses,
 } from "../../store/terminal-program-status-store";
 import { useTerminalStore } from "../../store/use-terminal-store";
@@ -16,7 +13,13 @@ import {
   writeCachedDynamicTitle,
   writeCachedOscTitle,
 } from "../terminal-dynamic-title-cache";
-import { applyServerTerminalTitle } from "../terminal-server-title";
+import {
+  applyServerTerminalTitle,
+  beginTerminalProgramAttach,
+  clearTerminalProgramStatuses,
+  getAttachedTerminalWindow,
+} from "../terminal-server-title";
+import { terminalReattachUrl } from "../terminal-ws-url";
 import { hydratePersistedTab } from "../../store/terminal-store-helpers";
 
 const initialState = useTerminalStore.getInitialState();
@@ -217,20 +220,25 @@ it("restores a direct attach without replacing newer live reports or explicit cl
   const pane = "restore:7";
   clearTerminalProgramStatuses();
   const done = { app: "pi", state: "done" } as const;
-  beginTerminalProgramAttach(pane)(done);
+  beginTerminalProgramAttach("restore", "7")(done);
   expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
-  beginTerminalProgramAttach(pane)(undefined);
+  beginTerminalProgramAttach("restore", "7")(undefined);
   expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
-  const stale = beginTerminalProgramAttach(pane);
-  setTerminalProgramStatus(pane, null);
+  const stale = beginTerminalProgramAttach("restore", "7");
+  applyServerTerminalTitle({
+    workspace_id: "restore",
+    tmux_window_name: "7",
+    session_id: "old",
+    program_status: null,
+  });
   stale(done);
   expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
-  const previous = beginTerminalProgramAttach(pane);
-  const current = beginTerminalProgramAttach(pane);
+  const previous = beginTerminalProgramAttach("restore", "7");
+  const current = beginTerminalProgramAttach("restore", "7");
   previous(done);
   current({ state: "working" });
   expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("working");
-  beginTerminalProgramAttach(pane)(null);
+  beginTerminalProgramAttach("restore", "7")(null);
   expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
 });
 
@@ -253,7 +261,7 @@ describe("ordering across the main and direct PTY sockets", () => {
 
   for (const first of ["main", "pty"]) {
     it(`restores a newer PTY snapshot over an old reconnect replay (${first} first)`, () => {
-      const attach = beginTerminalProgramAttach(pane);
+      const attach = beginTerminalProgramAttach("ws-1", "1");
       if (first === "main") main(10, working);
       attach(done, 12);
       if (first === "pty") main(10, working);
@@ -263,7 +271,7 @@ describe("ordering across the main and direct PTY sockets", () => {
     });
 
     it(`keeps a newer live report over a delayed PTY snapshot (${first} first)`, () => {
-      const attach = beginTerminalProgramAttach(pane);
+      const attach = beginTerminalProgramAttach("ws-1", "1");
       if (first === "main") main(13, done);
       attach(working, 12);
       if (first === "pty") main(13, done);
@@ -273,7 +281,7 @@ describe("ordering across the main and direct PTY sockets", () => {
     });
 
     it(`does not resurrect an explicit clear from either socket (${first} first)`, () => {
-      const attach = beginTerminalProgramAttach(pane);
+      const attach = beginTerminalProgramAttach("ws-1", "1");
       if (first === "main") main(15, null);
       attach(working, 14);
       if (first === "pty") main(15, null);
@@ -281,7 +289,7 @@ describe("ordering across the main and direct PTY sockets", () => {
       expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
       expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
 
-      const clearedAttach = beginTerminalProgramAttach(pane);
+      const clearedAttach = beginTerminalProgramAttach("ws-1", "1");
       if (first === "main") main(16, done);
       clearedAttach(null, 19);
       if (first === "pty") main(16, done);
@@ -329,5 +337,170 @@ it("merges live, extra-space cache and legacy layout titles one field at a time"
   expect(hydratePersistedTab(owner.scope, layout, new Set(), { p: live })?.panes.p).toMatchObject({
     dynamicTitle: "new",
     oscTitle: "Scoped topic",
+  });
+});
+
+describe("same-name physical tmux windows", () => {
+  const state = () => useTerminalProgramStatuses.getState().get("ws-1:1");
+  const pane = () => useTerminalStore.getState().workspacePanes["ws-1"]?.["ws-1"];
+  const own = { app: "pi", state: "blocked", kind: "permission" } as const;
+  const other = { app: "codex", state: "done" } as const;
+  const begin = () => beginTerminalProgramAttach("ws-1", "1");
+  const send = (
+    id: string,
+    revision: number,
+    status: typeof own | typeof other | null,
+    name = "1",
+  ) => {
+    applyServerTerminalTitle({
+      workspace_id: "ws-1",
+      tmux_window_name: name,
+      tmux_window_index: 3,
+      tmux_window_id: id,
+      revision,
+      session_id: "reporter",
+      program_status: status,
+      osc_title: status ? `Topic ${id}` : null,
+      session_title: status ? `Topic ${id}` : null,
+      dynamic_title: status?.app ?? null,
+    });
+  };
+
+  for (const order of ["replay first", "attach first"]) {
+    it(`keeps the attached owner's status, title, user label and cache (${order})`, () => {
+      const current = pane()!;
+      useTerminalStore.setState((s) => ({
+        workspacePanes: {
+          ...s.workspacePanes,
+          "ws-1": { "ws-1": { ...current, customLabel: "Release" } },
+        },
+      }));
+      const attach = begin();
+      if (order === "replay first") {
+        send("@other", 99, other);
+        send("@own", 13, own);
+        expect(state()).toBeUndefined();
+        expect(readCachedOscTitle("ws-1", "1")).not.toBe("Topic @other");
+      }
+      attach(own, 12, "@own");
+      if (order === "attach first") {
+        send("@other", 99, other);
+        send("@own", 13, own);
+      }
+      send("@other", 101, null);
+      expect(state()).toMatchObject(own);
+      expect(pane()).toMatchObject({ oscTitle: "Topic @own", customLabel: "Release" });
+      expect(readCachedDynamicTitle("ws-1", "1")).toBe("pi");
+      clearTerminalProgramStatuses(true);
+      send("@other", 102, other);
+      send("@own", 8, other);
+      expect(state()).toMatchObject(own);
+      expect(pane()?.oscTitle).toBe("Topic @own");
+      send("@own", 14, null);
+      send("@other", 103, other);
+      expect(state()).toBeUndefined();
+      expect(pane()?.oscTitle).toBeUndefined();
+      expect(pane()?.customLabel).toBe("Release");
+    });
+  }
+
+  for (const canceled of [true, false]) {
+    it(`reconciles newer buffered observations when a provisional attachment ${canceled ? "closes" : "binds"}`, () => {
+      send("@own", 1, other);
+      const attach = begin();
+      send("@own", 4, own);
+      if (canceled) attach();
+      else attach(other, 3, "@own");
+      expect(state()).toMatchObject(own);
+      expect(pane()?.oscTitle).toBe("Topic @own");
+    });
+  }
+
+  it("clears provisional state if an unconfirmed PTY closes with two possible owners", () => {
+    send("@other", 5, other);
+    const attach = begin();
+    send("@own", 7, own);
+    attach();
+    expect(state()).toBeUndefined();
+    expect(pane()?.oscTitle).toBeUndefined();
+    expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
+  });
+
+  it("tracks a verified owner's native rename across direct attach, old-name clearing and reuse", () => {
+    const attach = begin();
+    send("@own", 12, null);
+    send("@own", 13, own, "renamed");
+    attach(other, 11, "@own");
+    expect(state()).toMatchObject(own);
+    send("@own", 12, null);
+    send("@other", 20, other);
+    expect(pane()?.oscTitle).toBe("Topic @own");
+    send("@own", 15, other, "renamed");
+    expect(state()).toMatchObject(other);
+  });
+
+  it("drops a provisional sibling title when the PTY identifies a different window", () => {
+    send("@other", 90, other);
+    expect(pane()?.oscTitle).toBe("Topic @other");
+    const outdated = begin();
+    const actual = begin();
+    outdated(other, 105, "@other");
+    actual(own, 12, "@own");
+    expect(getAttachedTerminalWindow("ws-1", "1")).toBe("@own");
+    expect(state()).toEqual(own);
+    expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
+    expect(pane()?.oscTitle).toBeUndefined();
+    send("@other", 106, other);
+    expect(state()).toEqual(own);
+    send("@own", 12, own);
+    expect(state()?.oscTitle).toBe("Topic @own");
+  });
+
+  it("keeps ambiguous early replay out of hydration and recovers a remaining owner after a clear", () => {
+    useTerminalStore.setState({ workspacePanes: {} });
+    send("@other", 30, other);
+    send("@own", 14, own);
+    expect(state()).toBeUndefined();
+    const saved = {
+      id: "tab",
+      title: "Tab",
+      closable: true,
+      layout: "p",
+      panes: {
+        p: {
+          id: "p",
+          label: "1",
+          customLabel: "My terminal",
+          tmuxWindowName: "1",
+          oscTitle: "Stale",
+        },
+      },
+    };
+    const hydrate = () => hydratePersistedTab("ws-1", saved, new Set())?.panes.p;
+    expect(hydrate()?.oscTitle).toBeUndefined();
+    expect(hydrate()?.customLabel).toBe("My terminal");
+    send("@other", 31, null);
+    send("@other", 29, other);
+    expect(state()).toMatchObject(own);
+    expect(hydrate()?.oscTitle).toBe("Topic @own");
+  });
+
+  it("pins retry by physical ID without carrying it into an explicit new window or a switched host", () => {
+    const base = "ws://localhost/ws/terminal/s?cols=80";
+    const attach = begin();
+    attach(own, 4, "@12");
+    const id = getAttachedTerminalWindow("ws-1", "1");
+    const explicit = base + "&terminal_name=1";
+    expect(terminalReattachUrl(explicit, id)).toBe(explicit);
+    for (const url of [explicit, base + "&tmux_window_name=1"]) {
+      const params = new URL(terminalReattachUrl(url, id, true)).searchParams;
+      expect(params.get("tmux_window_id")).toBe("@12");
+      expect(params.get("tmux_window_name")).toBe("1");
+      expect(params.get("cols")).toBe("80");
+    }
+    clearTerminalProgramStatuses();
+    expect(getAttachedTerminalWindow("ws-1", "1")).toBeUndefined();
+    attach(own, 5, "@12");
+    expect(state()).toBeUndefined();
   });
 });

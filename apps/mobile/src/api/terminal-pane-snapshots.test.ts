@@ -264,10 +264,21 @@ test("pre-inventory reports from two same-name windows stay independent across a
   // must not re-open it or project its higher revision onto the survivor.
   const stale = snapshots.beginRequest();
   const latest = snapshots.receiveCandidates("ws", [left], snapshots.beginRequest());
-  expect(snapshots.receive({ ...right, revision: 23 })).toBe(false);
+  expect(snapshots.receive({ ...right, revision: 23, program_status: { state: "done" } })).toBe(
+    false,
+  );
   expect(snapshots.receiveCandidates("ws", [left, right], stale)).toEqual(latest);
   expect(snapshots.currentCandidates("ws", [left, right])).toEqual(latest);
   expect(snapshots.currentCandidates("ws", [left])[0]?.program_status).toEqual(waiting);
+  const returned = {
+    ...right,
+    revision: 21,
+    program_status: { app: "codex", state: "idle" } as const,
+  };
+  const restored = snapshots.receiveCandidates("ws", [returned, left], snapshots.beginRequest());
+  expect(restored[0]).toMatchObject({ revision: 21, program_status: returned.program_status });
+  expect(restored[1]?.program_status).toEqual(waiting);
+  snapshots.receiveCandidates("ws", [left], snapshots.beginRequest());
   // Legacy snapshots can omit the index while the name remains unambiguous.
   const missingIndex = { ...left, tmux_window_index: undefined };
   expect(
@@ -278,4 +289,35 @@ test("pre-inventory reports from two same-name windows stay independent across a
   expect(
     snapshots.receiveCandidates("ws", [replaced], snapshots.beginRequest())[0]?.program_status,
   ).toBeNull();
+});
+
+test("unaddressable same-name candidates keep their own data in the cache and retained screen", () => {
+  // Older hosts supply neither @id nor the reporter's master session. Both a
+  // pair with unknown indices and two different masters at index 1 are ambiguous.
+  for (const index of [null, 1]) {
+    const snapshots = terminalPaneSnapshots(host().client);
+    const left = { ...working, id: "left", tmux_session: "canonical", tmux_window_index: index };
+    const right = {
+      ...left,
+      id: "right",
+      tmux_session: "legacy",
+      revision: 10,
+      osc_title: "Right topic",
+      program_status: { app: "codex", state: "idle" } as const,
+    };
+    const rows = [left, right];
+    const retained = mergeTerminalCandidateEntries("ws", rows, []);
+    const unidentified = {
+      workspace_id: "ws",
+      tmux_window_name: "7",
+      tmux_window_index: index,
+      revision: 20,
+      osc_title: null,
+      program_status: null,
+    };
+    expect(applyServerTerminalTitle(retained, unidentified)).toEqual(retained);
+    expect(snapshots.receiveCandidates("ws", rows, snapshots.beginRequest())).toEqual(rows);
+    expect(snapshots.receive(unidentified)).toBe(false);
+    expect(snapshots.currentCandidates("ws", rows)).toEqual(rows);
+  }
 });

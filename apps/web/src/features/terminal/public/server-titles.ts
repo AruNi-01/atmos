@@ -1,6 +1,8 @@
 import type { WsSession } from "@atmos/api-client/ws";
-import { applyServerTerminalTitle } from "../lib/terminal-server-title";
-import { clearTerminalProgramStatuses } from "../store/terminal-program-status-store";
+import {
+  applyServerTerminalTitle,
+  clearTerminalProgramStatuses,
+} from "../lib/terminal-server-title";
 
 const observed = new WeakSet<WsSession>();
 
@@ -10,7 +12,8 @@ export function observeServerTerminalTitles(session: WsSession) {
   session.onNotification("terminal_title_updated", applyServerTerminalTitle);
   let connected = false;
   session.onState((state) => {
-    if (connected && state !== "connected") clearTerminalProgramStatuses();
+    if (state === "closed") clearTerminalProgramStatuses();
+    else if (connected && state !== "connected") clearTerminalProgramStatuses(true);
     connected = state === "connected";
   });
   observed.add(session);

@@ -30,6 +30,8 @@ pub struct TerminalTitleUpdate {
     pub tmux_window_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_window_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_window_id: Option<String>,
     pub session_id: String,
     /// Null clears a previously stored title. Always present on the wire.
     #[serde(default)]
@@ -55,6 +57,10 @@ pub(crate) enum ProgramIdentity {
 pub(crate) enum TerminalStatusEvent {
     Program(TerminalTitleUpdate),
     Rebound(TerminalTitleUpdate),
+    Ambiguity {
+        pane: String,
+        active: bool,
+    },
     ForegroundEnded {
         pane: String,
         at: chrono::DateTime<chrono::Utc>,
@@ -63,6 +69,7 @@ pub(crate) enum TerminalStatusEvent {
 
 pub(crate) struct TerminalStatusSnapshot {
     pub titles: Vec<TerminalTitleUpdate>,
+    pub ambiguous: HashSet<String>,
     pub foreground_ends: HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
@@ -71,12 +78,18 @@ pub struct TitleIdentity {
     pub workspace_id: String,
     pub tmux_window_name: String,
     pub tmux_window_index: Option<u32>,
+    pub tmux_window_id: Option<String>,
     pub session_id: String,
 }
 
 impl TitleIdentity {
+    fn logical(&self) -> String {
+        format!("{}:{}", self.workspace_id, self.tmux_window_name)
+    }
     fn key(&self) -> String {
-        if !self.tmux_window_name.is_empty() {
+        if let Some(id) = &self.tmux_window_id {
+            format!("{}\0\0{id}", self.workspace_id)
+        } else if !self.tmux_window_name.is_empty() {
             format!("{}\0{}", self.workspace_id, self.tmux_window_name)
         } else if let Some(index) = self.tmux_window_index {
             format!("{}\0#{index}", self.workspace_id)
@@ -104,6 +117,7 @@ struct HubInner {
 }
 
 struct TitleRecords {
+    ambiguous: HashSet<String>,
     rows: HashMap<String, TerminalTitleUpdate>,
     revision: u64,
 }
@@ -116,6 +130,7 @@ impl TitleRecords {
 }
 
 struct ObservedPane {
+    logical: String,
     /// tmux's %pane_id, independent of the visible window name and connection.
     pane_id: String,
     owner: Arc<()>,
@@ -189,7 +204,10 @@ impl TitleStream {
                     start,
                     ref payload,
                 } => {
-                    if pane.programs.is_empty() && (!start || pane.shell_command.is_some()) {
+                    if pane.programs.is_empty()
+                        && (!start || pane.shell_command.is_some())
+                        && !self.hub.is_ambiguous(&pane.logical)
+                    {
                         self.hub.foreground_ended(
                             &self.identity.workspace_id,
                             &self.identity.tmux_window_name,
@@ -240,12 +258,32 @@ impl TitleStream {
             .is_some_and(|pane| Arc::ptr_eq(&pane.owner, &self.owner))
             && self
                 .hub
-                .lookup(&self.identity.workspace_id, &self.identity.tmux_window_name)
+                .inner
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows
+                .get(&self.identity.key())
                 .is_none_or(|row| row.osc_title.is_none() && row.session_title.is_none())
         {
             self.hub
                 .apply(&self.identity, OscHit::WindowTitle(raw.to_owned()));
         }
+    }
+
+    pub fn relocate(&mut self, name: &str, index: u32) {
+        if self.identity.tmux_window_index != Some(index) || self.identity.tmux_window_name != name
+        {
+            self.rebind(TitleIdentity {
+                tmux_window_name: name.to_owned(),
+                tmux_window_index: Some(index),
+                ..self.identity.clone()
+            });
+        }
+    }
+
+    pub fn workspace(&self) -> &str {
+        &self.identity.workspace_id
     }
 
     pub fn reset_decoder(&mut self) {
@@ -277,16 +315,25 @@ impl TitleStream {
             .rows
             .get(&old_key)
             .cloned();
-        let moved = key != old_key;
+        let old_logical = self.identity.logical();
+        let logical = identity.logical();
+        let moved = key != old_key || logical != old_logical;
         if moved {
-            let pane = panes.remove(&old_key).expect("verified pane owner");
+            let mut pane = panes.remove(&old_key).expect("verified pane owner");
             pane.cursor_screen.lock().take();
             self.hub.remove_record(&old_key);
             // A destination key may still have a persisted title from its old pane.
-            self.hub.remove_record(&key);
+            if key != old_key {
+                self.hub.remove_record(&key);
+            }
+            pane.logical.clone_from(&logical);
             panes.insert(key.clone(), pane);
         }
         self.identity = identity;
+        if moved {
+            self.hub.reconcile_group(&panes, &old_logical);
+            self.hub.reconcile_group(&panes, &logical);
+        }
         if let Some(ref mut row) = row {
             if !moved
                 && row.session_id == self.identity.session_id
@@ -298,6 +345,7 @@ impl TitleStream {
             row.tmux_window_name
                 .clone_from(&self.identity.tmux_window_name);
             row.tmux_window_index = self.identity.tmux_window_index;
+            row.tmux_window_id.clone_from(&self.identity.tmux_window_id);
             row.session_id.clone_from(&self.identity.session_id);
             let mut records = self
                 .hub
@@ -307,7 +355,7 @@ impl TitleStream {
                 .unwrap_or_else(|e| e.into_inner());
             row.revision = records.advance();
             records.rows.insert(key, row.clone());
-            if moved && row.program_status.is_some() {
+            if moved && row.program_status.is_some() && !records.ambiguous.contains(&logical) {
                 let _ = self
                     .hub
                     .inner
@@ -335,6 +383,7 @@ impl TitleStream {
         {
             panes.remove(&key);
             self.hub.remove_record(&key);
+            self.hub.reconcile_group(&panes, &self.identity.logical());
         }
     }
 }
@@ -381,7 +430,11 @@ impl TitleHub {
         for row in rows.values_mut() {
             row.revision = revision;
         }
-        let records = TitleRecords { rows, revision };
+        let records = TitleRecords {
+            rows,
+            revision,
+            ambiguous: HashSet::new(),
+        };
         let inner = Arc::new(HubInner {
             records: Mutex::new(records),
             panes: Mutex::new(HashMap::new()),
@@ -463,7 +516,17 @@ impl TitleHub {
         let rx = self.inner.status_events.subscribe();
         (
             TerminalStatusSnapshot {
-                titles: records.rows.values().cloned().collect(),
+                titles: records
+                    .rows
+                    .values()
+                    .filter(|row| {
+                        !records
+                            .ambiguous
+                            .contains(&format!("{}:{}", row.workspace_id, row.tmux_window_name))
+                    })
+                    .cloned()
+                    .collect(),
+                ambiguous: records.ambiguous.clone(),
                 foreground_ends: std::mem::take(&mut *ends),
             },
             rx,
@@ -486,6 +549,29 @@ impl TitleHub {
         self.remove_record(&key);
     }
 
+    /// tmux window IDs are server-wide. A successful kill also retires cold
+    /// title rows and attached-stream fallbacks that have no master observer.
+    pub(super) fn forget_physical_window(&self, id: &str) {
+        let mut panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let suffix = format!("\0\0{id}");
+        let keys: HashSet<_> = {
+            let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+            panes
+                .keys()
+                .chain(records.rows.keys())
+                .filter(|key| key.ends_with(&suffix))
+                .cloned()
+                .collect()
+        };
+        for key in keys {
+            let logical = panes.remove(&key).map(|p| p.logical.clone());
+            self.remove_record(&key);
+            if let Some(logical) = logical {
+                self.reconcile_group(&panes, &logical);
+            }
+        }
+    }
+
     fn remove_record(&self, key: &str) {
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut previous) = records.rows.remove(key) else {
@@ -496,13 +582,22 @@ impl TitleHub {
         previous.dynamic_title = None;
         previous.session_title = None;
         previous.program_identity = None;
-        if previous.program_status.take().is_some() {
+        let ambiguous = records.ambiguous.contains(&format!(
+            "{}:{}",
+            previous.workspace_id, previous.tmux_window_name
+        )) || records.rows.values().any(|row| {
+            row.workspace_id == previous.workspace_id
+                && row.tmux_window_name == previous.tmux_window_name
+        });
+        if previous.program_status.take().is_some() && !ambiguous {
             let _ = self
                 .inner
                 .status_events
                 .send(TerminalStatusEvent::Program(previous.clone()));
         }
-        self.foreground_ended(&previous.workspace_id, &previous.tmux_window_name);
+        if !ambiguous {
+            self.foreground_ended(&previous.workspace_id, &previous.tmux_window_name);
+        }
         let _ = self.inner.events.send(previous);
         drop(records);
         self.inner
@@ -513,19 +608,21 @@ impl TitleHub {
         persist_records(&self.inner);
     }
 
+    #[cfg(test)]
     pub fn lookup(&self, workspace_id: &str, window_name: &str) -> Option<TerminalTitleUpdate> {
         self.snapshot(workspace_id, window_name, None).0
     }
 
     /// An absent row is a current host observation too. The shared watermark
     /// orders that clear without keeping a tombstone for every retired pane.
+    #[cfg(test)]
     pub(super) fn snapshot(
         &self,
         workspace: &str,
         window: &str,
         window_index: Option<u32>,
     ) -> (Option<TerminalTitleUpdate>, u64) {
-        self.snapshot_for_target(workspace, window, window_index, None)
+        self.snapshot_for_target(workspace, window, window_index, None, None)
     }
 
     pub(super) fn snapshot_for_target(
@@ -534,21 +631,38 @@ impl TitleHub {
         window: &str,
         window_index: Option<u32>,
         attached_pane: Option<&str>,
+        window_id: Option<&str>,
     ) -> (Option<TerminalTitleUpdate>, u64) {
-        let key = format!("{workspace}\0{window}");
-        // A direct attachment knows its physical pane. Its original index may
-        // have moved or been reused since the client linked that window.
-        let panes =
-            attached_pane.map(|_| self.inner.panes.lock().unwrap_or_else(|e| e.into_inner()));
+        let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
         let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        let row = records.rows.get(&key).filter(|row| {
-            if let (Some(panes), Some(id)) = (&panes, attached_pane) {
-                return panes.get(&key).is_some_and(|pane| pane.pane_id == id);
+        let row = if let Some(id) = window_id {
+            let key = format!("{workspace}\0\0{id}");
+            records.rows.get(&key).filter(|_| {
+                attached_pane.is_none_or(|id| panes.get(&key).is_some_and(|p| p.pane_id == id))
+            })
+        } else {
+            let mut matching = records.rows.iter().filter(|(key, row)| {
+                row.workspace_id == workspace
+                    && row.tmux_window_name == window
+                    && match attached_pane {
+                        Some(id) => panes.get(*key).is_some_and(|p| p.pane_id == id),
+                        None => row
+                            .tmux_window_index
+                            .zip(window_index)
+                            .is_none_or(|(a, b)| a == b),
+                    }
+            });
+            let first = matching.next().map(|(_, row)| row);
+            if matching.next().is_some()
+                || (window_index.is_none()
+                    && attached_pane.is_none()
+                    && records.ambiguous.contains(&format!("{workspace}:{window}")))
+            {
+                None
+            } else {
+                first
             }
-            row.tmux_window_index
-                .zip(window_index)
-                .is_none_or(|(author, target)| author == target)
-        });
+        };
         (
             row.cloned(),
             row.map_or(records.revision, |row| row.revision),
@@ -563,7 +677,9 @@ impl TitleHub {
             panes.remove(&key);
             self.remove_record(&key);
         }
+        let logical = identity.logical();
         let pane = panes.entry(key).or_insert_with(|| ObservedPane {
+            logical: logical.clone(),
             pane_id: pane_id.to_owned(),
             owner: owner.clone(),
             programs: ProgramRecords::default(),
@@ -571,12 +687,69 @@ impl TitleHub {
             cursor_screen: Default::default(),
         });
         pane.owner = owner.clone();
+        let cursor_screen = pane.cursor_screen.clone();
+        self.reconcile_group(&panes, &logical);
         TitleStream {
             hub: self.clone(),
             identity,
             owner,
             scanner: OscScanner::default(),
-            cursor_screen: pane.cursor_screen.clone(),
+            cursor_screen,
+        }
+    }
+
+    pub(super) fn is_ambiguous(&self, logical: &str) -> bool {
+        self.inner
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambiguous
+            .contains(logical)
+    }
+
+    pub(super) fn has_observed_window(&self, workspace: &str, window: &str) -> bool {
+        let logical = format!("{workspace}:{window}");
+        self.inner
+            .panes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|p| p.logical == logical)
+    }
+
+    /// Hooks address a logical name and cannot identify which of two native windows emitted them.
+    fn reconcile_group(&self, panes: &HashMap<String, ObservedPane>, logical: &str) {
+        let mut group = panes.iter().filter(|(_, p)| p.logical == logical);
+        let survivor = group.next();
+        let ambiguous = group.next().is_some();
+        let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = if ambiguous {
+            records.ambiguous.insert(logical.to_owned())
+        } else {
+            records.ambiguous.remove(logical)
+        };
+        if !changed {
+            return;
+        }
+        let _ = self
+            .inner
+            .status_events
+            .send(TerminalStatusEvent::Ambiguity {
+                pane: logical.to_owned(),
+                active: ambiguous,
+            });
+        if ambiguous {
+            for (_, pane) in panes.iter().filter(|(_, p)| p.logical == logical) {
+                pane.cursor_screen.lock().take();
+            }
+        } else if let Some(row) = survivor
+            .and_then(|(key, _)| records.rows.get(key))
+            .filter(|row| row.program_status.is_some())
+        {
+            let _ = self
+                .inner
+                .status_events
+                .send(TerminalStatusEvent::Rebound(row.clone()));
         }
     }
 
@@ -589,7 +762,12 @@ impl TitleHub {
         arm: bool,
     ) -> Option<(String, watch::Receiver<()>)> {
         let panes = self.inner.panes.lock().unwrap_or_else(|e| e.into_inner());
-        let pane = panes.get(&format!("{workspace}\0{window}"))?;
+        let logical = format!("{workspace}:{window}");
+        let mut owners = panes.values().filter(|p| p.logical == logical);
+        let pane = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
         let mut slot = pane.cursor_screen.lock();
         slot.take();
         if !arm || !pane.programs.is_empty() {
@@ -657,6 +835,7 @@ impl TitleHub {
                 workspace_id: identity.workspace_id.clone(),
                 tmux_window_name: identity.tmux_window_name.clone(),
                 tmux_window_index: identity.tmux_window_index,
+                tmux_window_id: identity.tmux_window_id.clone(),
                 session_id: identity.session_id.clone(),
                 osc_title: None,
                 dynamic_title: None,
@@ -676,10 +855,12 @@ impl TitleHub {
         records.rows.insert(key.clone(), next.clone());
         if status_changed {
             // State edges drive occupancy and must not pass through title debounce.
-            let _ = self
-                .inner
-                .status_events
-                .send(TerminalStatusEvent::Program(next.clone()));
+            if !records.ambiguous.contains(&identity.logical()) {
+                let _ = self
+                    .inner
+                    .status_events
+                    .send(TerminalStatusEvent::Program(next.clone()));
+            }
             let _ = self.inner.events.send(next);
             return;
         }
@@ -699,6 +880,7 @@ fn reduce_title(
     hit: OscHit,
 ) -> TerminalTitleUpdate {
     current.workspace_id = identity.workspace_id.clone();
+    current.tmux_window_id.clone_from(&identity.tmux_window_id);
     if !identity.tmux_window_name.is_empty() {
         current.tmux_window_name = identity.tmux_window_name.clone();
     }
@@ -843,6 +1025,7 @@ fn load_records(path: &PathBuf) -> HashMap<String, TerminalTitleUpdate> {
                 workspace_id: title.workspace_id.clone(),
                 tmux_window_name: title.tmux_window_name.clone(),
                 tmux_window_index: title.tmux_window_index,
+                tmux_window_id: title.tmux_window_id.clone(),
                 session_id: title.session_id.clone(),
             }
             .key();
@@ -1366,6 +1549,7 @@ mod tests {
             workspace_id: "ws".into(),
             tmux_window_name: "claude".into(),
             tmux_window_index: Some(1),
+            tmux_window_id: None,
             session_id: "sess".into(),
         };
         hub.apply(
@@ -1413,6 +1597,7 @@ mod tests {
             workspace_id: "ws".into(),
             tmux_window_name: "3".into(),
             tmux_window_index: Some(3),
+            tmux_window_id: None,
             session_id: "sess".into(),
         }
     }
@@ -1506,12 +1691,12 @@ mod tests {
             (Some(owner.clone()), revision)
         );
         assert_eq!(
-            hub.snapshot_for_target("ws", "review", Some(3), Some("%99")),
+            hub.snapshot_for_target("ws", "review", Some(3), Some("%99"), None),
             (None, watermark)
         );
         // The original index may be stale after a move. The physical attachment still owns this observation.
         assert_eq!(
-            hub.snapshot_for_target("ws", "review", Some(4), Some("%3")),
+            hub.snapshot_for_target("ws", "review", Some(4), Some("%3"), None),
             (Some(owner.clone()), revision)
         );
         assert_eq!(hub.snapshot("ws", "review", None), (Some(owner), revision));
@@ -1681,6 +1866,7 @@ mod tests {
             workspace_id: "ws".into(),
             tmux_window_name: "3".into(),
             tmux_window_index: Some(3),
+            tmux_window_id: None,
             session_id: "sess".into(),
             osc_title: None,
             dynamic_title: None,
@@ -1716,6 +1902,7 @@ mod tests {
                 workspace_id: "ws".into(),
                 tmux_window_name: "3".into(),
                 tmux_window_index: None,
+                tmux_window_id: None,
                 session_id: "sess".into(),
                 osc_title: None,
                 dynamic_title: None,
@@ -1760,6 +1947,7 @@ mod tests {
                 workspace_id: "ws".into(),
                 tmux_window_name: "3".into(),
                 tmux_window_index: None,
+                tmux_window_id: None,
                 session_id: "sess".into(),
                 osc_title: None,
                 dynamic_title: None,

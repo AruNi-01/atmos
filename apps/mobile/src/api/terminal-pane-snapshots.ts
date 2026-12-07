@@ -6,9 +6,32 @@ type PaneTitles = Pick<
   "revision" | "osc_title" | "dynamic_title" | "session_title" | "program_status"
 >;
 type PaneSnapshot = PaneTitles &
-  Pick<TerminalWorkspaceCandidate, "workspace_id" | "tmux_window_name" | "tmux_window_index">;
+  Pick<
+    TerminalWorkspaceCandidate,
+    "workspace_id" | "tmux_window_name" | "tmux_window_index" | "tmux_window_id"
+  >;
 type Stored = { titles: PaneTitles; order: number };
 type Pane = Map<number | null, Stored>;
+
+type WindowLocation = Pick<
+  TerminalWorkspaceCandidate,
+  "id" | "tmux_window_name" | "tmux_window_id" | "tmux_window_index" | "tmux_session"
+>;
+
+/** Multiple connections can point at one addressed window. Unindexed rows have no such proof. */
+export function sameWindowLocations(rows: WindowLocation[]) {
+  return (
+    new Set(
+      rows.map(
+        (row) =>
+          row.tmux_window_id ??
+          (row.tmux_window_index == null
+            ? `row:${row.id}`
+            : `index:${row.tmux_session ?? ""}:${row.tmux_window_index}`),
+      ),
+    ).size <= 1
+  );
+}
 
 const connections = new WeakMap<MobileWsClient, TerminalPaneSnapshots>();
 
@@ -44,6 +67,7 @@ class TerminalPaneSnapshots {
     { order: number; rows: TerminalWorkspaceCandidate[]; indices: Map<string, Set<number>> }
   >();
   private readonly panes = new Map<string, Pane>();
+  private readonly physical = new Map<string, Stored>();
 
   beginRequest() {
     return ++this.sequence;
@@ -61,7 +85,8 @@ class TerminalPaneSnapshots {
           row.revision !== undefined &&
           latest &&
           latest.tmux_window_name === row.tmux_window_name &&
-          latest.tmux_window_index === row.tmux_window_index
+          latest.tmux_window_index === row.tmux_window_index &&
+          latest.tmux_window_id === row.tmux_window_id
         )
           this.receive(row, start);
       }
@@ -93,6 +118,13 @@ class TerminalPaneSnapshots {
         if (!retained) pane.delete(known);
       }
     }
+    const ids = new Set(rows.map((row) => row.tmux_window_id));
+    for (const row of previous?.rows ?? []) {
+      if (!row.tmux_window_id || ids.has(row.tmux_window_id)) continue;
+      const key = `${workspace}\0${row.tmux_window_id}`;
+      const record = this.physical.get(key);
+      if (record && record.order <= start) this.physical.delete(key);
+    }
     this.inventories.set(workspace, { order: start, rows, indices });
     for (const row of rows) this.receive(row, start);
     return this.currentCandidates(workspace, rows);
@@ -105,15 +137,65 @@ class TerminalPaneSnapshots {
     return pane ? pane.size - Number(pane.has(null)) > 1 : false;
   }
 
+  /** A possibly moved window needs a new host inventory before projecting its report. */
+  needsInventory(row: PaneSnapshot) {
+    const inventory = this.inventories.get(row.workspace_id);
+    if (!inventory || (!row.tmux_window_id && row.tmux_window_index == null)) return false;
+    return !inventory.rows.some(
+      (candidate) =>
+        candidate.tmux_window_name === row.tmux_window_name &&
+        (!row.tmux_window_id || candidate.tmux_window_id === row.tmux_window_id) &&
+        (row.tmux_window_index == null ||
+          candidate.tmux_window_index == null ||
+          candidate.tmux_window_index === row.tmux_window_index),
+    );
+  }
+
+  confirmLiveReport(row: PaneSnapshot, afterRequest?: PaneTitles) {
+    if (this.needsInventory(row)) return false;
+    const rows = this.possibleWindows(row);
+    const target = rows.find((candidate) =>
+      row.tmux_window_id
+        ? candidate.tmux_window_id === row.tmux_window_id
+        : candidate.tmux_window_index === row.tmux_window_index,
+    );
+    if (!target || (!row.tmux_window_id && !sameWindowLocations(rows))) return false;
+    // A legacy list fetched after this report may omit optional fields. Merge
+    // from the wire row, before projecting either source onto the existing UI.
+    this.receive(
+      row.revision === undefined ? { ...row, ...paneTitlePatch(target), ...afterRequest } : row,
+    );
+    return true;
+  }
+
+  private possibleWindows(row: PaneSnapshot) {
+    return (
+      this.inventories
+        .get(row.workspace_id)
+        ?.rows.filter(
+          (candidate) =>
+            candidate.tmux_window_name === row.tmux_window_name &&
+            (row.tmux_window_index == null ||
+              candidate.tmux_window_index == null ||
+              candidate.tmux_window_index === row.tmux_window_index),
+        ) ?? []
+    );
+  }
+
   receive(row: PaneSnapshot, requestStart?: number) {
     const name = row.tmux_window_name;
     if (!name) return true;
+    if (requestStart === undefined && this.needsInventory(row)) return false;
+    const possible = row.tmux_window_id ? [] : this.possibleWindows(row);
+    if (!sameWindowLocations(possible)) return false;
+    const physicalId = row.tmux_window_id ?? possible[0]?.tmux_window_id;
+    const physicalKey = physicalId && `${row.workspace_id}\0${physicalId}`;
     const key = `${row.workspace_id}\0${name}`;
     const pane: Pane = this.panes.get(key) ?? new Map();
     const known = this.inventories.get(row.workspace_id)?.indices.get(name);
     const index = row.tmux_window_index ?? singleIndex(known) ?? null;
-    if (index === null && this.isAmbiguous(row.workspace_id, name)) return false;
-    const current = pane.get(index);
+    if (!physicalKey && index === null && this.isAmbiguous(row.workspace_id, name)) return false;
+    const current = physicalKey ? this.physical.get(physicalKey) : pane.get(index);
     const next = {
       titles: { ...current?.titles, ...paneTitlePatch(row) },
       order: requestStart ?? ++this.sequence,
@@ -121,11 +203,13 @@ class TerminalPaneSnapshots {
     // A legacy patch cannot inherit an ordering token it did not report.
     if (row.revision === undefined && current?.titles.revision !== undefined) return false;
     if (!supersedes(next, current)) return false;
+    if (physicalKey) {
+      this.physical.set(physicalKey, next);
+      return true;
+    }
     pane.set(index, next);
     this.panes.set(key, pane);
-    // Preserve observations for a new index arriving ahead of the next inventory.
-    // A delayed report from a retired sibling cannot update the current screen.
-    return index === null || !known?.size || known.has(index);
+    return true;
   }
 
   currentCandidates(workspaceId: string, fallback: TerminalWorkspaceCandidate[]) {
@@ -137,6 +221,16 @@ class TerminalPaneSnapshots {
         tmux_window_index: index,
       } = candidate;
       if (!name) return candidate;
+      if (candidate.tmux_window_id) {
+        const current = this.physical.get(`${workspace}\0${candidate.tmux_window_id}`);
+        return current ? { ...candidate, ...current.titles } : candidate;
+      }
+      const matching = candidates.filter(
+        (other) =>
+          other.tmux_window_name === name &&
+          (index == null || other.tmux_window_index == null || other.tmux_window_index === index),
+      );
+      if (!sameWindowLocations(matching)) return candidate;
       const pane = this.panes.get(`${workspace}\0${name}`);
       const known = this.inventories.get(workspace)?.indices.get(name);
       if (index == null && this.isAmbiguous(workspace, name)) return candidate;

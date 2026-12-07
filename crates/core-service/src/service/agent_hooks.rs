@@ -113,6 +113,28 @@ impl AgentHooksService {
         self
     }
 
+    fn ambiguous_terminal(&self, ctx: &AgentStatusContext) -> bool {
+        ctx.surface != AgentSurface::Chat
+            && ctx.pane_id.as_deref().is_some_and(|pane| {
+                self.terminal
+                    .upgrade()
+                    .is_some_and(|terminal| terminal.ambiguous_hook_pane(pane))
+            })
+    }
+
+    fn handle_terminal_event(
+        &self,
+        payload: &Value,
+        ctx: &AgentStatusContext,
+        tool: AgentToolType,
+        handler: impl FnOnce(&AgentStatusService, &Value, &AgentStatusContext),
+    ) {
+        if !self.ambiguous_terminal(ctx) {
+            handler(&self.status, payload, ctx);
+            self.observe(payload, tool, ctx);
+        }
+    }
+
     fn observe(&self, payload: &Value, tool: AgentToolType, ctx: &AgentStatusContext) {
         let session_id = resolve_session_id(payload, tool, ctx);
         let gate = hook_decision_gate(tool, payload);
@@ -160,7 +182,7 @@ impl AgentHooksService {
         tool: AgentToolType,
         ctx: &AgentStatusContext,
     ) -> Option<HookPermissionOpen> {
-        if ctx.surface == AgentSurface::Chat {
+        if ctx.surface == AgentSurface::Chat || self.ambiguous_terminal(ctx) {
             return None;
         }
         match hook_decision_gate(tool, payload) {
@@ -176,18 +198,24 @@ impl AgentHooksService {
     }
 
     pub fn handle_claude_code_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        claude_code::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::ClaudeCode, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::ClaudeCode,
+            claude_code::handle_event,
+        );
     }
 
     pub fn handle_codex_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        codex::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Codex, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Codex, codex::handle_event);
     }
 
     pub fn handle_cursor_event(&self, payload: &Value, ctx: &AgentStatusContext) {
         // Cursor can deliver its background sessionStart concurrently with prompt submission.
         // Bind the native session and update occupancy together before accepting the next hook.
+        if self.ambiguous_terminal(ctx) {
+            return;
+        }
         let _guard = self.cursor_events.lock();
         // Cursor may finish an older parallel tool while the current shell is asking.
         match cursor::scope(&self.status, payload, ctx) {
@@ -215,59 +243,82 @@ impl AgentHooksService {
     }
 
     pub fn handle_gemini_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        gemini::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Gemini, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Gemini, gemini::handle_event);
     }
 
     pub fn handle_antigravity_event(&self, payload: &Value, ctx: &AgentStatusContext) {
         let payload = antigravity::with_inferred_event_name(payload);
-        antigravity::handle_event(&self.status, &payload, ctx);
-        self.observe(&payload, AgentToolType::Antigravity, ctx);
+        self.handle_terminal_event(
+            &payload,
+            ctx,
+            AgentToolType::Antigravity,
+            antigravity::handle_event,
+        );
     }
 
     pub fn handle_factory_droid_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        factory_droid::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::FactoryDroid, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::FactoryDroid,
+            factory_droid::handle_event,
+        );
     }
 
     pub fn handle_kiro_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        kiro::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Kiro, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Kiro, kiro::handle_event);
     }
 
     pub fn handle_devin_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        devin::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Devin, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Devin, devin::handle_event);
     }
 
     pub fn handle_kilo_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        opencode::handle_provider_event(&self.status, payload, ctx, AgentToolType::Kilocode);
-        self.observe(payload, AgentToolType::Kilocode, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Kilocode,
+            |status, payload, ctx| {
+                opencode::handle_provider_event(status, payload, ctx, AgentToolType::Kilocode)
+            },
+        );
     }
 
     pub fn handle_opencode_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        opencode::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Opencode, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Opencode,
+            opencode::handle_event,
+        );
     }
 
     pub fn handle_ampcode_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        ampcode::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Ampcode, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Ampcode, ampcode::handle_event);
     }
 
     pub fn handle_pi_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        pi::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::Pi, ctx);
+        self.handle_terminal_event(payload, ctx, AgentToolType::Pi, pi::handle_event);
     }
 
     pub fn handle_hermes_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        hermes::handle_event(&self.status, &self.hermes_approvals, payload, ctx);
-        self.observe(payload, AgentToolType::Hermes, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::Hermes,
+            |status, payload, ctx| {
+                hermes::handle_event(status, &self.hermes_approvals, payload, ctx)
+            },
+        );
     }
 
     pub fn handle_grok_build_event(&self, payload: &Value, ctx: &AgentStatusContext) {
-        grok_build::handle_event(&self.status, payload, ctx);
-        self.observe(payload, AgentToolType::GrokBuild, ctx);
+        self.handle_terminal_event(
+            payload,
+            ctx,
+            AgentToolType::GrokBuild,
+            grok_build::handle_event,
+        );
     }
 }
 

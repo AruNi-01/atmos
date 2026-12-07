@@ -1,7 +1,7 @@
 //! A tmux control client sees output for every window in its session. Keep one
 //! read-only observer per session so pane metadata stays live across UI disconnects.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -62,6 +62,23 @@ impl MouseModeWatchRegistry {
         }
     }
 
+    pub fn observed_masters(&self, workspace: &str) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, watch)| {
+                watch
+                    .panes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .any(|pane| pane.title.workspace() == workspace)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Resolve a physical window once and serialize retirement with registrations.
     /// A tmux index or an Atmos window name can be reused immediately after kill.
     pub(super) fn kill_window(
@@ -101,9 +118,11 @@ impl MouseModeWatchRegistry {
         {
             // A moved or linked window is still alive. A replacement with the
             // same logical key owns its own hooks and side chats.
-            if inventory().any(|(owner, live_id, live_name)| {
-                live_id == id || (owner == session && live_name == name)
-            }) {
+            if inventory().any(|(_, live_id, _)| live_id == id) {
+                return Ok(false);
+            }
+            if inventory().any(|(owner, _, live_name)| owner == session && live_name == name) {
+                self.titles.forget_physical_window(id);
                 return Ok(false);
             }
             (id, name)
@@ -124,6 +143,7 @@ impl MouseModeWatchRegistry {
                 sessions.remove(session);
             }
         }
+        self.titles.forget_physical_window(window_id);
         // tmux permits duplicate names. When the old window was still live,
         // another physical window may already own the same logical pane key.
         if !inventory()
@@ -140,7 +160,7 @@ impl MouseModeWatchRegistry {
         session: &str,
         index: u32,
         pane_id: String,
-        identity: TitleIdentity,
+        mut identity: TitleIdentity,
     ) -> io::Result<()> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // Read before mutating registrations. display-message can succeed with
@@ -166,13 +186,14 @@ impl MouseModeWatchRegistry {
         let panes = existing.map(|w| w.panes.clone()).unwrap_or_default();
         {
             let mut locked = panes.lock().unwrap_or_else(|e| e.into_inner());
-            locked.retain(|id, pane| {
-                if id != &pane_id && pane.window_index == index {
-                    pane.title.retire();
-                    return false;
-                }
-                true
-            });
+            if locked
+                .iter()
+                .any(|(id, pane)| id != &pane_id && pane.window_index == index)
+            {
+                // The previous window may have moved and another window reused its old index.
+                retire_absent_panes(&tmux, session, &mut locked);
+            }
+            identity.tmux_window_id = Some(window_id.to_owned());
             if let Some(pane) = locked.get_mut(&pane_id) {
                 pane.title.rebind(identity);
                 pane.window_index = index;
@@ -301,20 +322,29 @@ fn start_watch(tmux: Arc<TmuxEngine>, session: &str, panes: Panes) -> io::Result
 fn retire_absent_panes(tmux: &TmuxEngine, session: &str, panes: &mut HashMap<String, PaneWatch>) {
     // Listing the server distinguishes a successfully observed missing session
     // from a transient inventory error that must leave known panes intact.
-    let Ok(inventory) =
-        tmux.run_tmux_pub(&["list-panes", "-a", "-F", "#{session_name}\t#{pane_id}"])
-    else {
+    let Ok(inventory) = tmux.run_tmux_pub(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{pane_id}\t#{window_index}\t#{window_name}",
+    ]) else {
         return;
     };
-    let current: HashSet<_> = inventory
+    let current: HashMap<_, _> = inventory
         .lines()
         .filter_map(|line| {
-            let (owner, id) = line.split_once('\t')?;
-            (owner == session).then_some(id)
+            let mut fields = line.splitn(4, '\t');
+            let owner = fields.next()?;
+            let id = fields.next()?;
+            let index = fields.next()?.parse::<u32>().ok()?;
+            let name = fields.next()?;
+            (owner == session).then_some((id, (index, name)))
         })
         .collect();
     panes.retain(|id, pane| {
-        if current.contains(id.as_str()) {
+        if let Some(&(index, name)) = current.get(id.as_str()) {
+            pane.title.relocate(name, index);
+            pane.window_index = index;
             return true;
         }
         pane.title.retire();
@@ -348,6 +378,11 @@ fn read_output(
                 if let Some(window_id) = notification
                     .strip_prefix("%unlinked-window-close ")
                     .or_else(|| notification.strip_prefix("%window-close "))
+                    .or_else(|| {
+                        notification
+                            .strip_prefix("%window-renamed ")
+                            .and_then(|s| s.split_once(' ').map(|(id, _)| id))
+                    })
                 {
                     let mut panes = panes.lock().unwrap_or_else(|e| e.into_inner());
                     if panes.values().any(|pane| pane.window_id == window_id) {
@@ -463,6 +498,229 @@ mod tests {
         assert!(ids.lines().any(|id| id == replacement));
     }
 
+    #[tokio::test]
+    async fn duplicate_native_windows_keep_their_own_reports_and_reconnect_by_id() {
+        use crate::service::agent_hooks::AgentHooksService;
+        use crate::service::agent_status::{AgentStatusContext, AgentStatusService, AgentSurface};
+        use crate::service::terminal::{AttachSessionParams, TerminalKind, TerminalService};
+        if !TmuxEngine::check_installed() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("atms")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let engine = Arc::new(TmuxEngine::with_socket_dir(dir.path().to_owned()));
+        let _server = ServerGuard(engine.clone());
+        let legacy = engine.get_session_name("ws");
+        let canonical = engine.get_session_name_from_names("Project", "Main");
+        let reporter = r#"BEGIN { system("stty -echo") } { printf "\033]2;%s\007\033]7501;state=%s:app=%s\007", $1, $2, $3; fflush() }"#;
+        for master in [&legacy, &canonical] {
+            engine
+                .run_tmux_pub(&[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    master,
+                    "-n",
+                    "keep",
+                    "sleep",
+                    "60",
+                ])
+                .unwrap();
+        }
+        let window = |master: &str, index: u32| {
+            engine
+                .run_tmux_pub(&[
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{window_id}",
+                    "-t",
+                    &format!("{master}:{index}"),
+                    "-n",
+                    "review",
+                    "awk",
+                    reporter,
+                ])
+                .unwrap()
+        };
+        let a = window(&legacy, 2);
+        let b = window(&canonical, 2);
+        let mut service = TerminalService::with_tmux_engine(engine.clone());
+        service.titles = TitleHub::start(dir.path().join("titles.json"));
+        service.mouse_mode_watches = Arc::new(MouseModeWatchRegistry::new(service.titles.clone()));
+        let service = Arc::new(service);
+        let status = Arc::new(AgentStatusService::new());
+        status.observe_terminal_programs(service.clone());
+        let hooks = AgentHooksService::new(status.clone()).with_terminal(&service);
+        // One authorized legacy-style attachment establishes the named master for this DB-less fixture.
+        let (_b, _) = service
+            .attach_to_tmux_window(
+                "client-b".into(),
+                "ws".into(),
+                canonical.clone(),
+                2,
+                None,
+                80,
+                24,
+                true,
+                None,
+                None,
+                None,
+                None,
+                TerminalKind::Standard,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let attach = |session: &str, ws: &str, id: &str| {
+            service.attach_session(AttachSessionParams {
+                session_id: session.into(),
+                workspace_id: ws.into(),
+                tmux_window_index: Some(2),
+                tmux_window_name: Some("review".into()),
+                tmux_window_id: Some(id.into()),
+                cols: Some(80),
+                rows: Some(24),
+                project_name: Some("Project".into()),
+                workspace_name: Some("Main".into()),
+                cwd: None,
+            })
+        };
+        let (_a, _) = attach("client-a", "ws", &a).await.unwrap();
+        assert!(attach("foreign", "another-workspace", &a).await.is_err());
+        let topic = |id: &str, command: &str| {
+            engine
+                .run_tmux_pub(&["send-keys", "-t", id, command, "Enter"])
+                .unwrap();
+        };
+        topic(&a, "Alpha working pi");
+        topic(&b, "Beta blocked codex");
+        async fn restored(service: &TerminalService, client: &str, id: &str, state: ProgramState) {
+            let start = Instant::now();
+            loop {
+                let (report, revision, reported_id) =
+                    service.program_status_for_session(client).await;
+                if report.is_some_and(|s| s.state == state) {
+                    assert_eq!(reported_id.as_deref(), Some(id));
+                    assert!(revision.is_some());
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "missing {state:?} on {client}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        restored(&service, "client-a", &a, ProgramState::Working).await;
+        restored(&service, "client-b", &b, ProgramState::Blocked).await;
+        assert_eq!(
+            service
+                .terminal_title_snapshot("ws", "review", Some(2), Some(&a))
+                .0
+                .unwrap()
+                .osc_title
+                .as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(
+            service
+                .terminal_title_snapshot("ws", "review", Some(2), Some(&b))
+                .0
+                .unwrap()
+                .osc_title
+                .as_deref(),
+            Some("Beta")
+        );
+        let ctx = AgentStatusContext {
+            pane_id: Some("ws:review".into()),
+            surface: AgentSurface::Terminal,
+            ..Default::default()
+        };
+        hooks.handle_claude_code_event(
+            &serde_json::json!({"hook_event_name":"UserPromptSubmit"}),
+            &ctx,
+        );
+        assert!(status.get_all_sessions().is_empty());
+        engine
+            .run_tmux_pub(&[
+                "move-window",
+                "-s",
+                &format!("={legacy}:2"),
+                "-t",
+                &format!("{legacy}:7"),
+            ])
+            .unwrap();
+        let c = window(&legacy, 2);
+        let (_c, _) = attach("client-c", "ws", &c).await.unwrap();
+        let (_a2, _) = attach("another-a", "ws", &a).await.unwrap();
+        restored(&service, "client-a", &a, ProgramState::Working).await;
+        restored(&service, "another-a", &a, ProgramState::Working).await;
+        assert_eq!(service.program_status_for_session("client-c").await.0, None);
+        assert_eq!(
+            service
+                .terminal_title_snapshot("ws", "review", Some(7), Some(&a))
+                .0
+                .unwrap()
+                .tmux_window_index,
+            Some(7)
+        );
+        let master_windows = engine.list_windows(&legacy).unwrap();
+        let moved_clients: Vec<_> = service
+            .list_session_details()
+            .await
+            .into_iter()
+            .filter(|s| s.tmux_window_id.as_ref() == Some(&a))
+            .collect();
+        assert_eq!(moved_clients.len(), 2);
+        for mut client in moved_clients {
+            assert!(client.refresh_tmux_position(&master_windows));
+            assert_eq!(client.tmux_window_index, Some(7));
+        }
+        service.close_session("client-b").await.unwrap();
+        topic(&b, "Beta done codex");
+        let (_b2, _) = attach("resumed-b", "ws", &b).await.unwrap();
+        restored(&service, "resumed-b", &b, ProgramState::Done).await;
+        service.destroy_session("client-c").await.unwrap();
+        service.destroy_session("client-a").await.unwrap();
+        tokio::task::yield_now().await;
+        let surviving = status.get_all_sessions();
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].provider_id.as_deref(), Some("codex"));
+        assert!(status.get_all_attention().is_empty());
+        assert!(service
+            .terminal_title_snapshot("ws", "review", Some(2), Some(&a))
+            .0
+            .is_none());
+        assert_eq!(
+            service
+                .terminal_title_snapshot("ws", "review", Some(2), Some(&b))
+                .0
+                .unwrap()
+                .session_title
+                .as_deref(),
+            Some("Beta")
+        );
+        // On a restarted host the title is disk-only; a verified kill must retire it without any observer.
+        let cold = TitleHub::start(dir.path().join("titles.json"));
+        assert!(cold
+            .snapshot_for_target("ws", "review", Some(2), None, Some(&b))
+            .0
+            .is_some());
+        MouseModeWatchRegistry::new(cold.clone())
+            .kill_window(&engine, &canonical, WindowTarget::Name("review"), |_| {})
+            .unwrap();
+        assert!(cold
+            .list()
+            .iter()
+            .all(|row| row.tmux_window_id.as_deref() != Some(&b)));
+    }
+
     #[test]
     fn one_observer_tracks_hidden_panes_and_actual_close_on_an_isolated_socket() {
         if !TmuxEngine::check_installed() {
@@ -534,6 +792,7 @@ mod tests {
             workspace_id: "ws".into(),
             tmux_window_name: "hidden".into(),
             tmux_window_index: Some(index),
+            tmux_window_id: None,
             session_id: session.into(),
         };
         let (_, mut events) = hub.status_feed();

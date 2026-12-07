@@ -130,6 +130,8 @@ pub struct SessionDetail {
     pub terminal_name: Option<String>,
     pub tmux_session: Option<String>,
     pub tmux_window_index: Option<u32>,
+    #[serde(skip)]
+    pub tmux_window_id: Option<String>,
     pub cwd: Option<String>,
     pub terminal_kind: TerminalKind,
     pub side_chat_id: Option<String>,
@@ -137,6 +139,26 @@ pub struct SessionDetail {
     pub source_tmux_window_name: Option<String>,
     /// Seconds since the session was created
     pub uptime_secs: u64,
+}
+
+impl SessionDetail {
+    /// Session handles keep their original link. Project its current position
+    /// in the master, where the original index may now refer to a sibling.
+    pub fn refresh_tmux_position(&mut self, windows: &[core_engine::TmuxWindowInfo]) -> bool {
+        if let Some(id) = &self.tmux_window_id {
+            let Some(window) = windows.iter().find(|w| &w.id == id) else {
+                return false;
+            };
+            self.tmux_window_index = Some(window.index);
+            self.terminal_name = Some(window.name.clone());
+        } else if self.terminal_name.is_none() {
+            self.terminal_name = windows
+                .iter()
+                .find(|w| Some(w.index) == self.tmux_window_index)
+                .map(|w| w.name.clone());
+        }
+        true
+    }
 }
 
 impl SessionHandle {
@@ -150,6 +172,7 @@ impl SessionHandle {
             terminal_name: self.terminal_name.clone(),
             tmux_session: self.tmux_session.clone(),
             tmux_window_index: self.tmux_window_index,
+            tmux_window_id: self.tmux_window_id.clone(),
             cwd: self.cwd.clone(),
             terminal_kind: self.terminal_kind.clone(),
             side_chat_id: self.side_chat_id.clone(),
@@ -217,6 +240,8 @@ pub enum TerminalResponse {
         program_status: Option<super::TerminalProgramStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_window_id: Option<String>,
     },
     /// Terminal session attached (reconnected)
     TerminalAttached {
@@ -227,6 +252,8 @@ pub enum TerminalResponse {
         program_status: Option<super::TerminalProgramStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_window_id: Option<String>,
     },
     /// Terminal output data
     TerminalOutput { session_id: String, data: String },
@@ -280,6 +307,7 @@ pub struct AttachSessionParams {
     pub session_id: String,
     pub workspace_id: String,
     pub tmux_window_index: Option<u32>,
+    pub tmux_window_id: Option<String>,
     pub tmux_window_name: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,

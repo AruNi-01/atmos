@@ -88,24 +88,17 @@ pub fn preferred_existing_session_name(
 }
 
 pub(super) fn parse_tmux_window_list(output: &str) -> Vec<TmuxWindowInfo> {
-    if output.is_empty() {
-        return vec![];
-    }
-
     output
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() >= 4 {
-                Some(TmuxWindowInfo {
-                    index: parts[0].parse().unwrap_or(0),
-                    name: parts[1].to_string(),
-                    active: parts[2] == "1",
-                    panes: parts[3].parse().unwrap_or(1),
-                })
-            } else {
-                None
-            }
+            let mut fields = line.splitn(5, '\t');
+            Some(TmuxWindowInfo {
+                id: fields.next()?.to_owned(),
+                index: fields.next()?.parse().ok()?,
+                active: fields.next()? == "1",
+                panes: fields.next()?.parse().ok()?,
+                name: fields.next()?.to_owned(),
+            })
         })
         .collect()
 }
@@ -515,9 +508,9 @@ impl TmuxEngine {
         let output = self.run_tmux(&[
             "list-windows",
             "-t",
-            session_name,
+            &format!("={session_name}:"),
             "-F",
-            "#{window_index}|#{window_name}|#{window_active}|#{window_panes}",
+            "#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_name}",
         ])?;
 
         Ok(parse_tmux_window_list(&output))
@@ -704,7 +697,11 @@ mod tests {
     #[test]
     fn parse_tmux_window_list_skips_empty_and_keeps_rows() {
         assert!(parse_tmux_window_list("").is_empty());
-        assert_eq!(parse_tmux_window_list("1|1|1|1")[0].name, "1");
+        let window = &parse_tmux_window_list("@9\t1\t1\t1\ttopic|name")[0];
+        assert_eq!(
+            (&*window.id, window.index, &*window.name),
+            ("@9", 1, "topic|name")
+        );
     }
 
     #[test]

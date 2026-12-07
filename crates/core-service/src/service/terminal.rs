@@ -238,21 +238,30 @@ impl TerminalService {
     pub async fn program_status_for_session(
         &self,
         session_id: &str,
-    ) -> (Option<TerminalProgramStatus>, Option<u64>) {
+    ) -> (Option<TerminalProgramStatus>, Option<u64>, Option<String>) {
         let sessions = self.sessions.lock().await;
         let Some(handle) = sessions.get(session_id) else {
-            return (None, None);
+            return (None, None, None);
         };
         let Some(window) = handle.terminal_name.as_deref() else {
-            return (None, None);
+            return (None, None, None);
         };
         let (row, revision) = self.titles.snapshot_for_target(
             &handle.workspace_id,
             window,
             handle.tmux_window_index,
             handle.tmux_pane_id.as_deref(),
+            handle.tmux_window_id.as_deref(),
         );
-        (row.and_then(|row| row.program_status), Some(revision))
+        (
+            row.and_then(|row| row.program_status),
+            Some(revision),
+            handle.tmux_window_id.clone(),
+        )
+    }
+
+    pub(crate) fn ambiguous_hook_pane(&self, pane: &str) -> bool {
+        self.titles.is_ambiguous(pane)
     }
 
     pub fn list_terminal_titles(&self) -> Vec<TerminalTitleUpdate> {
@@ -269,7 +278,11 @@ impl TerminalService {
         for title in self.titles.list() {
             let workspace_id = title.workspace_id.trim();
             let window_name = title.tmux_window_name.trim();
-            if title.program_status.is_some() {
+            if title.program_status.is_some()
+                || self
+                    .titles
+                    .is_ambiguous(&format!("{workspace_id}:{window_name}"))
+            {
                 continue;
             }
             let Some(dynamic) = title.dynamic_title.as_deref() else {
@@ -360,8 +373,10 @@ impl TerminalService {
         workspace: &str,
         window: &str,
         window_index: Option<u32>,
+        window_id: Option<&str>,
     ) -> (Option<TerminalTitleUpdate>, u64) {
-        self.titles.snapshot(workspace, window, window_index)
+        self.titles
+            .snapshot_for_target(workspace, window, window_index, None, window_id)
     }
 
     fn observe_terminal_output(
@@ -513,6 +528,49 @@ impl TerminalService {
         TmuxEngine::get_version().map_err(|e| ServiceError::Processing(e.to_string()))
     }
 
+    async fn database_master(&self, workspace: &str) -> Option<String> {
+        let db = self.db.as_ref()?;
+        let host = workspace
+            .split_once("::space::")
+            .map_or(workspace, |(host, _)| host);
+        let projects = ProjectRepo::new(db);
+        let (project, name) =
+            if let Some(workspace) = WorkspaceRepo::new(db).find_by_guid(host).await.ok()? {
+                (
+                    projects
+                        .find_by_guid(&workspace.project_guid)
+                        .await
+                        .ok()??,
+                    workspace.name,
+                )
+            } else {
+                (projects.find_by_guid(host).await.ok()??, "Main".to_owned())
+            };
+        Some(
+            self.tmux_engine
+                .get_session_name_from_names(&project.name, &name),
+        )
+    }
+
+    /// Known master links for this workspace, including the older workspace-ID
+    /// name and masters still serving a detached or active client.
+    pub async fn workspace_tmux_masters(&self, workspace: &str) -> Vec<String> {
+        let mut masters = vec![self.tmux_engine.get_session_name(workspace)];
+        masters.extend(self.database_master(workspace).await);
+        masters.extend(self.mouse_mode_watches.observed_masters(workspace));
+        masters.extend(
+            self.sessions
+                .lock()
+                .await
+                .values()
+                .filter(|h| h.workspace_id == workspace)
+                .filter_map(|h| h.tmux_session.clone()),
+        );
+        masters.sort();
+        masters.dedup();
+        masters
+    }
+
     /// Resolve the stable master tmux session for a workspace.
     ///
     /// Prefer the canonical `{project.name}_{workspace.name}` form from the DB
@@ -527,18 +585,8 @@ impl TerminalService {
     ) -> String {
         let mut candidates = Vec::new();
 
-        if let Some(db) = self.db.as_ref() {
-            let workspace_repo = WorkspaceRepo::new(db);
-            if let Ok(Some(workspace)) = workspace_repo.find_by_guid(workspace_id).await {
-                let project_repo = ProjectRepo::new(db);
-                if let Ok(Some(project)) = project_repo.find_by_guid(&workspace.project_guid).await
-                {
-                    candidates.push(
-                        self.tmux_engine
-                            .get_session_name_from_names(&project.name, &workspace.name),
-                    );
-                }
-            }
+        if let Some(master) = self.database_master(workspace_id).await {
+            candidates.push(master);
         }
 
         if let (Some(project), Some(workspace)) = (project_name, workspace_name) {
@@ -658,6 +706,8 @@ impl TerminalService {
                     .attach_session_internal(
                         session_id.clone(),
                         workspace_id.clone(),
+                        tmux_session_name.clone(),
+                        None,
                         None,
                         window_name.clone(),
                         Some(cols),
@@ -765,6 +815,8 @@ impl TerminalService {
                     .attach_session_internal(
                         session_id.clone(),
                         workspace_id.clone(),
+                        tmux_session.clone(),
+                        None,
                         None,
                         Some(name.clone()),
                         Some(cols),
@@ -894,7 +946,7 @@ impl TerminalService {
                 workspace_id,
                 tmux_session.clone(),
                 window_index,
-                shell,
+                None,
                 cols,
                 rows,
                 false,
@@ -910,13 +962,8 @@ impl TerminalService {
             .await;
         let snapshot = match result.as_ref() {
             Ok((_, control_client_name)) => {
-                self.capture_snapshot_after_attach(
-                    &session_id,
-                    &tmux_session,
-                    window_index,
-                    control_client_name,
-                )
-                .await
+                self.capture_snapshot_after_attach(&session_id, control_client_name)
+                    .await
             }
             Err(_) => None,
         };
@@ -983,6 +1030,7 @@ impl TerminalService {
                 workspace_id: workspace_id.clone(),
                 tmux_window_name: terminal_name.clone().unwrap_or_default(),
                 tmux_window_index: None,
+                tmux_window_id: None,
                 session_id: session_id.clone(),
             },
             None,
@@ -1067,20 +1115,29 @@ impl TerminalService {
             workspace_id,
             tmux_window_index,
             tmux_window_name,
+            tmux_window_id,
             cols,
             rows,
             project_name,
             workspace_name,
             cwd,
         } = params;
-        // Compute tmux session name so we can acquire lock
-        let tmux_session_name = self
-            .resolve_tmux_session_name(
-                &workspace_id,
-                project_name.as_deref(),
-                workspace_name.as_deref(),
-            )
-            .await;
+        let (tmux_session_name, tmux_window_index, tmux_window_name) =
+            if let Some(id) = tmux_window_id.as_deref() {
+                let (master, window) = self.resolve_workspace_window(&workspace_id, id).await?;
+                (master, Some(window.index), Some(window.name))
+            } else {
+                (
+                    self.resolve_tmux_session_name(
+                        &workspace_id,
+                        project_name.as_deref(),
+                        workspace_name.as_deref(),
+                    )
+                    .await,
+                    tmux_window_index,
+                    tmux_window_name,
+                )
+            };
 
         // Acquire workspace lock to prevent race conditions during attachment
         let creation_lock = self.get_creation_lock(&tmux_session_name).await;
@@ -1090,6 +1147,8 @@ impl TerminalService {
             .attach_session_internal(
                 session_id,
                 workspace_id,
+                tmux_session_name.clone(),
+                tmux_window_id,
                 tmux_window_index,
                 tmux_window_name,
                 cols,
@@ -1106,12 +1165,32 @@ impl TerminalService {
         result
     }
 
+    /// A window ID is server-wide. Only accept links in this workspace's master sessions.
+    async fn resolve_workspace_window(
+        &self,
+        workspace: &str,
+        window_id: &str,
+    ) -> Result<(String, core_engine::tmux::TmuxWindowInfo)> {
+        for master in self.workspace_tmux_masters(workspace).await {
+            if let Ok(windows) = self.tmux_engine.list_windows(&master) {
+                if let Some(window) = windows.into_iter().find(|w| w.id == window_id) {
+                    return Ok((master, window));
+                }
+            }
+        }
+        Err(ServiceError::NotFound(format!(
+            "tmux window {window_id} is absent from this workspace"
+        )))
+    }
+
     /// Internal version of attach_session that doesn't acquire the workspace lock
     #[allow(clippy::too_many_arguments)]
     async fn attach_session_internal(
         &self,
         session_id: String,
         workspace_id: String,
+        tmux_session: String,
+        expected_window_id: Option<String>,
         tmux_window_index: Option<u32>,
         tmux_window_name: Option<String>,
         cols: Option<u16>,
@@ -1123,14 +1202,6 @@ impl TerminalService {
         let cols = cols.unwrap_or(self.default_cols);
         let rows = rows.unwrap_or(self.default_rows);
 
-        // Resolve the stable master session (DB canonical name first) before attaching.
-        let tmux_session = self
-            .resolve_tmux_session_name(
-                &workspace_id,
-                project_name.as_deref(),
-                workspace_name.as_deref(),
-            )
-            .await;
         self.tmux_engine.ensure_standard_config();
 
         // Save window name for metadata before it gets consumed
@@ -1183,7 +1254,7 @@ impl TerminalService {
                 workspace_id,
                 tmux_session.clone(),
                 final_window_index,
-                None, // Don't override shell for existing window
+                expected_window_id,
                 cols,
                 rows,
                 true,
@@ -1198,12 +1269,7 @@ impl TerminalService {
             )
             .await?;
         let snapshot = self
-            .capture_snapshot_after_attach(
-                &session_id,
-                &tmux_session,
-                final_window_index,
-                &control_client_name,
-            )
+            .capture_snapshot_after_attach(&session_id, &control_client_name)
             .await;
 
         Ok((rx, snapshot))
@@ -1217,7 +1283,7 @@ impl TerminalService {
         workspace_id: String,
         tmux_session: String,
         window_index: u32,
-        _shell: Option<String>,
+        expected_window_id: Option<String>,
         cols: u16,
         rows: u16,
         _is_attach: bool,
@@ -1263,20 +1329,36 @@ impl TerminalService {
             session_id_prefix.replace('-', "_"),
         );
 
-        let pane_id = self
-            .tmux_engine
-            .get_pane_id(&tmux_session, window_index)
-            .map_err(|e| ServiceError::Processing(format!("Failed to get tmux pane id: {}", e)))?;
-        let terminal_name = terminal_name.or_else(|| {
-            self.tmux_engine
-                .run_tmux_pub(&["display-message", "-p", "-t", &pane_id, "#{window_name}"])
-                .ok()
-                .filter(|name| !name.is_empty())
-        });
+        let metadata = self.tmux_engine.run_tmux_pub(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={tmux_session}:{window_index}.0"),
+            "#{pane_id}\t#{window_id}\t#{window_name}",
+        ])?;
+        let mut fields = metadata.splitn(3, '\t');
+        let pane_id = fields.next().unwrap_or_default().to_owned();
+        let window_id = fields.next().unwrap_or_default().to_owned();
+        if pane_id.is_empty()
+            || window_id.is_empty()
+            || expected_window_id
+                .as_ref()
+                .is_some_and(|id| *id != window_id)
+        {
+            return Err(ServiceError::NotFound(
+                "tmux window is no longer at this index".into(),
+            ));
+        }
+        let terminal_name = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(terminal_name);
         let identity = TitleIdentity {
             workspace_id: workspace_id.clone(),
             tmux_window_name: terminal_name.clone().unwrap_or_default(),
             tmux_window_index: Some(window_index),
+            tmux_window_id: Some(window_id.clone()),
             session_id: session_id.clone(),
         };
         let watches = self.mouse_mode_watches.clone();
@@ -1330,7 +1412,7 @@ impl TerminalService {
             "#{pane_id}\t#{window_id}",
         ]);
         let window_id = match linked.as_deref().ok().and_then(|ids| ids.split_once('\t')) {
-            Some((pane, window)) if pane == pane_id && !window.is_empty() => window.to_owned(),
+            Some((pane, window)) if pane == pane_id && window == window_id => window.to_owned(),
             _ => {
                 let _ = self.tmux_engine.kill_session(&client_session_name);
                 return Err(ServiceError::NotFound(format!(
@@ -1401,13 +1483,7 @@ impl TerminalService {
             Ok(Ok(control_client_name)) => {
                 // Inject synthetic OSC 9998 (reattach title only — not shell 9999).
                 // Query tmux for the current pane state (command + cwd).
-                self.inject_initial_title(
-                    &tmux_session,
-                    window_index,
-                    &pane_id,
-                    &title_tx,
-                    &identity,
-                );
+                self.inject_initial_title(&client_session_name, 0, &pane_id, &title_tx, &identity);
 
                 // Store session handle with metadata
                 let handle = SessionHandle {
@@ -1516,10 +1592,18 @@ impl TerminalService {
     async fn capture_snapshot_after_attach(
         &self,
         session_id: &str,
-        tmux_session: &str,
-        window_index: u32,
         control_client_name: &str,
     ) -> Option<TmuxPaneSnapshot> {
+        let client_session = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)?
+            .client_session
+            .clone()?;
+        // A client only links its own physical window at index zero, even after the master slot is recycled.
+        let tmux_session = client_session.as_str();
+        let window_index = 0;
         if self
             .tmux_engine
             .is_pane_alternate_screen(tmux_session, window_index)

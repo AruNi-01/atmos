@@ -23,6 +23,8 @@ export type TerminalTitleUpdatedNotification = {
   workspace_id: string;
   tmux_window_name: string;
   tmux_window_index?: number | null;
+  /** Physical tmux window on this host, stable across reindex and client reconnect. */
+  tmux_window_id?: string | null;
   session_id: string;
   osc_title?: string | null;
   dynamic_title?: string | null;

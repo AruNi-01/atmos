@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use core_engine::TmuxEngine;
+use core_engine::TmuxWindowInfo;
 use core_service::{
     CaptureSideContextParams, CreateSessionParams, TerminalKind, TerminalSideChatRecord,
     TerminalSideChatStatus, UpsertTerminalSideChatParams,
@@ -151,67 +151,60 @@ impl WsMessageService {
             .await?;
 
         let tmux_engine = self.terminal_service.tmux_engine();
-        let mut tmux_session_names = Vec::new();
+        let mut tmux_session_names = self
+            .terminal_service
+            .workspace_tmux_masters(&workspace_id)
+            .await;
         if let (Some(project), Some(workspace)) = (project_name.as_ref(), workspace_name.as_ref()) {
-            tmux_session_names.push(tmux_engine.get_session_name_from_names(project, workspace));
+            let hinted = tmux_engine.get_session_name_from_names(project, workspace);
+            if !tmux_session_names.contains(&hinted) {
+                tmux_session_names.push(hinted);
+            }
         }
-        tmux_session_names.push(tmux_engine.get_session_name(&workspace_id));
-        tmux_session_names.sort();
-        tmux_session_names.dedup();
-
-        let mut windows_by_session: HashMap<String, HashMap<u32, String>> = HashMap::new();
-        for session_name in &tmux_session_names {
-            let windows = match tmux_engine.list_windows(session_name) {
-                Ok(windows) => windows,
-                Err(error) => {
-                    tracing::debug!(
-                        "terminal_workspace_candidates: tmux session {} unavailable: {}",
-                        session_name,
-                        error
-                    );
-                    continue;
-                }
-            };
-
-            windows_by_session.insert(
-                session_name.clone(),
-                windows
-                    .into_iter()
-                    .map(|window| (window.index, window.name))
-                    .collect(),
-            );
-        }
-
-        let active_sessions = self.terminal_service.list_session_details().await;
-        let mut candidates = Vec::new();
-        let mut seen_windows: HashSet<(String, u32)> = HashSet::new();
-        let mut seen_session_ids: HashSet<String> = HashSet::new();
-
-        for session in active_sessions
+        let active_sessions: Vec<_> = self
+            .terminal_service
+            .list_session_details()
+            .await
             .into_iter()
             .filter(|session| session.workspace_id == workspace_id)
-        {
-            let resolved_window_name = session.terminal_name.clone().or_else(|| {
-                let session_name = session.tmux_session.as_ref()?;
-                let window_index = session.tmux_window_index?;
-                resolve_tmux_window_name(
-                    &tmux_engine,
-                    &mut windows_by_session,
-                    session_name,
-                    window_index,
-                )
-            });
-
+            .collect();
+        let mut windows_by_session = HashMap::new();
+        for session_name in &tmux_session_names {
+            match tmux_engine.list_windows(session_name) {
+                Ok(mut windows) => {
+                    windows.sort_by_key(|window| window.index);
+                    windows_by_session.insert(session_name.clone(), windows);
+                }
+                Err(error) => {
+                    tracing::debug!(%session_name, %error, "tmux candidate inventory unavailable")
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut seen_window_ids = HashSet::new();
+        let mut seen_windows: HashSet<(String, u32)> = HashSet::new();
+        for mut session in active_sessions {
+            if let Some(windows) = session
+                .tmux_session
+                .as_ref()
+                .and_then(|name| windows_by_session.get(name))
+            {
+                if !session.refresh_tmux_position(windows) {
+                    continue;
+                }
+            }
+            if let Some(id) = &session.tmux_window_id {
+                seen_window_ids.insert(id.clone());
+            }
+            let resolved_window_name = session.terminal_name.clone();
             if let (Some(session_name), Some(window_index)) =
                 (session.tmux_session.clone(), session.tmux_window_index)
             {
                 seen_windows.insert((session_name, window_index));
             }
-            seen_session_ids.insert(session.session_id.clone());
 
             let label = resolved_window_name
                 .clone()
-                .or_else(|| session.terminal_name.clone())
                 .or_else(|| session.cwd.clone())
                 .unwrap_or_else(|| "Active terminal".to_string());
             let (stored_title, revision) =
@@ -222,6 +215,7 @@ impl WsMessageService {
                             &workspace_id,
                             name,
                             session.tmux_window_index,
+                            session.tmux_window_id.as_deref(),
                         );
                         (title, Some(revision))
                     });
@@ -234,6 +228,7 @@ impl WsMessageService {
                 tmux_session: session.tmux_session,
                 tmux_window_name: resolved_window_name,
                 tmux_window_index: session.tmux_window_index,
+                tmux_window_id: session.tmux_window_id,
                 session_type: Some(format!("{:?}", session.session_type).to_lowercase()),
                 project_name: session.project_name.or_else(|| project_name.clone()),
                 workspace_name: session.workspace_name.or_else(|| workspace_name.clone()),
@@ -265,18 +260,19 @@ impl WsMessageService {
                 continue;
             };
 
-            let mut sorted_windows: Vec<_> = windows.iter().collect();
-            sorted_windows.sort_by_key(|(index, _)| **index);
-
-            for (window_index, window_name) in sorted_windows {
-                if seen_windows.contains(&(session_name.clone(), *window_index)) {
+            for TmuxWindowInfo {
+                id,
+                index: window_index,
+                name: window_name,
+                ..
+            } in windows
+            {
+                if seen_windows.contains(&(session_name.clone(), *window_index))
+                    || !seen_window_ids.insert(id.clone())
+                {
                     continue;
                 }
-
-                let session_id = format!("{}:tmux:{}", workspace_id, window_index);
-                if !seen_session_ids.insert(session_id.clone()) {
-                    continue;
-                }
+                let session_id = format!("{workspace_id}:tmux:{id}");
                 let metadata = tmux_engine
                     .get_window_atmos_metadata(&session_name, *window_index)
                     .unwrap_or_default();
@@ -285,6 +281,7 @@ impl WsMessageService {
                     &workspace_id,
                     window_name,
                     Some(*window_index),
+                    Some(id),
                 );
                 candidates.push(TerminalWorkspaceCandidate {
                     id: format!("tmux:{}:{}", session_name, window_index),
@@ -294,6 +291,7 @@ impl WsMessageService {
                     tmux_session: Some(session_name.clone()),
                     tmux_window_name: Some(window_name.to_string()),
                     tmux_window_index: Some(*window_index),
+                    tmux_window_id: Some(id.clone()),
                     session_type: Some("tmux".to_string()),
                     project_name: project_name.clone(),
                     workspace_name: workspace_name.clone(),
@@ -495,28 +493,4 @@ fn side_chat_record_to_dto(record: TerminalSideChatRecord) -> TerminalSideChatRe
         created_at: Some(record.created_at.and_utc().to_rfc3339()),
         updated_at: Some(record.updated_at.and_utc().to_rfc3339()),
     }
-}
-
-fn resolve_tmux_window_name(
-    tmux_engine: &TmuxEngine,
-    windows_by_session: &mut HashMap<String, HashMap<u32, String>>,
-    session_name: &str,
-    window_index: u32,
-) -> Option<String> {
-    if !windows_by_session.contains_key(session_name) {
-        let windows = tmux_engine
-            .list_windows(session_name)
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .map(|window| (window.index, window.name))
-                    .collect()
-            })
-            .unwrap_or_default();
-        windows_by_session.insert(session_name.to_string(), windows);
-    }
-
-    windows_by_session
-        .get(session_name)
-        .and_then(|windows| windows.get(&window_index).cloned())
 }

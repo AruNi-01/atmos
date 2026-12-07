@@ -27,21 +27,7 @@ pub struct RelayTerminalSession {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::enum_variant_names)]
 enum RelayTerminalClientMessage {
-    TerminalOpen {
-        session_id: String,
-        workspace_id: String,
-        attach: Option<bool>,
-        tmux_window_name: Option<String>,
-        tmux_window_index: Option<u32>,
-        cwd: Option<String>,
-        project_name: Option<String>,
-        workspace_name: Option<String>,
-        terminal_name: Option<String>,
-        cols: Option<u16>,
-        rows: Option<u16>,
-        mode: Option<String>,
-        shell: Option<String>,
-    },
+    TerminalOpen(Box<TerminalOpenConfig>),
     TerminalInput {
         session_id: String,
         data: String,
@@ -101,44 +87,8 @@ pub async fn handle_terminal_frame(
     };
 
     match parsed {
-        RelayTerminalClientMessage::TerminalOpen {
-            session_id,
-            workspace_id,
-            attach,
-            tmux_window_name,
-            tmux_window_index,
-            cwd,
-            project_name,
-            workspace_name,
-            terminal_name,
-            cols,
-            rows,
-            mode,
-            shell,
-        } => {
-            open_terminal(
-                state,
-                sessions,
-                sid,
-                relay_out,
-                frame_e2ee,
-                TerminalOpenConfig {
-                    session_id,
-                    workspace_id,
-                    attach: attach.unwrap_or(false),
-                    tmux_window_name,
-                    tmux_window_index,
-                    cwd,
-                    project_name,
-                    workspace_name,
-                    terminal_name,
-                    cols,
-                    rows,
-                    mode,
-                    shell,
-                },
-            )
-            .await;
+        RelayTerminalClientMessage::TerminalOpen(config) => {
+            open_terminal(state, sessions, sid, relay_out, frame_e2ee, *config).await;
         }
         RelayTerminalClientMessage::TerminalInput { session_id, data } => {
             if let Err(error) = state.terminal_service.send_input(&session_id, &data).await {
@@ -248,12 +198,14 @@ pub async fn handle_terminal_client_close(
     }
 }
 
+#[derive(Debug, Deserialize)]
 struct TerminalOpenConfig {
     session_id: String,
     workspace_id: String,
-    attach: bool,
+    attach: Option<bool>,
     tmux_window_name: Option<String>,
     tmux_window_index: Option<u32>,
+    tmux_window_id: Option<String>,
     cwd: Option<String>,
     project_name: Option<String>,
     workspace_name: Option<String>,
@@ -280,6 +232,7 @@ async fn open_terminal(
         attach,
         tmux_window_name,
         tmux_window_index,
+        tmux_window_id,
         cwd,
         project_name,
         workspace_name,
@@ -318,12 +271,15 @@ async fn open_terminal(
             })
             .await
             .map(|rx| (rx, None, false))
-    } else if attach && (tmux_window_index.is_some() || tmux_window_name.is_some()) {
+    } else if (attach.unwrap_or(false) || tmux_window_id.is_some())
+        && (tmux_window_index.is_some() || tmux_window_name.is_some() || tmux_window_id.is_some())
+    {
         terminal_service
             .attach_session(AttachSessionParams {
                 session_id: session_id.clone(),
                 workspace_id: workspace_id.clone(),
                 tmux_window_index,
+                tmux_window_id,
                 tmux_window_name,
                 cols,
                 rows,
@@ -373,13 +329,14 @@ async fn open_terminal(
         }
     };
 
-    let (program_status, revision) = terminal_service
+    let (program_status, revision, tmux_window_id) = terminal_service
         .program_status_for_session(&session_id)
         .await;
     let opened = if attached {
         TerminalResponse::TerminalAttached {
             program_status,
             revision,
+            tmux_window_id,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot,
@@ -388,6 +345,7 @@ async fn open_terminal(
         TerminalResponse::TerminalCreated {
             program_status,
             revision,
+            tmux_window_id,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot,
@@ -565,5 +523,28 @@ mod tests {
         assert_eq!(envelope["to"], "client:client-sid");
         assert_eq!(body["type"], "terminal_closed");
         assert_eq!(body["session_id"], "session-1");
+    }
+}
+
+#[cfg(test)]
+mod open_frame_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_open_decodes_optional_physical_window_at_the_top_level() {
+        for (physical, attach) in [(None, None), (Some("@4"), Some(true))] {
+            let mut frame = serde_json::json!({"type":"terminal_open","session_id":"client","workspace_id":"workspace"});
+            if let Some(id) = physical {
+                frame["tmux_window_id"] = id.into();
+                frame["attach"] = true.into();
+            }
+            let RelayTerminalClientMessage::TerminalOpen(config) =
+                serde_json::from_value(frame).unwrap()
+            else {
+                panic!("expected open");
+            };
+            assert_eq!(config.tmux_window_id.as_deref(), physical);
+            assert_eq!(config.attach, attach);
+        }
     }
 }

@@ -90,6 +90,7 @@ export function TerminalScreen({
   const [rendererReadyFor, setRendererReadyFor] = useState<string | null>(null);
 
   const candidates = useTerminalCandidates({
+    activeEntryId,
     appWsClient,
     appWsState,
     entries,

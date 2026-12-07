@@ -153,6 +153,7 @@ export function useTerminalConnection({
   const activeEntryId = activeEntry?.id;
   const activeEntryIsNewRef = useRef(activeEntry?.isNew);
   const activeEntryLabelRef = useRef(activeEntry?.label);
+  const activeEntryTmuxWindowIdRef = useRef(activeEntry?.tmuxWindowId);
   const activeEntryTmuxWindowIndexRef = useRef(activeEntry?.tmuxWindowIndex);
   const activeEntryTmuxWindowNameRef = useRef(activeEntry?.tmuxWindowName);
   const pendingLaunchCommandRef = useRef(activeEntry?.pendingLaunchCommand);
@@ -160,6 +161,9 @@ export function useTerminalConnection({
   const workspaceNameRef = useRef(workspaceName);
   activeEntryIsNewRef.current = activeEntry?.isNew;
   activeEntryLabelRef.current = activeEntry?.label;
+  useEffect(() => {
+    activeEntryTmuxWindowIdRef.current = activeEntry?.tmuxWindowId;
+  }, [activeEntry?.tmuxWindowId]);
   activeEntryTmuxWindowIndexRef.current = activeEntry?.tmuxWindowIndex;
   activeEntryTmuxWindowNameRef.current = activeEntry?.tmuxWindowName;
   pendingLaunchCommandRef.current = activeEntry?.pendingLaunchCommand;
@@ -232,9 +236,13 @@ export function useTerminalConnection({
         type: "terminal_open",
         session_id: activeSessionId,
         workspace_id: workspaceId,
-        attach: Boolean((metaWindowIndex != null || metaWindowName) && !metaIsNew),
+        attach: Boolean(
+          (activeEntryTmuxWindowIdRef.current || metaWindowIndex != null || metaWindowName) &&
+          !metaIsNew,
+        ),
         tmux_window_name: metaWindowName,
         tmux_window_index: metaWindowIndex,
+        tmux_window_id: activeEntryTmuxWindowIdRef.current,
         project_name: projectNameRef.current ?? undefined,
         workspace_name: workspaceNameRef.current,
         terminal_name: metaLabel,
@@ -281,6 +289,9 @@ export function useTerminalConnection({
         setConnectionState("connected");
         setAttached(true);
         setTerminalError(null);
+        if (message.tmux_window_id && !activeEntryTmuxWindowIdRef.current) {
+          updateEntry(workspaceId, activeEntryId, { tmuxWindowId: message.tmux_window_id });
+        }
         if (message.type === "terminal_created" && activeEntryIsNewRef.current) {
           const launch = pendingLaunchCommandRef.current?.trim();
           updateEntry(workspaceId, activeEntryId, {

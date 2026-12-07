@@ -138,6 +138,13 @@ impl AgentStatusService {
                 match rx.recv().await {
                     Ok(TerminalStatusEvent::Program(row)) => service.apply_program(&row, true),
                     Ok(TerminalStatusEvent::Rebound(row)) => service.apply_program(&row, false),
+                    Ok(TerminalStatusEvent::Ambiguity { pane, active }) => {
+                        if active {
+                            service.suppress_ambiguous_pane(&pane);
+                        } else {
+                            service.non_agent_programs.write().remove(&pane);
+                        }
+                    }
                     Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) => {
                         service.retire_hook_foreground(&pane, at);
                         terminal.acknowledge_foreground_end(&pane, at);
@@ -155,9 +162,23 @@ impl AgentStatusService {
 
     fn restore_status_snapshot(&self, snapshot: TerminalStatusSnapshot) {
         self.restore_programs(snapshot.titles);
+        for pane in snapshot.ambiguous {
+            self.suppress_ambiguous_pane(&pane);
+        }
         for (pane, at) in snapshot.foreground_ends {
             self.retire_hook_foreground(&pane, at);
         }
+    }
+
+    fn suppress_ambiguous_pane(&self, pane: &str) {
+        self.clear_sessions_for_stable_pane(pane);
+        self.hook_permission_stash
+            .lock()
+            .retain(|(owner, _), _| owner != pane);
+        self.hook_permission_tx
+            .lock()
+            .retain(|(owner, _), _| owner != pane);
+        self.non_agent_programs.write().insert(pane.to_owned());
     }
 
     fn restore_programs(&self, snapshot: Vec<TerminalTitleUpdate>) {
@@ -483,6 +504,7 @@ mod tests {
             workspace_id: "workspace".into(),
             tmux_window_name: "1".into(),
             tmux_window_index: Some(1),
+            tmux_window_id: None,
             session_id: "ephemeral-client-session".into(),
             osc_title: None,
             dynamic_title: None,

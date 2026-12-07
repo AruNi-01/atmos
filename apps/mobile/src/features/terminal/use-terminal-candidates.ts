@@ -4,12 +4,10 @@ import type { MobileWsClient, MobileWsState } from "@/api/mobile-ws-client";
 import { terminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import { wsActions } from "@/api/ws-actions";
 import type { MobileTerminalEntry } from "@/stores/terminal-store";
-import {
-  createDefaultTerminalEntry,
-  mergeTerminalCandidateEntries,
-} from "@/features/terminal/terminal-selection";
+import { mergeTerminalCandidateEntries } from "@/features/terminal/terminal-selection";
 
 type UseTerminalCandidatesOptions = {
+  activeEntryId?: string | null;
   appWsClient: MobileWsClient | null;
   appWsState: MobileWsState;
   entries: MobileTerminalEntry[];
@@ -21,6 +19,7 @@ type UseTerminalCandidatesOptions = {
 };
 
 export function useTerminalCandidates({
+  activeEntryId,
   appWsClient,
   appWsState,
   entries,
@@ -60,18 +59,20 @@ export function useTerminalCandidates({
           )
         : candidates.data.candidates,
       entries,
+      activeEntryId,
     );
-    if (serverEntries.length > 0) {
-      if (!sameTerminalEntries(entries, serverEntries)) {
-        setEntries(workspaceId, serverEntries);
-      }
-      return;
+    if (!sameTerminalEntries(entries, serverEntries)) {
+      setEntries(workspaceId, serverEntries);
     }
-
-    if (entries.length === 0) {
-      setEntries(workspaceId, [createDefaultTerminalEntry(workspaceId)]);
-    }
-  }, [appWsClient, candidates.data, candidates.isSuccess, entries, setEntries, workspaceId]);
+  }, [
+    activeEntryId,
+    appWsClient,
+    candidates.data,
+    candidates.isSuccess,
+    entries,
+    setEntries,
+    workspaceId,
+  ]);
 
   return candidates;
 }
@@ -82,9 +83,12 @@ function sameTerminalEntries(left: MobileTerminalEntry[], right: MobileTerminalE
     const next = right[index];
     return (
       entry.id === next.id &&
+      entry.fromCandidate === next.fromCandidate &&
       entry.label === next.label &&
       entry.sessionId === next.sessionId &&
       entry.tmuxWindowName === next.tmuxWindowName &&
+      entry.tmuxWindowId === next.tmuxWindowId &&
+      entry.tmuxSession === next.tmuxSession &&
       entry.tmuxWindowIndex === next.tmuxWindowIndex &&
       entry.dynamicTitle === next.dynamicTitle &&
       entry.oscTitle === next.oscTitle &&
