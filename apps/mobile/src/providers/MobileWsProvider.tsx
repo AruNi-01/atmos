@@ -6,6 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { TerminalTitleUpdatedNotification } from "@atmos/api-types/ws/dto/events";
 import type { TerminalWorkspaceCandidate } from "@/api/types";
 import { MobileWsClient, type MobileWsState } from "@/api/mobile-ws-client";
+import { resetTerminalPaneSnapshots, terminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import { NetworkUpdateGate } from "@/api/mobile-ws-transport";
 import { applyServerTerminalTitle } from "@/features/terminal/terminal-selection";
 import { useSessionStore } from "@/stores/session-store";
@@ -73,7 +74,10 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       }
     };
 
+    let connected = false;
     const unsubscribe = client.subscribeState((nextState) => {
+      if (connected && nextState !== "open") resetTerminalPaneSnapshots(client);
+      connected = nextState === "open";
       setWsState(nextState);
       applyBanner(nextState);
     });
@@ -105,7 +109,7 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
 
     const unsubscribeTitles = client.subscribeMessages((message) => {
       const update = terminalTitleUpdate(message);
-      if (!update) return;
+      if (!update || !terminalPaneSnapshots(client).receive(update)) return;
       useTerminalStore.setState((state) => ({
         entriesByWorkspaceId: {
           ...state.entriesByWorkspaceId,
@@ -133,6 +137,7 @@ export function MobileWsProvider({ children }: PropsWithChildren) {
       unsubscribeTitles();
       unsubscribeAlerts();
       unsubscribe();
+      resetTerminalPaneSnapshots(client);
       client.close();
     };
   }, [client, queryClient, setDisconnectedReason]);
@@ -185,6 +190,7 @@ function patchCandidateList(
     candidate.tmux_window_name === update.tmux_window_name
       ? {
           ...candidate,
+          revision: update.revision,
           dynamic_title: update.dynamic_title,
           osc_title: update.osc_title,
           session_title: update.session_title,

@@ -33,6 +33,8 @@ import type { QuotaOverviewRequest } from "@atmos/api-types/ws/dto/quota";
 import type { TokenUsageOverviewRequest } from "@atmos/api-types/ws/dto/token-usage";
 import type { MobileWsClient } from "@/api/mobile-ws-client";
 
+import { terminalPaneSnapshots } from "./terminal-pane-snapshots";
+
 const QUOTA_ACTION_TIMEOUT_MS = 15_000;
 
 export const wsActions = {
@@ -179,7 +181,7 @@ export const wsActions = {
   gitPush(client: MobileWsClient, path: string) {
     return client.request("git_push", { path });
   },
-  terminalWorkspaceCandidates(
+  async terminalWorkspaceCandidates(
     client: MobileWsClient,
     payload: {
       workspace_id: string;
@@ -187,7 +189,12 @@ export const wsActions = {
       workspace_name?: string | null;
     },
   ) {
-    return client.request("terminal_workspace_candidates", payload);
+    const snapshots = terminalPaneSnapshots(client);
+    const start = snapshots.requestStart;
+    const response = await client.request("terminal_workspace_candidates", payload);
+    if (snapshots !== terminalPaneSnapshots(client)) throw new Error("Terminal connection changed");
+    for (const candidate of response.candidates) snapshots.receive(candidate, start);
+    return { ...response, candidates: snapshots.applyTo(response.candidates) };
   },
   codeAgentCustomGet(client: MobileWsClient) {
     return client.request("code_agent_custom_get");

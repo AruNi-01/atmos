@@ -25,9 +25,11 @@ function host() {
   const pages: Array<
     (page: { sessions: AgentSessionStatusSnapshot[]; next_cursor: string | null }) => void
   > = [];
+  const cursors: Array<string | null> = [];
   const changes: boolean[] = [];
   return {
     changes,
+    cursors,
     open: (pane: string) =>
       observePaneHookPermission(
         pane,
@@ -35,7 +37,10 @@ function host() {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
-        () => new Promise((resolve) => pages.push(resolve)),
+        (cursor) => {
+          cursors.push(cursor);
+          return new Promise((resolve) => pages.push(resolve));
+        },
         (pending) => changes.push(pending),
       ),
     async reply(
@@ -67,8 +72,10 @@ test("restore only currently open requests on the selected terminal", async () =
     "next",
   );
   expect(conn.changes).toEqual([false]);
+  expect(conn.cursors).toEqual([null, "next"]);
   await conn.reply(1, [permissionRow()]);
   expect(conn.changes.at(-1)).toBe(true);
+  expect(conn.cursors).toEqual([null, "next"]);
   conn.event("agent_status_cleared", { session_ids: ["hook-id"] });
   expect(conn.changes.at(-1)).toBe(false);
   close();
@@ -84,9 +91,10 @@ test("revisiting and reconnecting ignore old pages and live answers beat a racin
   close();
   close = conn.open("ws:7");
   conn.changes.length = 0;
-  await conn.reply(1, [permissionRow()]);
-  await conn.reply(2, [permissionRow({ surface_id: "ws:8" })]);
+  await conn.reply(1, [permissionRow()], "retired-next");
+  await conn.reply(2, [permissionRow({ surface_id: "ws:8" })], "other-pane-next");
   expect(conn.changes).toEqual([]);
+  expect(conn.cursors).toEqual([null, "next", null, null]);
   conn.event("agent_status_changed", { pane_id: "ws:7", session_id: "hook-id", state: "running" });
   await conn.reply(3, [permissionRow()]);
   expect(conn.changes).toEqual([false, false]);
@@ -94,6 +102,7 @@ test("revisiting and reconnecting ignore old pages and live answers beat a racin
   close = conn.open("ws:7");
   conn.event("agent_status_cleared", { session_ids: ["hook-id"] });
   await conn.reply(4, [permissionRow(), permissionRow({ session_id: "other-hook-id" })]);
+  expect(conn.cursors).toEqual([null, "next", null, null, null]);
   expect(conn.changes.at(-1)).toBe(true);
   conn.event("agent_status_cleared", { session_ids: ["other-hook-id"] });
   expect(conn.changes.at(-1)).toBe(false);

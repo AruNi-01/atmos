@@ -157,27 +157,43 @@ fn valid_id(id: &str) -> bool {
 /// A small LRU in report order. The protocol caps a pane at 256 records.
 #[derive(Default)]
 pub(super) struct ProgramRecords {
-    entries: Vec<(String, TerminalProgramStatus)>,
+    entries: Vec<ProgramEntry>,
+}
+
+struct ProgramEntry {
+    id: String,
+    status: TerminalProgramStatus,
+    // Last explicit identity for this record's lifetime, separate from its wire fields.
+    last_app: Option<String>,
 }
 
 impl ProgramRecords {
     pub fn apply(&mut self, report: ProgramReport) {
-        let Some(value) = report.value else {
-            self.entries.retain(|(id, _)| {
+        let Some(status) = report.value else {
+            self.entries.retain(|entry| {
                 !report.id.is_empty()
-                    && id != &report.id
-                    && !id
+                    && entry.id != report.id
+                    && !entry
+                        .id
                         .strip_prefix(&report.id)
                         .is_some_and(|suffix| suffix.starts_with('/'))
             });
             return;
         };
-        if let Some(at) = self.entries.iter().position(|(id, _)| id == &report.id) {
-            self.entries.remove(at);
-        } else if self.entries.len() == 256 {
-            self.entries.remove(0);
-        }
-        self.entries.push((report.id, value));
+        let previous_app =
+            if let Some(at) = self.entries.iter().position(|entry| entry.id == report.id) {
+                self.entries.remove(at).last_app
+            } else {
+                if self.entries.len() == 256 {
+                    self.entries.remove(0);
+                }
+                None
+            };
+        self.entries.push(ProgramEntry {
+            id: report.id,
+            last_app: status.app.clone().or(previous_app),
+            status,
+        });
     }
 
     pub fn clear(&mut self) {
@@ -186,44 +202,55 @@ impl ProgramRecords {
 
     pub fn prompt(&mut self) {
         self.entries
-            .retain(|(_, status)| matches!(status.state, ProgramState::Done | ProgramState::Error));
+            .retain(|entry| matches!(entry.status.state, ProgramState::Done | ProgramState::Error));
     }
 
-    pub fn current(&self) -> Option<TerminalProgramStatus> {
-        let root = self.entries.iter().find(|(id, _)| id.is_empty());
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the wire projection and the identity established by this record or its lineage.
+    pub fn current(&self) -> Option<(TerminalProgramStatus, Option<String>)> {
+        let root = self.entries.iter().find(|entry| entry.id.is_empty());
         // A child awaiting input must stay visible even when the main agent is working.
-        let (id, status) = self
+        let selected = self
             .entries
             .iter()
             .rev()
-            .find(|(_, value)| value.state == ProgramState::Blocked)
+            .find(|e| e.status.state == ProgramState::Blocked)
             .or_else(|| {
                 self.entries
                     .iter()
                     .rev()
-                    .find(|(_, value)| value.state == ProgramState::Working)
+                    .find(|e| e.status.state == ProgramState::Working)
             })
             .or(root)
             .or_else(|| self.entries.last())?;
-        let mut result = status.clone();
-        if let Some(app) = root.and_then(|(_, root)| root.app.as_ref()) {
+        let mut result = selected.status.clone();
+        // The latest wire record remains a whole replacement. Remembered names
+        // are used only by the host's Agent projection, never added to that record.
+        let mut last_app = selected.last_app.as_ref();
+        if let Some(app) = root.and_then(|e| e.status.app.as_ref()) {
             result.app = Some(app.clone());
-        } else if result.app.is_none() {
-            let mut parent = id.as_str();
-            while let Some((ancestor, _)) = parent.rsplit_once('/') {
-                if let Some(owner) = self
-                    .entries
-                    .iter()
-                    .find(|(i, _)| i == ancestor)
-                    .and_then(|(_, v)| v.app.as_ref())
-                {
-                    result.app = Some(owner.clone());
+        } else {
+            let mut id = selected.id.as_str();
+            while result.app.is_none() {
+                let Some((parent, _)) = id.rsplit_once('/') else {
                     break;
+                };
+                id = parent;
+                if let Some(ancestor) = self.entries.iter().find(|entry| entry.id == id) {
+                    result.app.clone_from(&ancestor.status.app);
+                    last_app = last_app.or(ancestor.last_app.as_ref());
                 }
-                parent = ancestor;
             }
         }
-        Some(result)
+        let identity = result
+            .app
+            .clone()
+            .or_else(|| last_app.cloned())
+            .or_else(|| root.and_then(|e| e.last_app.clone()));
+        Some((result, identity))
     }
 }
 
@@ -264,12 +291,12 @@ mod tests {
             &mut records,
             " state = idle :unknown=x:bad:state=blocked:app=arbitrary-CLI.1+:kind=question:msg=SGk",
         );
-        let status = records.current().unwrap();
+        let (status, _) = records.current().unwrap();
         assert_eq!(status.state, ProgramState::Blocked);
         assert_eq!(status.app.as_deref(), Some("arbitrary-CLI.1+"));
         assert_eq!(status.kind, Some(ProgramBlockKind::Question));
         report(&mut records, "state=working:kind=question");
-        let status = records.current().unwrap();
+        let (status, _) = records.current().unwrap();
         assert_eq!((status.app, status.kind), (None, None));
     }
 
@@ -282,23 +309,36 @@ mod tests {
             &mut records,
             "state=blocked:id=build/check:app=foreign:kind=permission",
         );
-        let status = records.current().unwrap();
+        let (status, _) = records.current().unwrap();
         assert_eq!(status.state, ProgramState::Blocked);
         assert_eq!(status.app.as_deref(), Some("pi"));
         assert_eq!(status.kind, Some(ProgramBlockKind::Permission));
         report(&mut records, "state=clear:id=build");
-        assert_eq!(records.current().unwrap().state, ProgramState::Working);
+        assert_eq!(records.current().unwrap().0.state, ProgramState::Working);
         report(&mut records, "state=clear:id=build2");
-        assert_eq!(records.current().unwrap().state, ProgramState::Idle);
+        assert_eq!(records.current().unwrap().0.state, ProgramState::Idle);
         report(&mut records, "state=clear");
         assert!(records.current().is_none());
         report(&mut records, "state=idle");
         report(&mut records, "id=task:state=idle:app=parent");
         report(&mut records, "id=task/child:state=working:app=child");
-        assert_eq!(records.current().unwrap().app.as_deref(), Some("child"));
+        assert_eq!(records.current().unwrap().0.app.as_deref(), Some("child"));
         report(&mut records, "id=task/child:state=idle");
         report(&mut records, "id=task/child/deeper:state=blocked:kind=auth");
-        assert_eq!(records.current().unwrap().app.as_deref(), Some("parent"));
+        assert_eq!(records.current().unwrap().0.app.as_deref(), Some("parent"));
+    }
+
+    #[test]
+    fn anonymous_siblings_and_reused_record_ids_do_not_borrow_another_reporter() {
+        let mut records = ProgramRecords::default();
+        report(&mut records, "state=working:id=one:app=pi");
+        report(&mut records, "state=idle:id=one");
+        assert_eq!(records.current().unwrap().1.as_deref(), Some("pi"));
+        report(&mut records, "state=working:id=two");
+        assert_eq!(records.current().unwrap().1, None);
+        report(&mut records, "state=clear:id=one");
+        report(&mut records, "state=blocked:id=one:kind=permission");
+        assert_eq!(records.current().unwrap().1, None);
     }
 
     #[test]
@@ -310,9 +350,9 @@ mod tests {
         report(&mut records, "state=working:id=0");
         report(&mut records, "state=done:id=256");
         assert_eq!(records.entries.len(), 256);
-        assert_eq!(records.entries.first().unwrap().0, "2");
-        assert_eq!(records.current().unwrap().state, ProgramState::Working);
+        assert_eq!(records.entries.first().unwrap().id, "2");
+        assert_eq!(records.current().unwrap().0.state, ProgramState::Working);
         records.prompt();
-        assert_eq!(records.current().unwrap().state, ProgramState::Done);
+        assert_eq!(records.current().unwrap().0.state, ProgramState::Done);
     }
 }

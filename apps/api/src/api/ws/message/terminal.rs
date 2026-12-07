@@ -145,6 +145,8 @@ pub struct TerminalWorkspaceCandidate {
     pub osc_title: Option<String>,
     #[serde(default)]
     pub program_status: Option<core_service::service::terminal::TerminalProgramStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

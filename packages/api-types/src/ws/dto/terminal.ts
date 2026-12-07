@@ -11,6 +11,8 @@ export type TerminalWorkspaceCandidatesRequest = {
 };
 
 export type TerminalWorkspaceCandidate = {
+  /** Host ordering of this pane's title and program state across lists and notifications. */
+  revision?: number;
   id: string;
   workspace_id: string;
   label: string;

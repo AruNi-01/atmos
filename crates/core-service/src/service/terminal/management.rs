@@ -590,7 +590,10 @@ impl TerminalService {
                 if let Err(e) = self.mouse_mode_watches.kill_window(
                     &self.tmux_engine,
                     ts,
-                    WindowTarget::Id(id),
+                    WindowTarget::Attached {
+                        id,
+                        name: terminal_name.as_deref(),
+                    },
                     |name| {
                         self.clear_agent_hooks_for_pane(&workspace_id, name);
                         destroyed_name = Some(name.to_owned());
@@ -1160,6 +1163,146 @@ mod tests {
             agent_ref_json: None,
             color_hex: "#06b6d4".to_string(),
             status,
+        }
+    }
+
+    #[tokio::test]
+    async fn externally_closed_window_cleans_only_an_unclaimed_logical_pane() {
+        use crate::service::agent_status::{
+            AgentOccupancy, AgentStatusContext, AgentStatusService, AgentToolType,
+            OccupancyUpdateKind,
+        };
+        use crate::service::terminal::{MouseModeWatchRegistry, TerminalKind, TitleHub};
+        use core_engine::TmuxEngine;
+        if !TmuxEngine::check_installed() {
+            return;
+        }
+        for replacement in [None, Some("unrelated"), Some("main")] {
+            let dir = tempfile::Builder::new()
+                .prefix("atms")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let tmux = Arc::new(TmuxEngine::with_socket_dir(dir.path().to_owned()));
+            let mut service = setup_service().await;
+            service.tmux_engine = Arc::clone(&tmux);
+            service.titles = TitleHub::start(dir.path().join("titles.json"));
+            service.mouse_mode_watches =
+                Arc::new(MouseModeWatchRegistry::new(service.titles.clone()));
+            let status = Arc::new(AgentStatusService::new());
+            service.set_agent_status_service(status.clone());
+            tmux.run_tmux_pub(&[
+                "new-session",
+                "-d",
+                "-s",
+                "observed",
+                "-n",
+                "keep",
+                "sleep",
+                "20",
+            ])
+            .unwrap();
+            let id = tmux
+                .run_tmux_pub(&[
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{window_id}",
+                    "-t",
+                    "observed:3",
+                    "-n",
+                    "main",
+                    "sleep",
+                    "20",
+                ])
+                .unwrap();
+            let (_output, _) = service
+                .attach_to_tmux_window(
+                    "client-id".into(),
+                    "ws".into(),
+                    "observed".into(),
+                    3,
+                    None,
+                    80,
+                    24,
+                    true,
+                    None,
+                    None,
+                    Some("main".into()),
+                    None,
+                    TerminalKind::Standard,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            service
+                .upsert_side_chat_record(side_chat_params(
+                    "ws".into(),
+                    "side-owned",
+                    TerminalSideChatStatus::Open,
+                ))
+                .await
+                .unwrap();
+            status.update_state(
+                "ws:main",
+                AgentToolType::Cursor,
+                AgentOccupancy::Running,
+                None,
+                &AgentStatusContext {
+                    pane_id: Some("ws:main".into()),
+                    ..Default::default()
+                },
+                OccupancyUpdateKind::NewTurn,
+            );
+            if replacement.is_none() {
+                tmux.run_tmux_pub(&["kill-window", "-t", "=observed:keep"])
+                    .unwrap();
+            }
+            tmux.run_tmux_pub(&["kill-window", "-t", &id]).unwrap();
+            if let Some(name) = replacement {
+                tmux.run_tmux_pub(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "observed:3",
+                    "-n",
+                    name,
+                    "sleep",
+                    "20",
+                ])
+                .unwrap();
+            }
+            service.destroy_session("client-id").await.unwrap();
+            let name_reused = replacement == Some("main");
+            assert_eq!(!status.get_all_sessions().is_empty(), name_reused);
+            let record = service
+                .side_chat_repo()
+                .unwrap()
+                .get_active_by_side_chat_id("side-owned")
+                .await
+                .unwrap();
+            assert_eq!(record.is_some(), name_reused);
+            if let Some(name) = replacement {
+                assert_eq!(
+                    tmux.run_tmux_pub(&[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        "=observed:3",
+                        "#{window_name}"
+                    ])
+                    .unwrap(),
+                    name
+                );
+            } else {
+                assert!(tmux
+                    .run_tmux_pub(&["list-windows", "-a"])
+                    .unwrap()
+                    .is_empty());
+            }
+            tmux.run_tmux_pub(&["kill-server"]).unwrap();
         }
     }
 

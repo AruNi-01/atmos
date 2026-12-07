@@ -231,7 +231,7 @@ export function useTerminalWebSocket({
               case "terminal_created":
               case "terminal_attached":
                 if (wsRef.current === ws && message.session_id === sessionId) {
-                  finishAttach?.(message.program_status);
+                  finishAttach?.(message.program_status, message.revision);
                   onAttached?.(message.snapshot);
                 }
                 break;

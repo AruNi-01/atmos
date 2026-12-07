@@ -1,7 +1,7 @@
 /** Minimal session shape for idle dismissal matching (avoids heavy store imports in tests). */
 export type IdleDismissableSession = {
   state: string;
-  program_status?: object | null;
+  program_status?: { state?: string } | null;
   hook_completed?: boolean;
   session_id: string;
   pane_id?: string | null;
@@ -118,17 +118,18 @@ export function resolveAgentStateForPaneId(
   return hasRunning ? "running" : "idle";
 }
 
-/** A successful terminal hook can outlive its attention badge after the pane is focused. */
-export function hasCompletedHookForPane(
+/** A completion belongs to its pane even when the harness uses an independent session id. */
+export function hasPaneCompletion(
   sessions: ReadonlyMap<string, IdleDismissableSession>,
   paneId: string,
+  source: "hook" | "program",
 ): boolean {
   const id = paneId.trim();
   if (!id) return false;
   for (const [key, session] of sessions) {
     if (
       session.state === "idle" &&
-      session.hook_completed &&
+      (source === "hook" ? session.hook_completed : session.program_status?.state === "done") &&
       sessionBelongsToPane(key, session, id, false)
     )
       return true;

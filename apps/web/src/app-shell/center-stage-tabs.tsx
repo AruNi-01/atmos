@@ -20,7 +20,7 @@ import {
   type DragEndEvent,
 } from "@workspace/ui";
 import { Inbox, List } from "lucide-react";
-import { hasCompletedHookForPane } from "@/features/agent/store/agent-status-idle";
+import { hasPaneCompletion } from "@/features/agent/store/agent-status-idle";
 import { TerminalProgramIndicator } from "@/features/terminal/components/TerminalProgramIndicator";
 import { useTerminalProgramStatuses } from "@/features/terminal/store/terminal-program-status-store";
 import { TerminalPaneAgentStatus } from "@/features/terminal/components/TerminalPaneAgentStatus";
@@ -181,7 +181,9 @@ function TerminalTabAgentIndicator({ stablePaneIds }: { stablePaneIds: string[] 
     return hasRunning ? AGENT_STATE.RUNNING : AGENT_STATE.IDLE;
   });
   const hookCompleted = useAgentStatusStore((s) =>
-    stablePaneIds.some((id) => !programStatuses.has(id) && hasCompletedHookForPane(s.sessions, id)),
+    stablePaneIds.some(
+      (id) => !programStatuses.has(id) && hasPaneCompletion(s.sessions, id, "hook"),
+    ),
   );
   const attentionReason = useAgentAttentionStore((s) => {
     let best: AttentionReason | null = null;

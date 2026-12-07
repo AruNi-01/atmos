@@ -23,6 +23,9 @@ const STORE_FILE: &str = "terminal-titles.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalTitleUpdate {
+    /// Host order shared by live broadcasts, cold snapshots and direct terminal replies.
+    #[serde(default)]
+    pub revision: u64,
     pub workspace_id: String,
     pub tmux_window_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +40,15 @@ pub struct TerminalTitleUpdate {
     pub session_title: Option<String>,
     #[serde(default)]
     pub program_status: Option<TerminalProgramStatus>,
+    /// Only the host projects this evidence into the Agent inbox. OSC reports on the wire stay unchanged.
+    #[serde(skip)]
+    pub(crate) program_identity: Option<ProgramIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramIdentity {
+    Reporter(String),
+    Foreground(String),
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +92,7 @@ pub struct TitleHub {
 }
 
 struct HubInner {
-    records: Mutex<HashMap<String, TerminalTitleUpdate>>,
+    records: Mutex<TitleRecords>,
     panes: Mutex<HashMap<String, ObservedPane>>,
     foreground_ends: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     pending: Mutex<HashMap<String, Instant>>,
@@ -89,6 +101,18 @@ struct HubInner {
     events: broadcast::Sender<TerminalTitleUpdate>,
     status_events: broadcast::Sender<TerminalStatusEvent>,
     path: PathBuf,
+}
+
+struct TitleRecords {
+    rows: HashMap<String, TerminalTitleUpdate>,
+    revision: u64,
+}
+
+impl TitleRecords {
+    fn advance(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
 }
 
 struct ObservedPane {
@@ -165,8 +189,7 @@ impl TitleStream {
                     start,
                     ref payload,
                 } => {
-                    if pane.programs.current().is_none() && (!start || pane.shell_command.is_some())
-                    {
+                    if pane.programs.is_empty() && (!start || pane.shell_command.is_some()) {
                         self.hub.foreground_ended(
                             &self.identity.workspace_id,
                             &self.identity.tmux_window_name,
@@ -195,7 +218,12 @@ impl TitleStream {
             }
             self.hub.apply(
                 &self.identity,
-                OscHit::ProgramProjection(pane.programs.current()),
+                OscHit::ProgramProjection(pane.programs.current().map(|(report, app)| {
+                    let identity = app
+                        .map(ProgramIdentity::Reporter)
+                        .or_else(|| pane.shell_command.clone().map(ProgramIdentity::Foreground));
+                    (report, identity)
+                })),
             );
         }
     }
@@ -246,6 +274,7 @@ impl TitleStream {
             .records
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .rows
             .get(&old_key)
             .cloned();
         let moved = key != old_key;
@@ -276,7 +305,8 @@ impl TitleStream {
                 .records
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            records.insert(key, row.clone());
+            row.revision = records.advance();
+            records.rows.insert(key, row.clone());
             if moved && row.program_status.is_some() {
                 let _ = self
                     .hub
@@ -320,7 +350,7 @@ enum ShimKind {
 #[derive(Debug)]
 enum OscHit {
     Program(ProgramReport),
-    ProgramProjection(Option<TerminalProgramStatus>),
+    ProgramProjection(Option<(TerminalProgramStatus, Option<ProgramIdentity>)>),
     Reset,
     Prompt,
     WindowTitle(String),
@@ -338,7 +368,20 @@ pub fn title_hub() -> TitleHub {
 impl TitleHub {
     pub(super) fn start(path: PathBuf) -> Self {
         let (events, _) = broadcast::channel(64);
-        let records = load_records(&path);
+        let mut rows = load_records(&path);
+        // A restarted host cannot vouch for prior occupancy. Its restored empty
+        // statuses must be newer than any previously persisted/live pane record.
+        let revision = rows
+            .values()
+            .map(|row| row.revision)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(chrono::Utc::now().timestamp_micros() as u64);
+        for row in rows.values_mut() {
+            row.revision = revision;
+        }
+        let records = TitleRecords { rows, revision };
         let inner = Arc::new(HubInner {
             records: Mutex::new(records),
             panes: Mutex::new(HashMap::new()),
@@ -420,7 +463,7 @@ impl TitleHub {
         let rx = self.inner.status_events.subscribe();
         (
             TerminalStatusSnapshot {
-                titles: records.values().cloned().collect(),
+                titles: records.rows.values().cloned().collect(),
                 foreground_ends: std::mem::take(&mut *ends),
             },
             rx,
@@ -429,7 +472,7 @@ impl TitleHub {
 
     pub fn list(&self) -> Vec<TerminalTitleUpdate> {
         let guard = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        guard.values().cloned().collect()
+        guard.rows.values().cloned().collect()
     }
 
     /// Drop a destroyed window so a reused name does not inherit its titles.
@@ -445,12 +488,14 @@ impl TitleHub {
 
     fn remove_record(&self, key: &str) {
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut previous) = records.remove(key) else {
+        let Some(mut previous) = records.rows.remove(key) else {
             return;
         };
+        previous.revision = records.advance();
         previous.osc_title = None;
         previous.dynamic_title = None;
         previous.session_title = None;
+        previous.program_identity = None;
         if previous.program_status.take().is_some() {
             let _ = self
                 .inner
@@ -469,12 +514,22 @@ impl TitleHub {
     }
 
     pub fn lookup(&self, workspace_id: &str, window_name: &str) -> Option<TerminalTitleUpdate> {
-        if workspace_id.is_empty() || window_name.is_empty() {
-            return None;
-        }
-        let key = format!("{workspace_id}\0{window_name}");
-        let guard = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&key).cloned()
+        self.snapshot(workspace_id, window_name).0
+    }
+
+    /// An absent row is a current host observation too. The shared watermark
+    /// orders that clear without keeping a tombstone for every retired pane.
+    pub(super) fn snapshot(
+        &self,
+        workspace: &str,
+        window: &str,
+    ) -> (Option<TerminalTitleUpdate>, u64) {
+        let records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
+        let row = records.rows.get(&format!("{workspace}\0{window}"));
+        (
+            row.cloned(),
+            row.map_or(records.revision, |row| row.revision),
+        )
     }
 
     pub fn begin_stream(&self, identity: TitleIdentity, pane_id: &str) -> TitleStream {
@@ -514,7 +569,7 @@ impl TitleHub {
         let pane = panes.get(&format!("{workspace}\0{window}"))?;
         let mut slot = pane.cursor_screen.lock();
         slot.take();
-        if !arm || pane.programs.current().is_some() {
+        if !arm || !pane.programs.is_empty() {
             return None;
         }
         let command = std::path::Path::new(pane.shell_command.as_deref()?)
@@ -567,26 +622,35 @@ impl TitleHub {
     fn apply(&self, identity: &TitleIdentity, hit: OscHit) {
         let key = identity.key();
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(hit, OscHit::ProgramProjection(None)) && !records.contains_key(&key) {
+        if matches!(hit, OscHit::ProgramProjection(None)) && !records.rows.contains_key(&key) {
             return;
         }
-        let current = records.get(&key).cloned().unwrap_or(TerminalTitleUpdate {
-            workspace_id: identity.workspace_id.clone(),
-            tmux_window_name: identity.tmux_window_name.clone(),
-            tmux_window_index: identity.tmux_window_index,
-            session_id: identity.session_id.clone(),
-            osc_title: None,
-            dynamic_title: None,
-            session_title: None,
-            program_status: None,
-        });
+        let current = records
+            .rows
+            .get(&key)
+            .cloned()
+            .unwrap_or(TerminalTitleUpdate {
+                revision: 0,
+                workspace_id: identity.workspace_id.clone(),
+                tmux_window_name: identity.tmux_window_name.clone(),
+                tmux_window_index: identity.tmux_window_index,
+                session_id: identity.session_id.clone(),
+                osc_title: None,
+                dynamic_title: None,
+                session_title: None,
+                program_status: None,
+                program_identity: None,
+            });
         let current_status = current.program_status.clone();
-        let next = reduce_title(current, identity, hit);
-        if records.get(&key) == Some(&next) {
+        let current_identity = current.program_identity.clone();
+        let mut next = reduce_title(current, identity, hit);
+        if records.rows.get(&key) == Some(&next) {
             return;
         }
-        let status_changed = current_status != next.program_status;
-        records.insert(key.clone(), next.clone());
+        let status_changed =
+            current_status != next.program_status || current_identity != next.program_identity;
+        next.revision = records.advance();
+        records.rows.insert(key.clone(), next.clone());
         if status_changed {
             // State edges drive occupancy and must not pass through title debounce.
             let _ = self
@@ -623,7 +687,10 @@ fn reduce_title(
     }
 
     match hit {
-        OscHit::ProgramProjection(value) => current.program_status = value,
+        OscHit::ProgramProjection(value) => {
+            (current.program_status, current.program_identity) =
+                value.map_or((None, None), |(status, identity)| (Some(status), identity));
+        }
         OscHit::Program(_) | OscHit::Reset | OscHit::Prompt => {}
         OscHit::WindowTitle(raw) => {
             let cleaned = sanitize_title(&raw);
@@ -717,7 +784,7 @@ fn debounce_loop(inner: Arc<HubInner>) {
             persist_records(&inner);
             let records = inner.records.lock().unwrap_or_else(|e| e.into_inner());
             for key in due {
-                if let Some(latest) = records.get(&key) {
+                if let Some(latest) = records.rows.get(&key) {
                     let _ = inner.events.send(latest.clone());
                 }
             }
@@ -768,6 +835,7 @@ fn persist_records(inner: &HubInner) {
         // Reconnecting clients reuse live pane records. A restarted host cannot
         // vouch for the occupancy of a former tmux process.
         titles: records
+            .rows
             .values()
             .cloned()
             .map(|mut title| {
@@ -1379,6 +1447,122 @@ mod tests {
     }
 
     #[test]
+    fn pane_snapshots_and_broadcasts_order_replay_moves_clears_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("titles.json");
+        let hub = TitleHub::start(path.clone());
+        let mut live = hub.subscribe();
+        let (_, initial) = hub.snapshot("ws", "3");
+        let mut stream = hub.begin_stream(identity(), "%1");
+        stream.observe(b"\x1b]7501;state=working:app=pi\x07");
+        let first = live.try_recv().unwrap();
+        assert!(first.revision > initial);
+        assert_eq!(
+            hub.snapshot("ws", "3"),
+            (Some(first.clone()), first.revision)
+        );
+        stream.observe(b"\x1b]7501;state=working:app=pi\x07");
+        assert!(live.try_recv().is_err());
+        stream.rebind(TitleIdentity {
+            tmux_window_name: "new".into(),
+            ..identity()
+        });
+        let cleared = live.try_recv().unwrap();
+        let moved = live.try_recv().unwrap();
+        assert!(first.revision < cleared.revision && cleared.revision < moved.revision);
+        assert_eq!(cleared.tmux_window_name, "3");
+        assert_eq!(cleared.program_status, None);
+        assert_eq!(hub.snapshot("ws", "3"), (None, moved.revision));
+        assert_eq!(
+            hub.snapshot("ws", "new"),
+            (Some(moved.clone()), moved.revision)
+        );
+        let restarted = TitleHub::start(path);
+        let (restored, revision) = restarted.snapshot("ws", "new");
+        assert!(revision > moved.revision);
+        assert_eq!(restored.unwrap().program_status, None);
+        stream.retire();
+        let removed = live.try_recv().unwrap();
+        assert!(removed.revision > moved.revision);
+        assert_eq!(hub.snapshot("ws", "new"), (None, removed.revision));
+        assert!(hub.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn anonymous_agent_rebind_restores_identity_and_follows_the_physical_pane_lifetime() {
+        use crate::service::agent_status::{AgentOccupancy, AgentStatusService};
+        use crate::service::terminal::TerminalService;
+
+        for launch in [
+            b"\x1b]7501;state=working:app=pi\x07".as_slice(),
+            b"\x1b]9999;CMD_START:/usr/bin/pi\x07\x1b]7501;state=working\x07",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = TitleHub::start(dir.path().join("titles.json"));
+            let terminal = Arc::new(TerminalService {
+                titles: hub.clone(),
+                ..TerminalService::new()
+            });
+            let subscribe = || {
+                let service = Arc::new(AgentStatusService::new());
+                service.observe_terminal_programs(terminal.clone());
+                service
+            };
+            let service = subscribe();
+            let mut stream = hub.begin_stream(identity(), "%2");
+            stream.observe(launch);
+            stream.observe(b"\x1b]7501;state=done\x07");
+            tokio::task::yield_now().await;
+            assert_eq!(
+                service.get_all_sessions()[0].provider_id.as_deref(),
+                Some("pi")
+            );
+            service.clear_attention_for_pane("ws:3");
+
+            let moved = TitleIdentity {
+                tmux_window_name: "renamed".into(),
+                ..identity()
+            };
+            stream.rebind(moved.clone());
+            tokio::task::yield_now().await;
+            let fresh = subscribe();
+            for status in [&service, &fresh] {
+                let sessions = status.get_all_sessions();
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].session_id, "ws:renamed");
+                assert_eq!(sessions[0].provider_id.as_deref(), Some("pi"));
+                assert_eq!(sessions[0].program_status.as_ref().unwrap().app, None);
+                assert!(status.get_all_attention().is_empty());
+            }
+            let wire = serde_json::to_value(hub.lookup("ws", "renamed").unwrap()).unwrap();
+            assert!(wire["program_status"]["app"].is_null());
+            assert!(wire.get("program_identity").is_none());
+
+            stream.observe(b"\x1b]7501;state=working\x07");
+            tokio::task::yield_now().await;
+            assert_eq!(fresh.get_all_sessions()[0].state, AgentOccupancy::Running);
+            // A different named reporter replaces both the old app and shell evidence.
+            stream.observe(b"\x1b]7501;state=working:app=cargo\x07\x1b]7501;state=idle\x07");
+            tokio::task::yield_now().await;
+            assert!(service.get_all_sessions().is_empty());
+            assert!(subscribe().get_all_sessions().is_empty());
+
+            stream.observe(b"\x1b]7501;state=working:app=pi\x07");
+            // A generic launcher with a branded argument does not identify the new command.
+            stream.observe(b"\x1b]9999;CMD_START:node /tmp/pi\x07\x1b]7501;state=idle\x07");
+            tokio::task::yield_now().await;
+            assert!(fresh.get_all_sessions().is_empty());
+
+            stream.observe(b"\x1b]7501;state=working:app=pi\x07");
+            let mut replacement = hub.begin_stream(moved, "%3");
+            replacement.observe(b"\x1b]7501;state=working\x07");
+            tokio::task::yield_now().await;
+            assert!(service.get_all_sessions().is_empty());
+            assert!(subscribe().get_all_sessions().is_empty());
+        }
+    }
+
+    #[test]
     fn oversized_report_is_discarded_without_truncating_or_losing_next_title() {
         let mut scanner = OscScanner::default();
         for (terminator, limit) in [("\x07", 4088), ("\x1b\\", 4087)] {
@@ -1422,6 +1606,7 @@ mod tests {
     #[test]
     fn grok_topic_survives_activity_osc() {
         let mut current = TerminalTitleUpdate {
+            revision: 0,
             workspace_id: "ws".into(),
             tmux_window_name: "3".into(),
             tmux_window_index: Some(3),
@@ -1430,6 +1615,7 @@ mod tests {
             dynamic_title: None,
             session_title: None,
             program_status: None,
+            program_identity: None,
         };
         current = reduce_title(
             current,
@@ -1455,6 +1641,7 @@ mod tests {
     fn shell_cmd_end_clears_topic_and_reattach_keeps_it() {
         let mut current = reduce_title(
             TerminalTitleUpdate {
+                revision: 0,
                 workspace_id: "ws".into(),
                 tmux_window_name: "3".into(),
                 tmux_window_index: None,
@@ -1463,6 +1650,7 @@ mod tests {
                 dynamic_title: None,
                 session_title: None,
                 program_status: None,
+                program_identity: None,
             },
             &identity(),
             OscHit::WindowTitle("debugging auth".into()),
@@ -1497,6 +1685,7 @@ mod tests {
     fn shell_command_switch_clears_topic_and_reattach_keeps_it() {
         let mut current = reduce_title(
             TerminalTitleUpdate {
+                revision: 0,
                 workspace_id: "ws".into(),
                 tmux_window_name: "3".into(),
                 tmux_window_index: None,
@@ -1505,6 +1694,7 @@ mod tests {
                 dynamic_title: None,
                 session_title: None,
                 program_status: None,
+                program_identity: None,
             },
             &identity(),
             OscHit::Shim {

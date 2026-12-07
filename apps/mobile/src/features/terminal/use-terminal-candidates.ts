@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { MobileWsClient, MobileWsState } from "@/api/mobile-ws-client";
+import { terminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import { wsActions } from "@/api/ws-actions";
 import type { MobileTerminalEntry } from "@/stores/terminal-store";
 import {
@@ -52,7 +53,9 @@ export function useTerminalCandidates({
 
     const serverEntries = mergeTerminalCandidateEntries(
       workspaceId,
-      candidates.data.candidates,
+      appWsClient
+        ? terminalPaneSnapshots(appWsClient).applyTo(candidates.data.candidates)
+        : candidates.data.candidates,
       entries,
     );
     if (serverEntries.length > 0) {
@@ -65,7 +68,7 @@ export function useTerminalCandidates({
     if (entries.length === 0) {
       setEntries(workspaceId, [createDefaultTerminalEntry(workspaceId)]);
     }
-  }, [candidates.data, candidates.isSuccess, entries, setEntries, workspaceId]);
+  }, [appWsClient, candidates.data, candidates.isSuccess, entries, setEntries, workspaceId]);
 
   return candidates;
 }

@@ -1160,7 +1160,8 @@ export function resolveReportedProgramAgent<TAgent extends TerminalTitleAgent>(
   const id = app.trim().toLowerCase();
   const exact = agents.find((candidate) => candidate.id.toLowerCase() === id);
   if (exact) return exact;
-  const reporter = reportedApps.find((entry) => entry.apps.includes(id));
+  const executable = id.replace(EXECUTABLE_SUFFIX_RE, "");
+  const reporter = reportedApps.find((entry) => entry.apps.includes(executable));
   if (reporter) {
     return (
       agents.find((candidate) => candidate.id.toLowerCase() === reporter.id) ?? {
@@ -1171,7 +1172,6 @@ export function resolveReportedProgramAgent<TAgent extends TerminalTitleAgent>(
       }
     );
   }
-  const executable = id.replace(EXECUTABLE_SUFFIX_RE, "");
   if (
     isRuntimeWrapperTitle(executable) ||
     ["agent", "sh", "bash", "cmd", "zsh"].includes(executable)

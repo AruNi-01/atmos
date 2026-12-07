@@ -18,6 +18,8 @@ export type LlmProviderTestChunkNotification = {
 };
 
 export type TerminalTitleUpdatedNotification = {
+  /** Host ordering shared with direct PTY snapshots, including explicit clears. */
+  revision?: number;
   workspace_id: string;
   tmux_window_name: string;
   tmux_window_index?: number | null;

@@ -72,15 +72,17 @@ export function applyServerTerminalTitle(update: TerminalTitleUpdatedNotificatio
     livePanes[0] ??
     cachedPrevious;
   const cached = snapshot ?? mergeServerTerminalTitle(legacyBase, update);
-  if (update.program_status !== undefined) {
-    setTerminalProgramStatus(
+  if (
+    !setTerminalProgramStatus(
       stableAgentPaneId(workspaceId, windowName),
       update.program_status && {
         ...update.program_status,
         oscTitle: cached.oscTitle,
       },
-    );
-  }
+      update.revision,
+    )
+  )
+    return;
   writeCachedServerTitles(workspaceId, windowName, cached, fullSnapshot);
 
   useTerminalStore.setState((state) => {

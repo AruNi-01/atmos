@@ -40,7 +40,7 @@ pub use text_capture::{
 };
 pub use title_hub::TerminalTitleUpdate;
 use title_hub::{title_hub, TitleHub, TitleIdentity};
-pub(crate) use title_hub::{TerminalStatusEvent, TerminalStatusSnapshot};
+pub(crate) use title_hub::{ProgramIdentity, TerminalStatusEvent, TerminalStatusSnapshot};
 pub use types::{
     AttachSessionParams, CapturePanePlainTextParams, CaptureSideContextParams,
     CapturedPanePlainText, CapturedSideContext, CreateSessionParams, CreateSimpleSessionParams,
@@ -238,12 +238,16 @@ impl TerminalService {
     pub async fn program_status_for_session(
         &self,
         session_id: &str,
-    ) -> Option<TerminalProgramStatus> {
+    ) -> (Option<TerminalProgramStatus>, Option<u64>) {
         let sessions = self.sessions.lock().await;
-        let handle = sessions.get(session_id)?;
-        self.titles
-            .lookup(&handle.workspace_id, handle.terminal_name.as_deref()?)?
-            .program_status
+        let Some((workspace, window)) = sessions
+            .get(session_id)
+            .and_then(|handle| Some((&handle.workspace_id, handle.terminal_name.as_deref()?)))
+        else {
+            return (None, None);
+        };
+        let (row, revision) = self.titles.snapshot(workspace, window);
+        (row.and_then(|row| row.program_status), Some(revision))
     }
 
     pub fn list_terminal_titles(&self) -> Vec<TerminalTitleUpdate> {
@@ -346,12 +350,12 @@ impl TerminalService {
         Ok(Some(ids))
     }
 
-    pub fn terminal_title_for(
+    pub fn terminal_title_snapshot(
         &self,
-        workspace_id: &str,
-        window_name: &str,
-    ) -> Option<TerminalTitleUpdate> {
-        self.titles.lookup(workspace_id, window_name)
+        workspace: &str,
+        window: &str,
+    ) -> (Option<TerminalTitleUpdate>, u64) {
+        self.titles.snapshot(workspace, window)
     }
 
     fn observe_terminal_output(

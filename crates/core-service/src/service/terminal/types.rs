@@ -214,6 +214,8 @@ pub enum TerminalResponse {
         snapshot: Option<TmuxPaneSnapshot>,
         #[serde(default)]
         program_status: Option<super::TerminalProgramStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// Terminal session attached (reconnected)
     TerminalAttached {
@@ -222,6 +224,8 @@ pub enum TerminalResponse {
         snapshot: Option<TmuxPaneSnapshot>,
         #[serde(default)]
         program_status: Option<super::TerminalProgramStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// Terminal output data
     TerminalOutput { session_id: String, data: String },

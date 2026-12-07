@@ -45,7 +45,7 @@ impl Drop for SessionWatch {
 }
 
 pub(super) enum WindowTarget<'a> {
-    Id(&'a str),
+    Attached { id: &'a str, name: Option<&'a str> },
     Name(&'a str),
 }
 
@@ -74,22 +74,42 @@ impl MouseModeWatchRegistry {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let windows = tmux.run_tmux_pub(&[
             "list-windows",
-            "-t",
-            &format!("={session}:"),
+            "-a",
             "-F",
-            "#{window_id}\t#{window_name}",
+            "#{session_name}\t#{window_id}\t#{window_name}",
         ])?;
-        let Some((window_id, window_name)) = windows
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find(|&(id, name)| match target {
-                WindowTarget::Id(expected) => id == expected,
-                WindowTarget::Name(expected) => name == expected,
+        let inventory = || {
+            windows.lines().filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                Some((fields.next()?, fields.next()?, fields.next()?))
             })
-        else {
+        };
+        let existing = inventory().find(|&(owner, id, name)| {
+            owner == session
+                && match target {
+                    WindowTarget::Attached { id: expected, .. } => id == expected,
+                    WindowTarget::Name(expected) => name == expected,
+                }
+        });
+        let (window_id, window_name) = if let Some((_, id, name)) = existing {
+            tmux.run_tmux_pub(&["kill-window", "-t", id])?;
+            (id, name)
+        } else if let WindowTarget::Attached {
+            id,
+            name: Some(name),
+        } = target
+        {
+            // A moved or linked window is still alive. A replacement with the
+            // same logical key owns its own hooks and side chats.
+            if inventory().any(|(owner, live_id, live_name)| {
+                live_id == id || (owner == session && live_name == name)
+            }) {
+                return Ok(false);
+            }
+            (id, name)
+        } else {
             return Ok(false);
         };
-        tmux.run_tmux_pub(&["kill-window", "-t", window_id])?;
         if let Some(watch) = sessions.get(session) {
             let mut panes = watch.panes.lock().unwrap_or_else(|e| e.into_inner());
             panes.retain(|_, pane| {
@@ -104,7 +124,13 @@ impl MouseModeWatchRegistry {
                 sessions.remove(session);
             }
         }
-        on_killed(window_name);
+        // tmux permits duplicate names. When the old window was still live,
+        // another physical window may already own the same logical pane key.
+        if !inventory()
+            .any(|(owner, id, name)| owner == session && id != window_id && name == window_name)
+        {
+            on_killed(window_name);
+        }
         Ok(true)
     }
 

@@ -257,6 +257,7 @@ export interface TerminalSnapshot {
 
 export interface WsTerminalCreated {
   type: "terminal_created";
+  revision?: number;
   session_id: string;
   workspace_id: string;
   snapshot?: TerminalSnapshot | null;
@@ -265,6 +266,7 @@ export interface WsTerminalCreated {
 
 export interface WsTerminalAttached {
   type: "terminal_attached";
+  revision?: number;
   session_id: string;
   workspace_id: string;
   snapshot?: TerminalSnapshot | null;

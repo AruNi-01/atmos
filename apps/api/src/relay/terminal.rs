@@ -373,20 +373,21 @@ async fn open_terminal(
         }
     };
 
+    let (program_status, revision) = terminal_service
+        .program_status_for_session(&session_id)
+        .await;
     let opened = if attached {
         TerminalResponse::TerminalAttached {
-            program_status: terminal_service
-                .program_status_for_session(&session_id)
-                .await,
+            program_status,
+            revision,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot,
         }
     } else {
         TerminalResponse::TerminalCreated {
-            program_status: terminal_service
-                .program_status_for_session(&session_id)
-                .await,
+            program_status,
+            revision,
             session_id: session_id.clone(),
             workspace_id: workspace_id.clone(),
             snapshot,

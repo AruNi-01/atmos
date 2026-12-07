@@ -656,17 +656,19 @@ fn resolve_reported_id<'a>(
     if let Some((id, _)) = agents.clone().find(|(id, _)| id.eq_ignore_ascii_case(app)) {
         return Some(id.to_owned());
     }
-    if let Some(reporter) = reported_apps()
-        .iter()
-        .find(|entry| entry.apps.iter().any(|alias| alias == app))
-    {
+    let runtime = executable_stem(app);
+    if let Some(reporter) = reported_apps().iter().find(|entry| {
+        entry
+            .apps
+            .iter()
+            .any(|alias| alias == app || alias == runtime)
+    }) {
         let id = agents
             .clone()
             .find(|(id, _)| id.eq_ignore_ascii_case(&reporter.id))
             .map_or(reporter.id.as_str(), |(id, _)| id);
         return Some(id.to_owned());
     }
-    let runtime = executable_stem(app);
     static VERSIONED_RUNTIME: OnceLock<regex::Regex> = OnceLock::new();
     let versioned = VERSIONED_RUNTIME.get_or_init(|| regex::Regex::new(concat!(
         "^(?:bun|deno|dotnet|go|java|lua|luajit|nodejs|node|npm|npx|perl|php|pipx|pip|",
@@ -2162,6 +2164,10 @@ mod tests {
         assert_eq!(lookup("helper.SH").as_deref(), Some("script"));
         assert_eq!(lookup("robot.exe").as_deref(), Some("my-agent"));
         assert!(resolve_reported_id("cmd.exe", [("commandcode", "cmd")].into_iter()).is_none());
+        assert_eq!(
+            resolve_reported_id("mcode.exe", [].into_iter()).as_deref(),
+            Some("minimax-code")
+        );
         assert!(lookup("not-a-robot").is_none());
         for (app, id) in [
             ("crush", "crush"),

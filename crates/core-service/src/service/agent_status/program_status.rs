@@ -14,8 +14,8 @@ use crate::service::automation::{
     enabled_session_agents, reported_agent_label, reported_terminal_agent_id, SessionAgentOption,
 };
 use crate::service::terminal::{
-    ProgramBlockKind, ProgramState, TerminalProgramStatus, TerminalService, TerminalStatusEvent,
-    TerminalStatusSnapshot, TerminalTitleUpdate,
+    ProgramBlockKind, ProgramIdentity, ProgramState, TerminalProgramStatus, TerminalService,
+    TerminalStatusEvent, TerminalStatusSnapshot, TerminalTitleUpdate,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,20 +271,46 @@ impl AgentStatusService {
             self.release_program(&pane, Release::Cleared);
             return;
         };
-        // Records are whole replacements. Keep a known foreground provider for an
-        // anonymous report without adding an app field to the protocol record.
-        let app = report.app.as_deref();
-        let provider = self.sessions.read().get(&pane).and_then(|session| {
-            let previous = session.program_status.as_ref()?;
-            (app.is_none() || previous.app.as_deref() == app)
-                .then(|| session.provider_id.clone())
-                .flatten()
-        });
-        let Some(provider) = provider.or_else(|| app.and_then(reported_terminal_agent_id)) else {
-            // Only an explicit foreign identity can suppress native hooks.
-            if app.is_some() {
-                self.release_program(&pane, Release::NonAgent);
+        // The host retains the reporter identity separately from the raw OSC
+        // record. A real shell launcher can identify an otherwise anonymous CLI.
+        let (app, reported) = match (report.app.as_deref(), &row.program_identity) {
+            (Some(app), _) => (Some(app), true),
+            (_, Some(ProgramIdentity::Reporter(app))) => (Some(app.as_str()), true),
+            (_, Some(ProgramIdentity::Foreground(command))) => {
+                // The shell title can include a runtime's first argument. Only
+                // the executable can corroborate an anonymous report.
+                let path = std::path::Path::new(command);
+                let executable = if path.is_absolute() {
+                    path.file_name().and_then(|part| part.to_str())
+                } else if command.contains(char::is_whitespace) {
+                    None
+                } else {
+                    command.rsplit(['/', '\\']).next()
+                };
+                (executable, false)
             }
+            (None, None) => (None, false),
+        };
+        let provider = app.and_then(|app| {
+            self.sessions
+                .read()
+                .get(&pane)
+                .and_then(|session| {
+                    (session.program_status.as_ref()?.app.as_deref() == Some(app))
+                        .then(|| session.provider_id.clone())
+                        .flatten()
+                })
+                .or_else(|| reported_terminal_agent_id(app))
+        });
+        let Some(provider) = provider else {
+            self.release_program(
+                &pane,
+                if reported {
+                    Release::NonAgent
+                } else {
+                    Release::Cleared
+                },
+            );
             return;
         };
         self.non_agent_programs.write().remove(&pane);
@@ -295,7 +321,9 @@ impl AgentStatusService {
             let previous = sessions.get(&pane);
             let state = occupancy(report, waiting);
             if previous.is_some_and(|row| {
-                row.program_status.as_ref() == Some(report) && row.state == state
+                row.program_status.as_ref() == Some(report)
+                    && row.state == state
+                    && row.provider_id.as_ref() == Some(&provider)
             }) {
                 return;
             }
@@ -451,6 +479,7 @@ mod tests {
         kind: Option<ProgramBlockKind>,
     ) -> TerminalTitleUpdate {
         TerminalTitleUpdate {
+            revision: 0,
             workspace_id: "workspace".into(),
             tmux_window_name: "1".into(),
             tmux_window_index: Some(1),
@@ -458,6 +487,7 @@ mod tests {
             osc_title: None,
             dynamic_title: None,
             session_title: None,
+            program_identity: None,
             program_status: Some(TerminalProgramStatus {
                 app: Some(app.into()),
                 state,
@@ -681,6 +711,7 @@ mod tests {
             assert!(service.bind_program_hook(PANE, AgentToolType::Pi, None, &ctx));
             let mut done = report("pi", ProgramState::Done, None);
             done.program_status.as_mut().unwrap().app = None;
+            done.program_identity = Some(ProgramIdentity::Reporter("pi".into()));
             service.apply_program(&done, true);
             let row = &service.get_all_sessions()[0];
             assert_eq!(row.provider_id.as_deref(), Some("pi"));

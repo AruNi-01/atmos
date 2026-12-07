@@ -61,6 +61,8 @@ export function mergeTerminalCandidateEntries(
   const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]));
   const serverEntries = candidates.map((candidate) => {
     const existingEntry = existingById.get(candidate.id);
+    // Versioned rows are complete host snapshots; absent title fields clear old topics.
+    const legacyTitles = candidate.revision === undefined ? existingEntry : undefined;
 
     return {
       id: candidate.id,
@@ -69,9 +71,18 @@ export function mergeTerminalCandidateEntries(
       sessionId: existingEntry?.sessionId ?? createMobileTerminalSessionId(workspaceId),
       tmuxWindowName: candidate.tmux_window_name ?? undefined,
       tmuxWindowIndex: candidate.tmux_window_index ?? undefined,
-      dynamicTitle: cleanTitle(candidate.dynamic_title) ?? existingEntry?.dynamicTitle,
-      oscTitle: cleanTitle(candidate.osc_title) ?? existingEntry?.oscTitle,
-      sessionOscTitle: cleanTitle(candidate.session_title) ?? existingEntry?.sessionOscTitle,
+      dynamicTitle:
+        candidate.dynamic_title === undefined
+          ? legacyTitles?.dynamicTitle
+          : cleanTitle(candidate.dynamic_title),
+      oscTitle:
+        candidate.osc_title === undefined
+          ? legacyTitles?.oscTitle
+          : cleanTitle(candidate.osc_title),
+      sessionOscTitle:
+        candidate.session_title === undefined
+          ? legacyTitles?.sessionOscTitle
+          : cleanTitle(candidate.session_title),
       programStatus: candidate.program_status ?? undefined,
       isNew: false,
     };

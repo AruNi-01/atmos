@@ -214,10 +214,15 @@ impl WsMessageService {
                 .or_else(|| session.terminal_name.clone())
                 .or_else(|| session.cwd.clone())
                 .unwrap_or_else(|| "Active terminal".to_string());
-            let stored_title = resolved_window_name.as_deref().and_then(|name| {
-                self.terminal_service
-                    .terminal_title_for(&workspace_id, name)
-            });
+            let (stored_title, revision) =
+                resolved_window_name
+                    .as_deref()
+                    .map_or((None, None), |name| {
+                        let (title, revision) = self
+                            .terminal_service
+                            .terminal_title_snapshot(&workspace_id, name);
+                        (title, Some(revision))
+                    });
 
             candidates.push(TerminalWorkspaceCandidate {
                 id: format!("session:{}", session.session_id),
@@ -237,6 +242,7 @@ impl WsMessageService {
                 source_pane_id: session.source_pane_id,
                 source_tmux_window_name: session.source_tmux_window_name,
                 active: true,
+                revision,
                 program_status: stored_title
                     .as_ref()
                     .and_then(|title| title.program_status.clone()),
@@ -273,9 +279,9 @@ impl WsMessageService {
                     .get_window_atmos_metadata(&session_name, *window_index)
                     .unwrap_or_default();
 
-                let stored_title = self
+                let (stored_title, revision) = self
                     .terminal_service
-                    .terminal_title_for(&workspace_id, window_name);
+                    .terminal_title_snapshot(&workspace_id, window_name);
                 candidates.push(TerminalWorkspaceCandidate {
                     id: format!("tmux:{}:{}", session_name, window_index),
                     workspace_id: workspace_id.clone(),
@@ -294,6 +300,7 @@ impl WsMessageService {
                     source_pane_id: metadata.source_pane_id,
                     source_tmux_window_name: metadata.source_tmux_window_name,
                     active: false,
+                    revision: Some(revision),
                     program_status: stored_title
                         .as_ref()
                         .and_then(|title| title.program_status.clone()),

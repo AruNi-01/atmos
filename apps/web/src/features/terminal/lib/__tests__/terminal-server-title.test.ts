@@ -28,6 +28,7 @@ const owners = [
 ];
 
 beforeEach(() => {
+  clearTerminalProgramStatuses();
   resetCachedDynamicTitlesForTests();
   useTerminalStore.setState(initialState, true);
   const workspacePanes: Record<string, Record<string, TerminalPaneProps>> = {};
@@ -231,6 +232,64 @@ it("restores a direct attach without replacing newer live reports or explicit cl
   expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("working");
   beginTerminalProgramAttach(pane)(null);
   expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
+});
+
+describe("ordering across the main and direct PTY sockets", () => {
+  const pane = "ws-1:1";
+  const working = { app: "pi", state: "working" } as const;
+  const done = { app: "pi", state: "done" } as const;
+  function main(revision: number, program_status: typeof working | typeof done | null) {
+    applyServerTerminalTitle({
+      workspace_id: "ws-1",
+      tmux_window_name: "1",
+      session_id: "main",
+      revision,
+      program_status,
+      session_title: program_status ? "Topic" : null,
+      osc_title: null,
+      dynamic_title: null,
+    });
+  }
+
+  for (const first of ["main", "pty"]) {
+    it(`restores a newer PTY snapshot over an old reconnect replay (${first} first)`, () => {
+      const attach = beginTerminalProgramAttach(pane);
+      if (first === "main") main(10, working);
+      attach(done, 12);
+      if (first === "pty") main(10, working);
+      expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
+      main(12, done);
+      expect(useTerminalProgramStatuses.getState().get(pane)?.oscTitle).toBe("Topic");
+    });
+
+    it(`keeps a newer live report over a delayed PTY snapshot (${first} first)`, () => {
+      const attach = beginTerminalProgramAttach(pane);
+      if (first === "main") main(13, done);
+      attach(working, 12);
+      if (first === "pty") main(13, done);
+      expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
+      main(10, working);
+      expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("done");
+    });
+
+    it(`does not resurrect an explicit clear from either socket (${first} first)`, () => {
+      const attach = beginTerminalProgramAttach(pane);
+      if (first === "main") main(15, null);
+      attach(working, 14);
+      if (first === "pty") main(15, null);
+      main(10, working);
+      expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
+      expect(readCachedOscTitle("ws-1", "1")).toBeUndefined();
+
+      const clearedAttach = beginTerminalProgramAttach(pane);
+      if (first === "main") main(16, done);
+      clearedAttach(null, 19);
+      if (first === "pty") main(16, done);
+      expect(useTerminalProgramStatuses.getState().has(pane)).toBe(false);
+      main(20, working);
+      expect(useTerminalProgramStatuses.getState().get(pane)?.state).toBe("working");
+    });
+  }
 });
 
 it("keeps live hook decisions and completion attention on the selected pane", () => {

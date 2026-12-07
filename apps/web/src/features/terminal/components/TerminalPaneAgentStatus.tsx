@@ -6,7 +6,7 @@ import {
   useTerminalProgramStatuses,
 } from "../store/terminal-program-status-store";
 import { AgentAttentionIndicator } from "@/features/agent/components/AgentAttentionIndicator";
-import { hasCompletedHookForPane } from "@/features/agent/store/agent-status-idle";
+import { hasPaneCompletion } from "@/features/agent/store/agent-status-idle";
 import { AgentStatusIndicator } from "@/features/agent/components/AgentStatusIndicator";
 import { useAgentAttentionStore } from "@/features/agent/store/agent-attention-store";
 import { AGENT_STATE, useAgentStatusStore } from "@/features/agent/store/agent-status-store";
@@ -29,10 +29,8 @@ export function TerminalPaneAgentStatus({
   // state, which would cause all windows in the same workspace to show RUNNING
   // whenever any one of them has an agent active.
   const paneState = useAgentStatusStore((s) => s.getAgentStateForPaneId(paneId));
-  const hookCompleted = useAgentStatusStore((s) => hasCompletedHookForPane(s.sessions, paneId));
-  const reportedDone = useAgentStatusStore(
-    (s) => s.sessions.get(paneId)?.program_status?.state === "done",
-  );
+  const hookCompleted = useAgentStatusStore((s) => hasPaneCompletion(s.sessions, paneId, "hook"));
+  const reportedDone = useAgentStatusStore((s) => hasPaneCompletion(s.sessions, paneId, "program"));
   const attentionReason = useAgentAttentionStore((s) => s.panes.get(paneId)?.reason ?? null);
 
   const status = useTerminalProgramStatuses((statuses) => statuses.get(paneId));

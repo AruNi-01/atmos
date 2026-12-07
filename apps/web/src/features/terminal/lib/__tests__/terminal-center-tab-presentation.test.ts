@@ -582,14 +582,16 @@ describe("reported pane identity", () => {
   });
 
   it("uses the reported identity for unconfigured agents and preserves terminal titles", () => {
-    const minimax = resolveTerminalCenterTabPresentation({ ...options, reportedApp: "mcode" });
-    expect(minimax.toolbarAgent).toMatchObject({
-      id: "minimax-code",
-      label: "MiniMax Code",
-      command: "",
-      iconType: "built-in",
-    });
-    expect(minimax.displayTitle).toBe("Release checklist");
+    for (const reportedApp of ["mcode", "MCODE.EXE", "mcode.cmd", "mcode.bat", "mcode.sh"]) {
+      const minimax = resolveTerminalCenterTabPresentation({ ...options, reportedApp });
+      expect(minimax.toolbarAgent).toMatchObject({
+        id: "minimax-code",
+        label: "MiniMax Code",
+        command: "",
+        iconType: "built-in",
+      });
+      expect(minimax.displayTitle).toBe("Release checklist");
+    }
     const named = resolveTerminalCenterTabPresentation({
       ...options,
       reportedApp: "goose",
@@ -604,7 +606,7 @@ describe("reported pane identity", () => {
       configuredAgents: [configured],
     });
     expect(overridden.toolbarAgent).toMatchObject(configured);
-    for (const app of ["hugo", "agent", "node", "cargo"]) {
+    for (const app of ["hugo", "agent", "node", "node.exe", "cmd.exe", "cargo"]) {
       expect(
         resolveTerminalCenterTabPresentation({ ...options, reportedApp: app }).toolbarAgent,
       ).toBeUndefined();
