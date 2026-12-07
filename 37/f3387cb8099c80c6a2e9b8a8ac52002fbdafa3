@@ -1,0 +1,42 @@
+specs/README.md
+  s_961933a4fec3f2::t_88dd3f9ac10966 167
+specs/APP/APP-086_changes-git-repositories/TEST.md
+  s_961933a4fec3f2::t_ffc0019a13098d 9-17
+  s_961933a4fec3f2::t_88dd3f9ac10966 1-8,18-46
+apps/web/src/features/git/components/ChangesDiscoverySkeleton.tsx
+  s_961933a4fec3f2::t_e619633fb2e912 1-5,7-15,17-24,29-46
+  s_961933a4fec3f2::t_8b837d6b6c19c5 6,25-28
+  s_961933a4fec3f2::t_0631e38019eeaa 16
+specs/APP/APP-086_changes-git-repositories/TECH.md
+  s_961933a4fec3f2::t_88dd3f9ac10966 1-19
+specs/APP/APP-086_changes-git-repositories/PRD.md
+  s_961933a4fec3f2::t_44bd28d9550ed7 9,11
+  s_961933a4fec3f2::t_88dd3f9ac10966 1-8,10,12-21
+specs/APP/APP-086_changes-git-repositories/BRAINSTORM.md
+  s_961933a4fec3f2::t_88dd3f9ac10966 1-33
+apps/web/src/app-shell/CenterExplorerLanding.tsx
+  s_961933a4fec3f2::t_e619633fb2e912 57,494-500
+  s_961933a4fec3f2::t_0584dfaa1bb5e8 501
+apps/web/src/app-shell/workspace-center-frame.tsx
+  s_961933a4fec3f2::t_e619633fb2e912 38,1296-1299,1319-1320
+  s_961933a4fec3f2::t_8b837d6b6c19c5 499-509,1300-1317
+apps/web/src/app-shell/sidebar/ChangesToolbar.tsx
+  s_961933a4fec3f2::t_e619633fb2e912 15,319,321-328,332-333,335
+  s_961933a4fec3f2::t_8b837d6b6c19c5 329-331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "37f3387cb8099c80c6a2e9b8a8ac52002fbdafa3",
+  "prompts": {},
+  "sessions": {
+    "s_961933a4fec3f2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24e7e-2da4-7de3-899a-08cabc727d3d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
