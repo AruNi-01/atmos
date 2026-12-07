@@ -13,6 +13,7 @@ import type {
 import {
   beginTerminalProgramAttach,
   getAttachedTerminalWindow,
+  retireMissingTerminalWindow,
 } from "../lib/terminal-server-title";
 import {
   findReplacementTerminalWindow,
@@ -319,6 +320,9 @@ export function useTerminalWebSocket({
                   isRetiredTerminalWindow(message.error, boundWindow)
                 ) {
                   retired.current = { id: boundWindow, error: message.error, scope };
+                  if (workspaceId && programWindowName && isComputerQueryScopeCurrent(scope)) {
+                    retireMissingTerminalWindow(workspaceId, programWindowName, boundWindow);
+                  }
                   finishAttach?.();
                   wsRef.current = null;
                   ws.close();

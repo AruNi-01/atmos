@@ -5,7 +5,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { useConnectionStore } from "@/features/connection/store/connection-store";
 import { useWebSocketStore } from "@/features/connection/hooks/use-websocket";
 import { useTerminalWebSocket } from "../../hooks/use-terminal-websocket";
-import { clearTerminalProgramStatuses, getAttachedTerminalWindow } from "../terminal-server-title";
+import {
+  applyServerTerminalTitle,
+  clearTerminalProgramStatuses,
+  getAttachedTerminalWindow,
+} from "../terminal-server-title";
+import { useTerminalProgramStatuses } from "../../store/terminal-program-status-store";
 
 const progress = new EventTarget();
 
@@ -150,12 +155,38 @@ domTest(
       expect(getAttachedTerminalWindow("w", "pane")).toBeUndefined();
       await act(async () => {
         ack("@1");
+        applyServerTerminalTitle({
+          workspace_id: "w",
+          tmux_window_name: "pane",
+          tmux_window_id: "@1",
+          session_id: "main",
+          revision: 10,
+          program_status: { app: "codex", state: "done" },
+          osc_title: "Retired topic",
+        });
         await reconnect();
         await until("socket", () => missing("@1"));
       });
       expect(socket().id).toBe("@2");
       expect(requests).toEqual([["terminal_workspace_candidates", { workspace_id: "w" }]]);
       await act(async () => {
+        ack("@2");
+        controls.disconnect();
+        applyServerTerminalTitle({
+          workspace_id: "w",
+          tmux_window_name: "pane",
+          tmux_window_id: "@1",
+          session_id: "main",
+          revision: 19,
+          program_status: { app: "codex", state: "done" },
+          osc_title: "Retired topic",
+        });
+      });
+      expect(useTerminalProgramStatuses.getState().get("w:pane")).toMatchObject({
+        state: "working",
+      });
+      await act(async () => {
+        controls.connect();
         ack("@2");
         await reconnect();
       });

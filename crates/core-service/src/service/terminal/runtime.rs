@@ -238,7 +238,7 @@ fn spawn_pty_reader(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_control_mode_tmux_session(
     session_id: String,
-    client_session: String,
+    client: core_engine::tmux::TmuxClientSession,
     pane_id: String,
     mouse_fallback: Option<Arc<TmuxEngine>>,
     socket_path: String,
@@ -248,7 +248,8 @@ pub(super) fn run_control_mode_tmux_session(
     output_tx: mpsc::UnboundedSender<Vec<u8>>,
     init_tx: oneshot::Sender<Result<String>>,
 ) {
-    if let Err(error) = wait_for_tmux_session(&client_session, &socket_path) {
+    let client_session = client.name();
+    if let Err(error) = wait_for_tmux_session(client_session, &socket_path) {
         let _ = init_tx.send(Err(error));
         return;
     }
@@ -267,7 +268,7 @@ pub(super) fn run_control_mode_tmux_session(
         .arg(&socket_path)
         .arg("attach-session")
         .arg("-t")
-        .arg(&client_session)
+        .arg(client_session)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -488,7 +489,7 @@ pub(super) fn run_control_mode_tmux_session(
     }
 
     let control_client_name =
-        match resolve_control_client_name(&socket_path, &client_session, child.id()) {
+        match resolve_control_client_name(&socket_path, client_session, child.id()) {
             Ok(name) => name,
             Err(error) => {
                 let _ = init_tx.send(Err(error));
@@ -631,7 +632,6 @@ pub(super) fn run_control_mode_tmux_session(
         let _ = handle.join();
     }
 
-    kill_tmux_client_session(&socket_path, &client_session);
     info!("tmux control session thread exited: {}", session_id);
 }
 
@@ -673,23 +673,6 @@ fn write_control_command(
     stdin.write_all(command.as_bytes())?;
     stdin.write_all(b"\n")?;
     stdin.flush()
-}
-
-fn kill_tmux_client_session(socket_path: &str, client_session: &str) {
-    let mut kill_cmd = std::process::Command::new(core_engine::tmux::tmux_bin_for_engine());
-    kill_cmd.args([
-        "-u",
-        "-f",
-        "/dev/null",
-        "-S",
-        socket_path,
-        "kill-session",
-        "-t",
-        client_session,
-    ]);
-    apply_utf8_env_to_tmux_command(&mut kill_cmd);
-    let _ = kill_cmd.output();
-    debug!("Killed tmux control client session: {}", client_session);
 }
 
 /// Run simple PTY session (NO tmux)

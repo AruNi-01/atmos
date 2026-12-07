@@ -7,6 +7,38 @@ use crate::error::{EngineError, Result};
 use super::locale::apply_utf8_env;
 use super::{TmuxEngine, TmuxPaneProcess, TmuxSessionInfo, TmuxWindowInfo};
 
+/// Owns the isolated session allocated for one terminal connection.
+#[must_use = "the isolated tmux session is released on drop"]
+pub struct TmuxClientSession {
+    tmux: TmuxEngine,
+    name: String,
+    session_id: String,
+    generation: String,
+}
+
+impl TmuxClientSession {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for TmuxClientSession {
+    fn drop(&mut self) {
+        // Numeric IDs are immutable within a server but restart at $0 on
+        // replacement. Evaluate the generation and kill in the same server.
+        let condition = format!("#{{==:#{{pid}}:#{{start_time}},{}}}", self.generation);
+        let release = format!("kill-session -t {}", self.session_id);
+        let _ = self.tmux.run_tmux(&[
+            "if-shell",
+            "-F",
+            "-t",
+            &self.session_id,
+            &condition,
+            &release,
+        ]);
+    }
+}
+
 /// Parse `tmux list-panes -a -F '#{session_name}\t#{window_index}\t#{pane_pid}'`.
 /// Unparseable lines are skipped so a single bad pane cannot fail the batch.
 pub fn parse_pane_processes(raw: &str) -> Vec<TmuxPaneProcess> {
@@ -251,18 +283,18 @@ impl TmuxEngine {
         target_session: &str,
         window_index: u32,
         new_session: &str,
+        expected_generation: &str,
         cols: u16,
         rows: u16,
-    ) -> Result<()> {
-        if self.session_exists(new_session)? {
-            return Ok(());
-        }
-
+    ) -> Result<TmuxClientSession> {
         let cols = cols.to_string();
         let rows = rows.to_string();
-        self.run_tmux(&[
+        let created = self.run_tmux(&[
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{session_id}\t#{pid}:#{start_time}",
             "-s",
             new_session,
             "-n",
@@ -272,9 +304,23 @@ impl TmuxEngine {
             "-y",
             &rows,
         ])?;
+        let (session_id, generation) = created.split_once('\t').ok_or_else(|| {
+            EngineError::Tmux("tmux did not report the allocated client session".into())
+        })?;
+        let client = TmuxClientSession {
+            tmux: self.clone(),
+            name: new_session.to_owned(),
+            session_id: session_id.to_owned(),
+            generation: generation.to_owned(),
+        };
+        if generation != expected_generation {
+            return Err(EngineError::Tmux(
+                "tmux server changed while creating the terminal client".into(),
+            ));
+        }
 
-        let source = format!("{}:{}", target_session, window_index);
-        let target = format!("{}:0", new_session);
+        let source = format!("={target_session}:{window_index}");
+        let target = format!("={new_session}:0");
         self.run_tmux(&["link-window", "-k", "-s", &source, "-t", &target])?;
         self.run_tmux(&["select-window", "-t", &target])?;
 
@@ -282,7 +328,7 @@ impl TmuxEngine {
             "Created tmux client session '{}' linked to '{}'",
             new_session, source
         );
-        Ok(())
+        Ok(client)
     }
 
     /// Select a specific window in a session

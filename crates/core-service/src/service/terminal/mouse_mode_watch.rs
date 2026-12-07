@@ -441,6 +441,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_client_attach_releases_only_its_own_session() {
+        if !TmuxEngine::check_installed() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("atms")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let engine = Arc::new(TmuxEngine::with_socket_dir(dir.path().into()));
+        let _server = ServerGuard(engine.clone());
+        let start = || {
+            engine
+                .run_tmux_pub(&["new-session", "-d", "-s", "master", "sleep", "30"])
+                .unwrap();
+            engine.server_generation().unwrap()
+        };
+        let create = |name, generation: &str, index| {
+            engine.create_window_client_session("master", index, name, generation, 80, 24)
+        };
+        let master = || {
+            engine
+                .run_tmux_pub(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "=master:0.0",
+                    "#{pane_id}:#{pane_pid}",
+                ])
+                .unwrap()
+        };
+        let client_id = || {
+            engine
+                .run_tmux_pub(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "=browser:0.0",
+                    "#{session_id}",
+                ])
+                .unwrap()
+        };
+        let old = start();
+        let retired = create("browser", &old, 0).unwrap();
+        let retired_id = client_id();
+        assert!(retired_id.starts_with('$'));
+        engine.run_tmux_pub(&["kill-server"]).unwrap();
+        let current = start();
+        assert_ne!(current, old);
+        let original_pane = master();
+        assert!(original_pane.starts_with('%'));
+        let active = create("browser", &current, 0).unwrap();
+        assert_eq!(client_id(), retired_id);
+        drop(retired);
+        assert!(engine.session_exists("=browser").unwrap());
+
+        // A pending attach allocates on the newer server, then notices the restart.
+        assert!(create("late", &old, 0).is_err());
+        assert!(!engine.session_exists("=late").unwrap());
+        // A failed link cleans the placeholder. A name collision is never adopted.
+        assert!(create("missing", &current, 999).is_err());
+        assert!(!engine.session_exists("=missing").unwrap());
+        assert!(create("browser", &current, 0).is_err());
+        assert!(engine.session_exists("=browser").unwrap());
+
+        engine.kill_session("=browser").unwrap();
+        let newer = create("browser", &current, 0).unwrap();
+        assert_ne!(client_id(), retired_id);
+        drop(active);
+        assert!(engine.session_exists("=browser").unwrap());
+
+        // The API request disappears while the real control client is initializing.
+        let (_, commands) = tokio::sync::mpsc::unbounded_channel();
+        let (output, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ready, cancelled) = tokio::sync::oneshot::channel();
+        drop(cancelled);
+        super::super::runtime::run_control_mode_tmux_session(
+            "cancelled".into(),
+            newer,
+            "%0".into(),
+            None,
+            engine.socket_file_path(),
+            80,
+            24,
+            commands,
+            output,
+            ready,
+        );
+        assert!(!engine.session_exists("=browser").unwrap());
+        assert_eq!(master(), original_pane);
+    }
+
     #[tokio::test]
     async fn destroy_kills_attached_window_after_its_index_is_reused() {
         use crate::service::terminal::{TerminalKind, TerminalService};
@@ -944,12 +1036,17 @@ mod tests {
         );
         // Disconnecting Atmos' actual linked browser session emits %window-close
         // even though its source window remains alive in the master session.
-        engine
-            .create_window_client_session("observed", index, "browser", 80, 24)
+        let browser = engine
+            .create_window_client_session(
+                "observed",
+                index,
+                "browser",
+                &engine.server_generation().unwrap(),
+                80,
+                24,
+            )
             .unwrap();
-        engine
-            .run_tmux_pub(&["kill-session", "-t", "=browser"])
-            .unwrap();
+        drop(browser);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(
             hub.lookup("ws", "hidden").unwrap().session_title.as_deref(),

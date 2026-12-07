@@ -103,3 +103,10 @@ A real WebSocket hook test covered permanent close, transient socket loss, a sin
 | Mobile       | Retaining a PTY across a change in physical identity evidence                                        | Cover legacy rows upgraded to physical window IDs alongside the reverse transition                        | Reviewed |
 
 Two simultaneous Web views of the same terminal now retain separate attachment lifetimes. The focused Web tests passed all 38 cases, including host switching and window replacement, and the full isolated mobile suite passed all 860 cases. On the current host, requests from older clients also capture a physical ID for linked tmux sessions. Simple PTYs have no tmux inventory entry.
+
+| Seventh review | Scope                                                                       | Verification                                                                                                          | Status   |
+| -------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------- |
+| Web            | Release the retired window snapshot when a view rebinds to a replacement    | Deliver an old-window report after the replacement ACK, then close or detach the new view                             | Reviewed |
+| Host           | Release only the isolated client session allocated by an interrupted attach | Exercise cancellation, partial creation and tmux restart with reused names and IDs, and check the master pane process | Reviewed |
+
+All 43 focused Web tests and 1,470 Rust tests passed. Repeated tests of the mounted WebSocket hook passed 24 times, and the host cleanup regression retained the original master pane PID.

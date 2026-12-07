@@ -24,12 +24,15 @@ type Attachment = {
   legacyUpdate: boolean;
 };
 const defaultView = {};
+let attachmentOrder = 0;
+type Retirement = number | { missingAt: number };
 type PaneFeed = {
   workspace: string;
   name: string;
   windows: Map<string, TitleUpdate>;
   attachments: Map<object, Attachment>;
   direct: Map<string, DirectReport>;
+  retired: Map<string, Retirement>;
   displayed?: string;
   revision?: number;
 };
@@ -39,7 +42,14 @@ function feedFor(workspace: string, name: string): PaneFeed {
   const paneId = stableAgentPaneId(workspace, name);
   let feed = feeds.get(paneId);
   if (!feed) {
-    feed = { workspace, name, windows: new Map(), attachments: new Map(), direct: new Map() };
+    feed = {
+      workspace,
+      name,
+      windows: new Map(),
+      attachments: new Map(),
+      direct: new Map(),
+      retired: new Map(),
+    };
     feeds.set(paneId, feed);
   }
   return feed;
@@ -49,7 +59,17 @@ function feedFor(workspace: string, name: string): PaneFeed {
 export function clearTerminalProgramStatuses(keepAttached = false) {
   const statuses = new Map(useTerminalProgramStatuses.getState());
   for (const [paneId, feed] of feeds) {
-    if (keepAttached && feed.attachments.size) continue;
+    if (keepAttached && feed.attachments.size) {
+      // A new main connection replays the current host, which can reuse physical IDs after restart.
+      for (const [id, marker] of feed.retired) {
+        if (typeof marker === "object") {
+          if (feed.displayed === id) statuses.delete(paneId);
+          forgetWindowSnapshot(feed, id);
+        }
+      }
+      feed.retired.clear();
+      continue;
+    }
     feeds.delete(paneId);
     statuses.delete(paneId);
   }
@@ -139,6 +159,55 @@ function reconcileAttachments(feed: PaneFeed, paneId: string) {
   if (latest) showUnbound(feed, paneId, latest);
 }
 
+function markReplaced(feed: PaneFeed, id: string, revision?: number) {
+  const prior = feed.retired.get(id);
+  if (typeof prior === "object") return;
+  feed.retired.set(
+    id,
+    Math.max(
+      revision ?? 0,
+      prior ?? 0,
+      feed.windows.get(id)?.revision ?? 0,
+      feed.direct.get(id)?.revision ?? 0,
+    ),
+  );
+}
+
+function missingWindow(workspace: string, id: string) {
+  for (const feed of feeds.values()) {
+    if (feed.workspace !== workspace) continue;
+    const marker = feed.retired.get(id);
+    if (typeof marker === "object") return marker;
+  }
+}
+
+/** A physical miss outranks any queued row, whose revision can predate the inventory read. */
+export function retireMissingTerminalWindow(workspace: string, name: string, id: string) {
+  const marker = { missingAt: attachmentOrder };
+  for (const [paneId, feed] of feeds) {
+    if (
+      feed.workspace !== workspace ||
+      (feed.name !== name &&
+        !feed.windows.has(id) &&
+        !feed.retired.has(id) &&
+        !boundWindows(feed).has(id))
+    )
+      continue;
+    feed.retired.set(id, marker);
+    releaseWindow(feed, id);
+    reconcileAttachments(feed, paneId);
+  }
+}
+
+function forgetWindowSnapshot(feed: PaneFeed, id: string) {
+  feed.windows.delete(id);
+  feed.direct.delete(id);
+  if (feed.displayed !== id) return;
+  clearTitles({ workspace_id: feed.workspace, tmux_window_name: feed.name, session_id: "" });
+  feed.displayed = undefined;
+  feed.revision = undefined;
+}
+
 function releaseWindow(feed: PaneFeed, id?: string) {
   if (!id || boundWindows(feed).has(id)) return;
   feed.direct.delete(id);
@@ -146,14 +215,10 @@ function releaseWindow(feed: PaneFeed, id?: string) {
   const claimedElsewhere = [...feeds.values()].some(
     (peer) => peer !== feed && peer.workspace === feed.workspace && boundWindows(peer).has(id),
   );
-  if (!claimedElsewhere && (!latest || latest.tmux_window_name === feed.name)) return;
-  feed.windows.delete(id);
-  if (feed.displayed === id) {
-    clearTitles({ workspace_id: feed.workspace, tmux_window_name: feed.name, session_id: "" });
-    feed.displayed = undefined;
-    feed.revision = undefined;
-  }
-  if (latest && !claimedElsewhere) applyServerTerminalTitle(latest);
+  const retired = feed.retired.has(id);
+  if (!retired && !claimedElsewhere && (!latest || latest.tmux_window_name === feed.name)) return;
+  forgetWindowSnapshot(feed, id);
+  if (latest && !retired && !claimedElsewhere) applyServerTerminalTitle(latest);
 }
 
 function adoptWindowReplay(feed: PaneFeed, id: string) {
@@ -182,6 +247,7 @@ export function beginTerminalProgramAttach(
   const paneId = stableAgentPaneId(workspace, name);
   const feed = feedFor(workspace, name);
   // A retry supersedes only this view's previous callback and retains its verified window.
+  const started = ++attachmentOrder;
   const ticket: Attachment = {
     ...feed.attachments.get(view),
     received: false,
@@ -190,22 +256,43 @@ export function beginTerminalProgramAttach(
   feed.attachments.set(view, ticket);
   return (status?: TerminalProgramStatus | null, revision?: number, windowId?: string | null) => {
     if (feed.attachments.get(view) !== ticket || feeds.get(paneId) !== feed) return;
-    if (status === undefined && !windowId) {
+    const detached = status === undefined && !windowId;
+    if (!detached && ticket.received) return;
+    const missing = windowId ? missingWindow(workspace, windowId) : undefined;
+    if (detached || (missing && started <= missing.missingAt)) {
       feed.attachments.delete(view);
       releaseWindow(feed, ticket.windowId);
       reconcileAttachments(feed, paneId);
       return;
     }
-    if (ticket.received) return;
     ticket.received = true;
+    if (windowId && missing) {
+      // A connection started after the host confirmed absence can verify a reused ID.
+      for (const peer of feeds.values()) {
+        if (peer.workspace !== workspace || peer.retired.get(windowId) !== missing) continue;
+        peer.retired.delete(windowId);
+        forgetWindowSnapshot(peer, windowId);
+      }
+    }
     const prior = ticket.windowId;
     ticket.windowId = windowId ?? undefined;
-    if (prior !== ticket.windowId) releaseWindow(feed, prior);
+    if (prior && prior !== ticket.windowId) {
+      const nativeName = feed.windows.get(prior)?.tmux_window_name;
+      if (
+        ticket.windowId &&
+        !boundWindows(feed).has(prior) &&
+        (!nativeName || nativeName === name)
+      ) {
+        markReplaced(feed, prior, revision);
+      }
+      releaseWindow(feed, prior);
+    }
     const direct =
       status !== undefined && (revision !== undefined || !ticket.legacyUpdate)
         ? { status, revision }
         : undefined;
     if (ticket.windowId) {
+      feed.retired.delete(ticket.windowId);
       adoptWindowReplay(feed, ticket.windowId);
       if (direct && isCurrent(revision, feed.direct.get(ticket.windowId)?.revision)) {
         feed.direct.set(ticket.windowId, direct);
@@ -243,6 +330,7 @@ export function applyServerTerminalTitle(update: TitleUpdate) {
   let bound = false;
   const id = update.tmux_window_id;
   if (id) {
+    if (missingWindow(workspace, id)) return;
     for (const feed of feeds.values()) {
       if (feed.workspace !== workspace || !boundWindows(feed).has(id)) continue;
       bound = true;
@@ -261,6 +349,11 @@ function receivePaneTitle(feed: PaneFeed, update: TitleUpdate) {
   const id = update.tmux_window_id;
   const owners = boundWindows(feed);
   if (id) {
+    const retired = feed.retired.get(id);
+    if (typeof retired === "number") {
+      if (update.revision !== undefined && update.revision > retired) feed.retired.delete(id);
+      else if (!owners.has(id)) return;
+    }
     if (!isCurrent(update.revision, feed.windows.get(id)?.revision)) return;
     feed.windows.set(id, update);
     if (

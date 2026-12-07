@@ -1304,8 +1304,8 @@ impl TerminalService {
         source_pane_id: Option<String>,
         source_tmux_window_name: Option<String>,
     ) -> Result<(mpsc::UnboundedReceiver<Vec<u8>>, String)> {
-        // Each WebSocket connection gets its own tmux client session, named after
-        // the ephemeral session_id UUID assigned by the frontend.
+        // Each attach attempt gets its own tmux client session, including a
+        // retry that supplies the same frontend session ID.
         //
         // WHY per-connection (not per-window):
         // Using a window-stable name caused multiple simultaneous clients (e.g. local
@@ -1324,16 +1324,11 @@ impl TerminalService {
         // by evict_conflicting_tmux_window_sessions() on reconnect, and by
         // cleanup_stale_client_sessions() on startup (both key on atmos_client_ prefix).
         //
-        // Format: atmos_client_{tmux_session}_w{window_index}_{session_id_prefix}
-        //
-        // {tmux_session} + _w{window_index} — human-readable context (which workspace/window).
-        // {session_id_prefix}               — first 8 chars of UUID, unique per connection.
-        let session_id_prefix = &session_id[..8.min(session_id.len())];
         let client_session_name = format!(
             "atmos_client_{}_w{}_{}",
             tmux_session.replace(':', "_"),
             window_index,
-            session_id_prefix.replace('-', "_"),
+            uuid::Uuid::new_v4().simple(),
         );
 
         let metadata = self.tmux_engine.run_tmux_pub(&[
@@ -1407,11 +1402,13 @@ impl TerminalService {
         };
 
         // Create an isolated one-window client session for this control client.
-        self.tmux_engine
+        let client_session = self
+            .tmux_engine
             .create_window_client_session(
                 &tmux_session,
                 window_index,
                 &client_session_name,
+                generation,
                 control_cols,
                 control_rows,
             )
@@ -1443,7 +1440,6 @@ impl TerminalService {
                 ));
             }
             _ => {
-                let _ = self.tmux_engine.kill_session(&client_session_name);
                 return Err(ServiceError::NotFound(format!(
                     "tmux pane {pane_id} is no longer linked"
                 )));
@@ -1487,7 +1483,6 @@ impl TerminalService {
         let (init_tx, init_rx) = oneshot::channel::<Result<String>>();
 
         let session_id_clone = session_id.clone();
-        let client_session_clone = client_session_name.clone();
         let pane_id_clone = pane_id.clone();
         let mouse_fallback = (!observing).then(|| self.tmux_engine.clone());
 
@@ -1495,7 +1490,7 @@ impl TerminalService {
         thread::spawn(move || {
             run_control_mode_tmux_session(
                 session_id_clone,
-                client_session_clone,
+                client_session,
                 pane_id_clone,
                 mouse_fallback,
                 socket_path,

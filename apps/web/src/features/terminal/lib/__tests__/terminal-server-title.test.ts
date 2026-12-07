@@ -18,6 +18,7 @@ import {
   beginTerminalProgramAttach,
   clearTerminalProgramStatuses,
   getAttachedTerminalWindow,
+  retireMissingTerminalWindow,
 } from "../terminal-server-title";
 import { terminalReattachUrl } from "../terminal-ws-url";
 import { hydratePersistedTab } from "../../store/terminal-store-helpers";
@@ -570,6 +571,99 @@ describe("same-name physical tmux windows", () => {
     send("@other", 101, other);
     expect(state()).toMatchObject(own);
     center();
+  });
+
+  it("retires a superseded same-name snapshot when the replacement closes, allowing fresh reports", () => {
+    const original = begin();
+    original(other, 4, "@old");
+    send("@old", 6, other);
+    const next = begin();
+    next(own, 14, "@new");
+    send("@old", 12, other);
+    next();
+    send("@old", 14, other);
+    expect(state()).toMatchObject(own);
+    expect(pane()?.oscTitle).toBeUndefined();
+    send("@unrelated", 3, other);
+    expect(pane()?.oscTitle).toBe("Topic @unrelated");
+    send("@unrelated", 15, null);
+    send("@old", 16, own);
+    expect(pane()?.oscTitle).toBe("Topic @old");
+  });
+
+  it("retains a verified sibling on its native alias during replacement until it releases the missing window", () => {
+    const center = begin();
+    center(other, 7, "@old");
+    send("@old", 8, other, "renamed");
+    const canvas = beginTerminalProgramAttach("ws-1", "renamed", {});
+    canvas(other, 8, "@old");
+    retireMissingTerminalWindow("ws-1", "1", "@old");
+    center();
+    const next = begin();
+    next(own, 20, "@new");
+    next();
+    expect(state()).toMatchObject(own);
+    canvas(other, 8, "@old");
+    expect(getAttachedTerminalWindow("ws-1", "renamed")).toBe("@old");
+    expect(useTerminalProgramStatuses.getState().get("ws-1:renamed")).toMatchObject(other);
+    canvas();
+    send("@old", 33, other, "renamed");
+    expect(useTerminalProgramStatuses.getState().has("ws-1:renamed")).toBe(false);
+    expect(state()).toMatchObject(own);
+  });
+
+  it("requires new owner proof after a verified disappearance, even for a queued newer revision or new alias", () => {
+    const old = begin();
+    old(other, 5, "@old");
+    send("@old", 10, other);
+    const pending = beginTerminalProgramAttach("ws-1", "pending", {});
+    retireMissingTerminalWindow("ws-1", "1", "@old");
+    old();
+    const next = begin();
+    next(own, 7, "@new");
+    send("@old", 12, other);
+    send("@old", 16, other, "another-name");
+    pending(other, 19, "@old");
+    next();
+    expect(state()).toMatchObject(own);
+    expect(useTerminalProgramStatuses.getState().has("ws-1:another-name")).toBe(false);
+    expect(getAttachedTerminalWindow("ws-1", "pending")).toBeUndefined();
+    const reused = beginTerminalProgramAttach("ws-1", "another-name", {});
+    reused(own, 22, "@old");
+    send("@old", 23, own, "another-name");
+    expect(useTerminalProgramStatuses.getState().get("ws-1:another-name")?.oscTitle).toBe(
+      "Topic @old",
+    );
+  });
+
+  it("drops cached state of a missing window when a surviving view crosses a main reconnect", () => {
+    const view = begin();
+    view(other, 9, "@old");
+    send("@old", 10, other);
+    retireMissingTerminalWindow("ws-1", "1", "@old");
+    clearTerminalProgramStatuses(true);
+    view();
+    expect(state()).toBeUndefined();
+    expect(pane()?.oscTitle).toBeUndefined();
+    send("@old", 12, own);
+    expect(state()).toMatchObject(own);
+  });
+
+  it("keeps ordinary detaches replayable and accepts a reused window ID on a new host connection", () => {
+    const detach = begin();
+    detach(other, 5, "@old");
+    send("@old", 6, other);
+    detach();
+    expect(pane()?.oscTitle).toBe("Topic @old");
+    const old = begin();
+    old(other, 6, "@old");
+    const next = begin();
+    next(own, 12, "@new");
+    clearTerminalProgramStatuses(true);
+    send("@old", 6, own);
+    next();
+    expect(state()).toMatchObject(own);
+    expect(pane()?.oscTitle).toBe("Topic @old");
   });
 
   it("pins retry by physical ID without carrying it into an explicit new window or a switched host", () => {
