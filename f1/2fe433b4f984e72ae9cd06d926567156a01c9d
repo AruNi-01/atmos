@@ -1,0 +1,30 @@
+apps/web/src/app-shell/__tests__/global-search-focus.test.ts
+  s_e7b86682b0aeed::t_e08e07d7781309 16-23
+apps/web/src/app-shell/__tests__/center-explorer-landing.test.ts
+  s_e7b86682b0aeed::t_6f27c552ccebb6 81-93
+crates/core-engine/src/fs/mod.rs
+  s_e7b86682b0aeed::t_6f27c552ccebb6 860-914,922-923
+  s_e7b86682b0aeed::t_0248cc2575d9cb 3,93,140,422,424,433,475,480-488,491-492,513-515,519-520,523-529,532-542
+  s_e7b86682b0aeed::t_e1a3201000c898 489-490,915-921
+apps/web/src/app-shell/GlobalSearch.tsx
+  s_e7b86682b0aeed::t_dc247b6bc2057e 22,29,241,494-495
+  s_e7b86682b0aeed::t_e08e07d7781309 235-240
+apps/web/src/app-shell/center-explorer-landing.ts
+  s_e7b86682b0aeed::t_0248cc2575d9cb 25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f12fe433b4f984e72ae9cd06d926567156a01c9d",
+  "prompts": {},
+  "sessions": {
+    "s_e7b86682b0aeed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24e73-0d82-7221-934a-39299083c258",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
