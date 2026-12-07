@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use core_engine::{TmuxPaneCapturePage, TmuxPaneSnapshot, TmuxWindowAtmosMetadata};
@@ -17,8 +17,9 @@ use super::text_capture::{
 };
 use super::{
     CapturePanePlainTextParams, CaptureSideContextParams, CapturedPanePlainText,
-    CapturedSideContext, SessionCommand, SessionDetail, SessionHandle, TerminalResourceRoot,
-    TerminalService, TerminalSideChatRecord, TerminalSideChatStatus, UpsertTerminalSideChatParams,
+    CapturedSideContext, SessionCommand, SessionDetail, SessionHandle, TerminalCandidateSource,
+    TerminalResourceRoot, TerminalService, TerminalSideChatRecord, TerminalSideChatStatus,
+    UpsertTerminalSideChatParams, WorkspaceTerminalCandidate,
 };
 
 impl TerminalService {
@@ -756,6 +757,114 @@ impl TerminalService {
             .iter()
             .map(|(id, handle)| handle.to_detail(id))
             .collect()
+    }
+
+    /// Return every active connection and one detached candidate per physical
+    /// window. A failed inventory leaves an active handle at its known position.
+    pub async fn workspace_candidates(
+        &self,
+        workspace: &str,
+        project_name: Option<&str>,
+        workspace_name: Option<&str>,
+    ) -> Vec<WorkspaceTerminalCandidate> {
+        let mut masters = self.workspace_tmux_masters(workspace).await;
+        if let Some((project, name)) = project_name.zip(workspace_name) {
+            let hint = self.tmux_engine.get_session_name_from_names(project, name);
+            if !masters.contains(&hint) {
+                masters.push(hint);
+            }
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, handle)| handle.workspace_id == workspace)
+            .map(|(id, handle)| handle.to_detail(id))
+            .collect();
+        let mut inventory = HashMap::new();
+        for master in &masters {
+            match self.tmux_engine.list_windows(master) {
+                Ok(mut windows) => {
+                    windows.sort_by_key(|window| window.index);
+                    inventory.insert(master.clone(), windows);
+                }
+                Err(error) => debug!(%master, %error, "tmux candidate inventory unavailable"),
+            }
+        }
+        let verified = self.verify_title_generation();
+        let snapshot = |name: &str, index: Option<u32>, id: Option<&str>| {
+            if !verified && id.is_some() {
+                return (None, None);
+            }
+            let (row, revision) = self.terminal_title_snapshot(workspace, name, index, id);
+            if !verified && row.as_ref().is_some_and(|r| r.tmux_window_id.is_some()) {
+                return (None, None);
+            }
+            (row, Some(revision))
+        };
+        let mut candidates = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_slots = HashSet::new();
+        for mut session in sessions {
+            if let Some(windows) = session
+                .tmux_session
+                .as_ref()
+                .and_then(|master| inventory.get(master))
+            {
+                if !session.refresh_tmux_position(windows) {
+                    continue;
+                }
+            }
+            if let Some(id) = &session.tmux_window_id {
+                seen_ids.insert(id.clone());
+            }
+            if let Some((master, index)) =
+                session.tmux_session.as_ref().zip(session.tmux_window_index)
+            {
+                seen_slots.insert((master.clone(), index));
+            }
+            let (title, revision) = session
+                .terminal_name
+                .as_deref()
+                .map_or((None, None), |name| {
+                    snapshot(
+                        name,
+                        session.tmux_window_index,
+                        session.tmux_window_id.as_deref(),
+                    )
+                });
+            candidates.push(WorkspaceTerminalCandidate {
+                source: TerminalCandidateSource::Active(session),
+                title,
+                revision,
+            });
+        }
+        for master in masters {
+            for window in inventory.remove(&master).into_iter().flatten() {
+                if seen_slots.contains(&(master.clone(), window.index))
+                    || !seen_ids.insert(window.id.clone())
+                {
+                    continue;
+                }
+                let metadata = self
+                    .tmux_engine
+                    .get_window_atmos_metadata(&master, window.index)
+                    .unwrap_or_default();
+                let (title, revision) =
+                    snapshot(&window.name, Some(window.index), Some(&window.id));
+                candidates.push(WorkspaceTerminalCandidate {
+                    source: TerminalCandidateSource::Detached {
+                        master: master.clone(),
+                        window,
+                        metadata,
+                    },
+                    title,
+                    revision,
+                });
+            }
+        }
+        candidates
     }
 
     /// Clone-only resource roots. PIDs stay inside this projection.

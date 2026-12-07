@@ -65,14 +65,7 @@ export function mergeTerminalCandidateEntries(
     candidates
       .filter((candidate) => {
         const prior = existingById.get(candidate.id);
-        return (
-          prior &&
-          !(
-            candidate.tmux_window_id &&
-            prior.tmuxWindowId &&
-            candidate.tmux_window_id !== prior.tmuxWindowId
-          )
-        );
+        return prior && (!prior.tmuxWindowId || candidate.tmux_window_id === prior.tmuxWindowId);
       })
       .map((candidate) => candidate.id),
   );

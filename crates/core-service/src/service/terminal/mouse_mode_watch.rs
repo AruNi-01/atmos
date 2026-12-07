@@ -194,11 +194,15 @@ impl MouseModeWatchRegistry {
                 retire_absent_panes(&tmux, session, &mut locked);
             }
             identity.tmux_window_id = Some(window_id.to_owned());
-            if let Some(pane) = locked.get_mut(&pane_id) {
-                pane.title.rebind(identity);
+            let resumed = locked.get_mut(&pane_id).is_some_and(|pane| {
+                if !pane.title.rebind(identity.clone()) {
+                    return false;
+                }
                 pane.window_index = index;
                 pane.window_id = window_id.to_owned();
-            } else {
+                true
+            });
+            if !resumed {
                 let title = self.titles.begin_stream(identity, &pane_id);
                 if !native_title.is_empty()
                     && tmux
@@ -591,8 +595,39 @@ mod tests {
                 cwd: None,
             })
         };
+        let ctx = AgentStatusContext {
+            pane_id: Some("ws:review".into()),
+            surface: AgentSurface::Terminal,
+            ..Default::default()
+        };
+        let permission = serde_json::json!({"hook_event_name":"PermissionRequest","tool_name":"bash","tool_use_id":"original","tool_input":{"command":"pwd"}});
+        hooks.handle_opencode_event(&permission, &ctx);
+        let Some(crate::HookPermissionOpen::Wait(mut wait)) =
+            hooks.open_permission_wait(&permission, crate::AgentToolType::Opencode, &ctx)
+        else {
+            panic!("the original unambiguous window should accept its approval");
+        };
         let (_a, _) = attach("client-a", "ws", &a).await.unwrap();
-        assert!(attach("foreign", "another-workspace", &a).await.is_err());
+        assert!(matches!(
+            wait.rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        hooks.handle_opencode_event(&permission, &ctx);
+        assert!(hooks
+            .open_permission_wait(&permission, crate::AgentToolType::Opencode, &ctx)
+            .is_none());
+        let foreign = attach("foreign", "another-workspace", &a)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(foreign.contains("no link in this workspace"));
+        let absent = attach("unknown", "ws", "@999999")
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(absent.contains("tmux window @999999 is absent from this workspace"));
         let topic = |id: &str, command: &str| {
             engine
                 .run_tmux_pub(&["send-keys", "-t", id, command, "Enter"])
@@ -637,11 +672,6 @@ mod tests {
                 .as_deref(),
             Some("Beta")
         );
-        let ctx = AgentStatusContext {
-            pane_id: Some("ws:review".into()),
-            surface: AgentSurface::Terminal,
-            ..Default::default()
-        };
         hooks.handle_claude_code_event(
             &serde_json::json!({"hook_event_name":"UserPromptSubmit"}),
             &ctx,
@@ -670,19 +700,36 @@ mod tests {
                 .tmux_window_index,
             Some(7)
         );
-        let master_windows = engine.list_windows(&legacy).unwrap();
-        let moved_clients: Vec<_> = service
-            .list_session_details()
-            .await
-            .into_iter()
-            .filter(|s| s.tmux_window_id.as_ref() == Some(&a))
+        let candidates = service.workspace_candidates("ws", None, None).await;
+        let moved: Vec<_> = candidates
+            .iter()
+            .filter_map(|candidate| match &candidate.source {
+                crate::service::terminal::TerminalCandidateSource::Active(client)
+                    if client.tmux_window_id.as_ref() == Some(&a) =>
+                {
+                    Some((client, &candidate.title))
+                }
+                _ => None,
+            })
             .collect();
-        assert_eq!(moved_clients.len(), 2);
-        for mut client in moved_clients {
-            assert!(client.refresh_tmux_position(&master_windows));
+        assert_eq!(moved.len(), 2);
+        for (client, title) in moved {
             assert_eq!(client.tmux_window_index, Some(7));
+            assert_eq!(title.as_ref().unwrap().osc_title.as_deref(), Some("Alpha"));
         }
         service.close_session("client-b").await.unwrap();
+        let candidates = service.workspace_candidates("ws", None, None).await;
+        let detached: Vec<_> =
+            candidates
+                .iter()
+                .filter_map(|candidate| match &candidate.source {
+                    crate::service::terminal::TerminalCandidateSource::Detached {
+                        window, ..
+                    } if window.name == "review" => Some(&window.id),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(detached, vec![&b]);
         topic(&b, "Beta done codex");
         let (_b2, _) = attach("resumed-b", "ws", &b).await.unwrap();
         restored(&service, "resumed-b", &b, ProgramState::Done).await;
@@ -707,7 +754,7 @@ mod tests {
             Some("Beta")
         );
         // On a restarted host the title is disk-only; a verified kill must retire it without any observer.
-        let cold = TitleHub::start(dir.path().join("titles.json"));
+        let cold = TitleHub::for_tmux(dir.path().join("titles.json"), &engine);
         assert!(cold
             .snapshot_for_target("ws", "review", Some(2), None, Some(&b))
             .0

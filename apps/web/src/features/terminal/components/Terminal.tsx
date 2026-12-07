@@ -749,7 +749,7 @@ const Terminal = ({
   const handleRetryAttach = useCallback(() => {
     setAttachError(null);
     setStatus("connecting");
-    disconnect();
+    disconnect(true);
     // Fresh connect after a failed attach; backend already retried a few times.
     connect();
   }, [connect, disconnect]);

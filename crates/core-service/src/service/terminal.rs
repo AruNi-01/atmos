@@ -44,8 +44,9 @@ pub(crate) use title_hub::{ProgramIdentity, TerminalStatusEvent, TerminalStatusS
 pub use types::{
     AttachSessionParams, CapturePanePlainTextParams, CaptureSideContextParams,
     CapturedPanePlainText, CapturedSideContext, CreateSessionParams, CreateSimpleSessionParams,
-    SessionDetail, SessionType, TerminalKind, TerminalMessage, TerminalResourceRoot,
-    TerminalResponse, TerminalSideChatRecord, TerminalSideChatStatus, UpsertTerminalSideChatParams,
+    SessionDetail, SessionType, TerminalCandidateSource, TerminalKind, TerminalMessage,
+    TerminalResourceRoot, TerminalResponse, TerminalSideChatRecord, TerminalSideChatStatus,
+    UpsertTerminalSideChatParams, WorkspaceTerminalCandidate,
 };
 use types::{SessionCommand, SessionHandle};
 
@@ -126,32 +127,7 @@ impl Default for TerminalService {
 impl TerminalService {
     /// Create a new terminal service
     pub fn new() -> Self {
-        // Install shell shims for dynamic terminal titles
-        let shims_dir = match core_engine::shims::ensure_installed() {
-            Ok(dir) => Some(dir),
-            Err(e) => {
-                warn!(
-                    "Failed to install shell shims (dynamic titles disabled): {}",
-                    e
-                );
-                None
-            }
-        };
-
-        let titles = title_hub();
-        Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            tmux_engine: Arc::new(TmuxEngine::new()),
-            default_cols: 120,
-            default_rows: 30,
-            creation_locks: Arc::new(Mutex::new(HashMap::new())),
-            shims_dir,
-            db: None,
-            agent_hooks: std::sync::RwLock::new(None),
-            mouse_mode_watches: Arc::new(MouseModeWatchRegistry::new(titles.clone())),
-            run_log_tee: Arc::new(RunLogTee::new()),
-            titles,
-        }
+        Self::new_internal(None, None)
     }
 
     pub fn new_with_db(db: Arc<DatabaseConnection>) -> Self {
@@ -260,12 +236,37 @@ impl TerminalService {
         )
     }
 
-    pub(crate) fn ambiguous_hook_pane(&self, pane: &str) -> bool {
-        self.titles.is_ambiguous(pane)
+    pub(crate) fn observe_hook_ambiguity(
+        &self,
+        status: &Arc<super::agent_status::AgentStatusService>,
+    ) {
+        self.titles.observe_hook_ambiguity(status);
+    }
+
+    pub(crate) fn with_hook_ambiguity<T>(
+        &self,
+        pane: &str,
+        ambiguous: bool,
+        apply: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.titles.with_hook_ambiguity(pane, ambiguous, apply)
+    }
+
+    fn verify_title_generation(&self) -> bool {
+        let Some(generation) = self.tmux_engine.server_generation() else {
+            return false;
+        };
+        self.titles.observe_server_generation(&generation);
+        true
     }
 
     pub fn list_terminal_titles(&self) -> Vec<TerminalTitleUpdate> {
-        self.titles.list()
+        let verified = self.verify_title_generation();
+        self.titles
+            .list()
+            .into_iter()
+            .filter(|row| verified || row.tmux_window_id.is_none())
+            .collect()
     }
 
     /// Panes whose dynamic title is a path or a non-agent command.
@@ -368,7 +369,7 @@ impl TerminalService {
         Ok(Some(ids))
     }
 
-    pub fn terminal_title_snapshot(
+    fn terminal_title_snapshot(
         &self,
         workspace: &str,
         window: &str,
@@ -448,10 +449,11 @@ impl TerminalService {
             }
         };
 
-        let titles = title_hub();
+        let tmux_engine = tmux_engine.unwrap_or_else(|| Arc::new(TmuxEngine::new()));
+        let titles = title_hub(&tmux_engine);
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            tmux_engine: tmux_engine.unwrap_or_else(|| Arc::new(TmuxEngine::new())),
+            tmux_engine,
             default_cols: 120,
             default_rows: 30,
             creation_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -554,7 +556,7 @@ impl TerminalService {
 
     /// Known master links for this workspace, including the older workspace-ID
     /// name and masters still serving a detached or active client.
-    pub async fn workspace_tmux_masters(&self, workspace: &str) -> Vec<String> {
+    async fn workspace_tmux_masters(&self, workspace: &str) -> Vec<String> {
         let mut masters = vec![self.tmux_engine.get_session_name(workspace)];
         masters.extend(self.database_master(workspace).await);
         masters.extend(self.mouse_mode_watches.observed_masters(workspace));
@@ -1171,16 +1173,19 @@ impl TerminalService {
         workspace: &str,
         window_id: &str,
     ) -> Result<(String, core_engine::tmux::TmuxWindowInfo)> {
-        for master in self.workspace_tmux_masters(workspace).await {
-            if let Ok(windows) = self.tmux_engine.list_windows(&master) {
-                if let Some(window) = windows.into_iter().find(|w| w.id == window_id) {
-                    return Ok((master, window));
-                }
-            }
+        let masters = self.workspace_tmux_masters(workspace).await;
+        let links = self.tmux_engine.window_links(window_id)?;
+        if links.is_empty() {
+            return Err(ServiceError::NotFound(format!(
+                "tmux window {window_id} is absent from this workspace"
+            )));
         }
-        Err(ServiceError::NotFound(format!(
-            "tmux window {window_id} is absent from this workspace"
-        )))
+        links
+            .into_iter()
+            .find(|(owner, _)| masters.contains(owner))
+            .ok_or_else(|| {
+                ServiceError::NotFound("tmux window has no link in this workspace".into())
+            })
     }
 
     /// Internal version of attach_session that doesn't acquire the workspace lock
@@ -1334,9 +1339,9 @@ impl TerminalService {
             "-p",
             "-t",
             &format!("={tmux_session}:{window_index}.0"),
-            "#{pane_id}\t#{window_id}\t#{window_name}",
+            "#{pane_id}\t#{window_id}\t#{pid}:#{start_time}\t#{window_name}",
         ])?;
-        let mut fields = metadata.splitn(3, '\t');
+        let mut fields = metadata.splitn(4, '\t');
         let pane_id = fields.next().unwrap_or_default().to_owned();
         let window_id = fields.next().unwrap_or_default().to_owned();
         if pane_id.is_empty()
@@ -1348,6 +1353,9 @@ impl TerminalService {
             return Err(ServiceError::NotFound(
                 "tmux window is no longer at this index".into(),
             ));
+        }
+        if let Some(generation) = fields.next().filter(|value| *value != ":") {
+            self.titles.observe_server_generation(generation);
         }
         let terminal_name = fields
             .next()

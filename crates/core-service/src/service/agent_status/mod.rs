@@ -397,6 +397,8 @@ pub struct AgentStatusService {
     pub(crate) sessions: RwLock<HashMap<String, AgentStatusRecord>>,
     /// Current reporting programs which do not identify any registered Agent.
     non_agent_programs: RwLock<HashSet<String>>,
+    /// Last ownership change for panes with a queued pre-collision OSC update.
+    hook_ownership_revisions: Mutex<HashMap<String, u64>>,
     /// Observer turn history. Outlives idle session-row sweep.
     activity: RwLock<HashMap<String, AgentActivity>>,
     /// Sticky attention latches keyed by stable pane id (`{context}:{tmux_window}`).
@@ -619,6 +621,7 @@ impl AgentStatusService {
         Self {
             sessions: RwLock::new(HashMap::new()),
             non_agent_programs: RwLock::new(HashSet::new()),
+            hook_ownership_revisions: Mutex::new(HashMap::new()),
             activity: RwLock::new(HashMap::new()),
             attention: RwLock::new(HashMap::new()),
             summaries: RwLock::new(HashMap::new()),

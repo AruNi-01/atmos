@@ -88,19 +88,18 @@ pub fn preferred_existing_session_name(
 }
 
 pub(super) fn parse_tmux_window_list(output: &str) -> Vec<TmuxWindowInfo> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(5, '\t');
-            Some(TmuxWindowInfo {
-                id: fields.next()?.to_owned(),
-                index: fields.next()?.parse().ok()?,
-                active: fields.next()? == "1",
-                panes: fields.next()?.parse().ok()?,
-                name: fields.next()?.to_owned(),
-            })
-        })
-        .collect()
+    output.lines().filter_map(parse_tmux_window).collect()
+}
+
+fn parse_tmux_window(line: &str) -> Option<TmuxWindowInfo> {
+    let mut fields = line.splitn(5, '\t');
+    Some(TmuxWindowInfo {
+        id: fields.next()?.to_owned(),
+        index: fields.next()?.parse().ok()?,
+        active: fields.next()? == "1",
+        panes: fields.next()?.parse().ok()?,
+        name: fields.next()?.to_owned(),
+    })
 }
 
 fn sanitize_session_component(value: &str) -> String {
@@ -431,6 +430,14 @@ impl TmuxEngine {
         }
     }
 
+    pub fn server_generation(&self) -> Option<String> {
+        let generation = self
+            .run_tmux(&["display-message", "-p", "#{pid}:#{start_time}"])
+            .ok()?;
+        let (pid, start) = generation.split_once(':')?;
+        (pid.parse::<u32>().is_ok() && start.parse::<u64>().is_ok()).then_some(generation)
+    }
+
     /// Get the tmux server PID (if running)
     pub fn get_server_pid(&self) -> Option<u32> {
         self.run_tmux(&["display-message", "-p", "#{pid}"])
@@ -501,6 +508,26 @@ impl TmuxEngine {
             "#{session_name}\t#{window_name}",
         ])?;
         Ok(parse_all_windows(&output))
+    }
+
+    /// Resolve links to one server-wide window in one inventory. An empty list
+    /// is authoritative only when tmux successfully reported its windows.
+    pub fn window_links(&self, window_id: &str) -> Result<Vec<(String, TmuxWindowInfo)>> {
+        let raw = self.run_tmux_raw(&[
+            "list-windows", "-a", "-F",
+            "#{session_name}\t#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_name}",
+        ])?;
+        let mut links = Vec::new();
+        for line in raw.lines() {
+            let (master, window) = line
+                .split_once('\t')
+                .and_then(|(master, fields)| Some((master, parse_tmux_window(fields)?)))
+                .ok_or_else(|| EngineError::Tmux("invalid tmux window inventory".into()))?;
+            if window.id == window_id {
+                links.push((master.to_owned(), window));
+            }
+        }
+        Ok(links)
     }
 
     /// List windows in a session

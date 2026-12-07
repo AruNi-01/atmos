@@ -141,22 +141,49 @@ pub struct SessionDetail {
     pub uptime_secs: u64,
 }
 
+/// A live attachment or a detached master window available for reconnection.
+pub enum TerminalCandidateSource {
+    Active(SessionDetail),
+    Detached {
+        master: String,
+        window: core_engine::TmuxWindowInfo,
+        metadata: core_engine::TmuxWindowAtmosMetadata,
+    },
+}
+
+pub struct WorkspaceTerminalCandidate {
+    pub source: TerminalCandidateSource,
+    pub title: Option<super::TerminalTitleUpdate>,
+    pub revision: Option<u64>,
+}
+
 impl SessionDetail {
     /// Session handles keep their original link. Project its current position
     /// in the master, where the original index may now refer to a sibling.
-    pub fn refresh_tmux_position(&mut self, windows: &[core_engine::TmuxWindowInfo]) -> bool {
-        if let Some(id) = &self.tmux_window_id {
-            let Some(window) = windows.iter().find(|w| &w.id == id) else {
+    pub(super) fn refresh_tmux_position(
+        &mut self,
+        windows: &[core_engine::TmuxWindowInfo],
+    ) -> bool {
+        let window = if let Some(id) = &self.tmux_window_id {
+            windows.iter().find(|w| &w.id == id)
+        } else if let Some(name) = &self.terminal_name {
+            let mut matching = windows.iter().filter(|w| &w.name == name);
+            let first = matching.next();
+            if matching.next().is_some() {
                 return false;
-            };
-            self.tmux_window_index = Some(window.index);
-            self.terminal_name = Some(window.name.clone());
-        } else if self.terminal_name.is_none() {
-            self.terminal_name = windows
+            }
+            first
+        } else {
+            windows
                 .iter()
                 .find(|w| Some(w.index) == self.tmux_window_index)
-                .map(|w| w.name.clone());
-        }
+        };
+        let Some(window) = window else {
+            return false;
+        };
+        self.tmux_window_id = Some(window.id.clone());
+        self.tmux_window_index = Some(window.index);
+        self.terminal_name = Some(window.name.clone());
         true
     }
 }
@@ -488,6 +515,31 @@ mod tests {
             created_at: Instant::now(),
             simple_root_pid,
         }
+    }
+
+    #[test]
+    fn legacy_named_handle_moves_with_its_unique_window_and_rejects_duplicates() {
+        let window = |id: &str, index, name: &str| core_engine::TmuxWindowInfo {
+            id: id.into(),
+            index,
+            name: name.into(),
+            panes: 1,
+            active: false,
+        };
+        let mut session = sample_handle(None).to_detail("legacy");
+        session.tmux_window_index = Some(2);
+        let windows = [window("@7", 2, "sibling"), window("@8", 3, "run-1")];
+        let original = session.clone();
+        assert!(session.refresh_tmux_position(&windows));
+        assert_eq!(session.tmux_window_index, Some(3));
+        assert_eq!(session.tmux_window_id.as_deref(), Some("@8"));
+        let mut ambiguous = original.clone();
+        assert!(
+            !ambiguous.refresh_tmux_position(&[window("@8", 3, "run-1"), window("@7", 2, "run-1")])
+        );
+        assert!(!original
+            .clone()
+            .refresh_tmux_position(&[window("@7", 2, "sibling")]));
     }
 
     #[test]

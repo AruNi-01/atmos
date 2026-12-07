@@ -432,13 +432,38 @@ describe("same-name physical tmux windows", () => {
     send("@own", 13, own, "renamed");
     attach(other, 11, "@own");
     expect(state()).toMatchObject(own);
+    expect(useTerminalProgramStatuses.getState().has("ws-1:renamed")).toBe(false);
+    expect(readCachedOscTitle("ws-1", "renamed")).toBeUndefined();
     send("@own", 12, null);
     send("@other", 20, other);
     expect(pane()?.oscTitle).toBe("Topic @own");
     send("@own", 15, other, "renamed");
     expect(state()).toMatchObject(other);
+    expect(useTerminalProgramStatuses.getState().has("ws-1:renamed")).toBe(false);
+    expect(readCachedOscTitle("ws-1", "renamed")).toBeUndefined();
+    attach();
+    expect(getAttachedTerminalWindow("ws-1", "1")).toBeUndefined();
+    expect(state()?.oscTitle).toBe("Topic @other");
+    expect(useTerminalProgramStatuses.getState().get("ws-1:renamed")?.oscTitle).toBe("Topic @own");
   });
 
+  it("distinguishes an empty old-host window from one with omitted title fields", () => {
+    send("@1", 2, own);
+    const clear = {
+      workspace_id: "ws-1",
+      tmux_window_name: "1",
+      tmux_window_id: "@2",
+      session_id: "old",
+      osc_title: null,
+      dynamic_title: null,
+      session_title: null,
+    };
+    applyServerTerminalTitle(clear);
+    expect(state()).toMatchObject(own);
+    expect(pane()?.oscTitle).toBe("Topic @1");
+    applyServerTerminalTitle({ ...clear, session_title: undefined, dynamic_title: "codex" });
+    expect(state()).toBeUndefined();
+  });
   it("drops a provisional sibling title when the PTY identifies a different window", () => {
     send("@other", 90, other);
     expect(pane()?.oscTitle).toBe("Topic @other");

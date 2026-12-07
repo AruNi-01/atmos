@@ -93,3 +93,16 @@ export const useTerminalStore = create<TerminalState>((set) => ({
       activeEntryIdByWorkspaceId: {},
     }),
 }));
+
+/** A reconnect or late acknowledgement must address the currently selected PTY. */
+export function selectedTerminalForConnection(
+  workspaceId: string,
+  entryId: string,
+  sessionId: string,
+) {
+  const state = useTerminalStore.getState();
+  if (state.activeEntryIdByWorkspaceId[workspaceId] !== entryId) return;
+  return state.entriesByWorkspaceId[workspaceId]?.find(
+    (entry) => entry.id === entryId && (entry.sessionId ?? entry.id) === sessionId,
+  );
+}

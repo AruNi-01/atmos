@@ -5,7 +5,7 @@ import type { TerminalWorkspaceCandidate as Candidate } from "@atmos/api-types/w
 import type { MobileWsClient } from "@/api/mobile-ws-client";
 import { resetTerminalPaneSnapshots, terminalPaneSnapshots } from "@/api/terminal-pane-snapshots";
 import { mergeTerminalCandidateEntries } from "@/features/terminal/terminal-selection";
-import { useTerminalStore } from "@/stores/terminal-store";
+import { selectedTerminalForConnection, useTerminalStore } from "@/stores/terminal-store";
 import { observeTerminalTitleUpdates } from "./terminal-title-updates";
 
 const owner: Candidate = {
@@ -47,12 +47,21 @@ function setup(rows: Candidate[]) {
   store.clearAll();
   store.setEntries("ws", mergeTerminalCandidateEntries("ws", rows, []));
   store.setActiveEntry("ws", rows[0]!.id);
-  const stop = observeTerminalTitleUpdates(client, queries, () => "srv");
+  let time = 0;
+  const stop = observeTerminalTitleUpdates(
+    client,
+    queries,
+    () => "srv",
+    () => time,
+  );
   return {
     queries,
     client,
     store,
     reads,
+    advance(ms: number) {
+      time += ms;
+    },
     emit: (row: Partial<Candidate>) =>
       listener?.({
         type: "notification",
@@ -98,6 +107,45 @@ test("a live rebind automatically refreshes the open terminal, retains selection
     h.queries.getQueryData<{ byWorkspaceId: Record<string, Candidate[]> }>(inboxKey)?.byWorkspaceId
       .ws?.[0]?.program_status,
   ).toEqual(done);
+  h.close();
+});
+
+test("reconnect reads the selected PTY immediately and retires a physically unidentified replacement", () => {
+  const h = setup([owner]);
+  const attached = h.visible()[0]!;
+  const current = () => selectedTerminalForConnection("ws", attached.id, attached.sessionId!);
+  h.store.updateEntry("ws", attached.id, { tmuxWindowId: "@99", tmuxWindowIndex: 8 });
+  expect(current()).toMatchObject({ tmuxWindowId: "@99", tmuxWindowIndex: 8 });
+  // Switching to an older host at the same address cannot establish physical continuity.
+  const legacy = { ...owner, tmux_window_id: undefined, revision: undefined, osc_title: undefined };
+  const replaced = mergeTerminalCandidateEntries("ws", [legacy], h.visible());
+  h.store.setEntries("ws", replaced);
+  expect(current()).toBeUndefined();
+  expect(replaced[0]?.oscTitle).toBeUndefined();
+  expect(replaced[0]?.sessionId).not.toBe(attached.sessionId);
+  expect(mergeTerminalCandidateEntries("ws", [legacy], replaced)[0]?.sessionId).toBe(
+    replaced[0]?.sessionId,
+  );
+  h.close();
+});
+
+test("identical legacy reports reuse a negative lookup and can discover a later genuine move", async () => {
+  const legacy = { ...owner, revision: undefined, tmux_window_id: undefined };
+  const moved = { ...legacy, tmux_window_index: 6 };
+  const h = setup([legacy]);
+  h.emit(moved);
+  await h.resolve([legacy]);
+  h.emit(moved);
+  h.emit(moved);
+  expect(h.reads).toHaveLength(1);
+  h.emit({ ...moved, program_status: waiting });
+  expect(h.reads).toHaveLength(2);
+  await h.resolve([legacy], 1);
+  h.advance(16_000);
+  h.emit({ ...moved, program_status: waiting });
+  expect(h.reads).toHaveLength(3);
+  await h.resolve([{ ...moved, program_status: undefined }], 2);
+  expect(h.visible()[0]).toMatchObject({ tmuxWindowIndex: 6, programStatus: waiting });
   h.close();
 });
 

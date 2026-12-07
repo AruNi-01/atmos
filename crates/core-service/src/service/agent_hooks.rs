@@ -113,13 +113,14 @@ impl AgentHooksService {
         self
     }
 
-    fn ambiguous_terminal(&self, ctx: &AgentStatusContext) -> bool {
-        ctx.surface != AgentSurface::Chat
-            && ctx.pane_id.as_deref().is_some_and(|pane| {
-                self.terminal
-                    .upgrade()
-                    .is_some_and(|terminal| terminal.ambiguous_hook_pane(pane))
-            })
+    fn with_hook_owner<T>(&self, ctx: &AgentStatusContext, apply: impl FnOnce() -> T) -> Option<T> {
+        if ctx.surface != AgentSurface::Chat {
+            if let (Some(pane), Some(terminal)) = (ctx.pane_id.as_deref(), self.terminal.upgrade())
+            {
+                return terminal.with_hook_ambiguity(pane, false, apply);
+            }
+        }
+        Some(apply())
     }
 
     fn handle_terminal_event(
@@ -129,10 +130,10 @@ impl AgentHooksService {
         tool: AgentToolType,
         handler: impl FnOnce(&AgentStatusService, &Value, &AgentStatusContext),
     ) {
-        if !self.ambiguous_terminal(ctx) {
+        self.with_hook_owner(ctx, || {
             handler(&self.status, payload, ctx);
             self.observe(payload, tool, ctx);
-        }
+        });
     }
 
     fn observe(&self, payload: &Value, tool: AgentToolType, ctx: &AgentStatusContext) {
@@ -182,10 +183,10 @@ impl AgentHooksService {
         tool: AgentToolType,
         ctx: &AgentStatusContext,
     ) -> Option<HookPermissionOpen> {
-        if ctx.surface == AgentSurface::Chat || self.ambiguous_terminal(ctx) {
+        if ctx.surface == AgentSurface::Chat {
             return None;
         }
-        match hook_decision_gate(tool, payload) {
+        self.with_hook_owner(ctx, || match hook_decision_gate(tool, payload) {
             HookDecisionGate::Ignore => None,
             HookDecisionGate::Release => Some(HookPermissionOpen::Immediate(serde_json::json!({}))),
             HookDecisionGate::Hold => {
@@ -194,7 +195,8 @@ impl AgentHooksService {
                     .open_permission_wait(&resolve_session_id(payload, tool, ctx), &request_id)
                     .map(HookPermissionOpen::Wait)
             }
-        }
+        })
+        .flatten()
     }
 
     pub fn handle_claude_code_event(&self, payload: &Value, ctx: &AgentStatusContext) {
@@ -213,32 +215,28 @@ impl AgentHooksService {
     pub fn handle_cursor_event(&self, payload: &Value, ctx: &AgentStatusContext) {
         // Cursor can deliver its background sessionStart concurrently with prompt submission.
         // Bind the native session and update occupancy together before accepting the next hook.
-        if self.ambiguous_terminal(ctx) {
-            return;
-        }
         let _guard = self.cursor_events.lock();
-        // Cursor may finish an older parallel tool while the current shell is asking.
-        match cursor::scope(&self.status, payload, ctx) {
-            cursor::Scope::Stale => return,
-            cursor::Scope::ParallelTool(updated) => {
-                self.observe(payload, AgentToolType::Cursor, ctx);
-                if let (Some(tools), Some(pane), Some(terminal)) =
-                    (updated, ctx.pane_id.as_deref(), self.terminal.upgrade())
-                {
-                    terminal.watch_cursor_shell(pane, Some(tools), &self.status);
+        let watch = self
+            .with_hook_owner(ctx, || match cursor::scope(&self.status, payload, ctx) {
+                cursor::Scope::Stale => None,
+                cursor::Scope::ParallelTool(updated) => {
+                    self.observe(payload, AgentToolType::Cursor, ctx);
+                    updated.map(Some)
                 }
-                return;
-            }
-            cursor::Scope::Current => {}
-        }
-        if cursor::handle_event(&self.status, payload, ctx) {
-            self.observe(payload, AgentToolType::Cursor, ctx);
-            if let (Some(pane), Some(terminal)) = (ctx.pane_id.as_deref(), self.terminal.upgrade())
-            {
-                if cursor::replaces_shell_watch(payload) {
-                    terminal.watch_cursor_shell(pane, cursor::shell_tool(payload), &self.status);
+                cursor::Scope::Current => {
+                    if !cursor::handle_event(&self.status, payload, ctx) {
+                        return None;
+                    }
+                    self.observe(payload, AgentToolType::Cursor, ctx);
+                    cursor::replaces_shell_watch(payload).then(|| cursor::shell_tool(payload))
                 }
-            }
+            })
+            .flatten();
+        // The watch validates the physical observer again and takes the title hub's pane lock.
+        if let (Some(tools), Some(pane), Some(terminal)) =
+            (watch, ctx.pane_id.as_deref(), self.terminal.upgrade())
+        {
+            terminal.watch_cursor_shell(pane, tools, &self.status);
         }
     }
 

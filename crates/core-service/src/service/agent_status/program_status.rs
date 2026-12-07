@@ -130,6 +130,7 @@ impl AgentStatusService {
     /// Both local and Relay use this host. Install the receiver before reading
     /// the snapshot, so a change during initial hydration is still observed.
     pub fn observe_terminal_programs(self: &Arc<Self>, terminal: Arc<TerminalService>) {
+        terminal.observe_hook_ambiguity(self);
         let (snapshot, mut rx) = terminal.program_status_feed();
         self.restore_status_snapshot(snapshot);
         let service = Arc::clone(self);
@@ -138,13 +139,6 @@ impl AgentStatusService {
                 match rx.recv().await {
                     Ok(TerminalStatusEvent::Program(row)) => service.apply_program(&row, true),
                     Ok(TerminalStatusEvent::Rebound(row)) => service.apply_program(&row, false),
-                    Ok(TerminalStatusEvent::Ambiguity { pane, active }) => {
-                        if active {
-                            service.suppress_ambiguous_pane(&pane);
-                        } else {
-                            service.non_agent_programs.write().remove(&pane);
-                        }
-                    }
                     Ok(TerminalStatusEvent::ForegroundEnded { pane, at }) => {
                         service.retire_hook_foreground(&pane, at);
                         terminal.acknowledge_foreground_end(&pane, at);
@@ -162,23 +156,31 @@ impl AgentStatusService {
 
     fn restore_status_snapshot(&self, snapshot: TerminalStatusSnapshot) {
         self.restore_programs(snapshot.titles);
-        for pane in snapshot.ambiguous {
-            self.suppress_ambiguous_pane(&pane);
-        }
         for (pane, at) in snapshot.foreground_ends {
             self.retire_hook_foreground(&pane, at);
         }
     }
 
-    fn suppress_ambiguous_pane(&self, pane: &str) {
-        self.clear_sessions_for_stable_pane(pane);
+    /// Called synchronously under the same membership lock used by incoming hooks.
+    pub(crate) fn set_hook_ambiguity(&self, pane: &str, active: bool, revision: u64) {
+        let mut floors = self.hook_ownership_revisions.lock();
+        floors.insert(pane.to_owned(), revision);
+        if !active {
+            return;
+        }
         self.hook_permission_stash
             .lock()
-            .retain(|(owner, _), _| owner != pane);
+            .retain(|(id, _), _| id != pane);
         self.hook_permission_tx
             .lock()
-            .retain(|(owner, _), _| owner != pane);
-        self.non_agent_programs.write().insert(pane.to_owned());
+            .retain(|(id, _), _| id != pane);
+        // Only rows keyed by the ambiguous terminal lose ownership. A side chat
+        // may reference this source pane while retaining its own physical session.
+        self.remove_session(pane);
+        let ids = [pane.to_owned()];
+        self.clear_attention_and_summaries_matching_ids(&ids);
+        self.forget_catalog_ids(&ids);
+        self.non_agent_programs.write().remove(pane);
     }
 
     fn restore_programs(&self, snapshot: Vec<TerminalTitleUpdate>) {
@@ -288,6 +290,17 @@ impl AgentStatusService {
             return;
         }
         let pane = format!("{}:{}", row.workspace_id, row.tmux_window_name);
+        // Membership changes synchronously, while its earlier OSC event can still
+        // be queued. Serialize the projection with the ownership change so that
+        // neither can restore a retired row after its replacement has been accepted.
+        let mut floors = self.hook_ownership_revisions.lock();
+        if floors
+            .get(&pane)
+            .is_some_and(|floor| row.revision <= *floor)
+        {
+            return;
+        }
+        floors.remove(&pane);
         let Some(report) = row.program_status.as_ref() else {
             self.release_program(&pane, Release::Cleared);
             return;
@@ -539,6 +552,61 @@ mod tests {
             serde_json::json!({"request_id": id, "tool": "Bash", "description": id}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ambiguous_terminal_retires_only_its_own_wait_activity_and_queued_program() {
+        let service = Arc::new(AgentStatusService::new());
+        let side = "workspace:side";
+        for id in [PANE, side] {
+            let context = AgentStatusContext {
+                pane_id: Some(id.to_owned()),
+                source_pane_id: (id == side).then(|| PANE.to_owned()),
+                context_id: Some("workspace".to_owned()),
+                ..Default::default()
+            };
+            service.update_state(
+                id,
+                AgentToolType::Opencode,
+                AgentOccupancy::PermissionRequest,
+                None,
+                &context,
+                OccupancyUpdateKind::Permission,
+            );
+            let request = permission("native");
+            service.observe_host(
+                id,
+                AgentToolType::Opencode,
+                &agent::AgentEvent::PermissionRequested {
+                    request: request.clone(),
+                },
+                &context,
+            );
+            service.stash_hook_permission(id, &request, serde_json::json!({}));
+        }
+        let mut prior = service.open_permission_wait(PANE, "native").unwrap();
+        let mut independent = service.open_permission_wait(side, "native").unwrap();
+        service.set_hook_ambiguity(PANE, true, 10);
+        assert_eq!(
+            prior.rx.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
+        assert_eq!(service.get_all_sessions().len(), 1);
+        assert_eq!(service.get_all_sessions()[0].session_id, side);
+        assert_eq!(service.get_all_activity().len(), 1);
+        assert_eq!(service.get_all_activity()[0].session_id, side);
+        assert_eq!(service.get_all_attention()[0].session_id, side);
+        service.set_hook_ambiguity(PANE, false, 12);
+        hook(&service, AgentToolType::Cursor);
+        let mut old = report("codex", ProgramState::Working, None);
+        old.revision = 10;
+        service.apply_program(&old, true);
+        assert_eq!(service.sessions.read()[PANE].tool, AgentToolType::Cursor);
+        old.revision = 13;
+        service.apply_program(&old, false);
+        assert_eq!(service.sessions.read()[PANE].tool, AgentToolType::Codex);
+        assert!(service.respond_hook_permission(side, "native", "allow_once"));
+        assert!(independent.rx.try_recv().unwrap().allow);
     }
 
     #[test]

@@ -10,6 +10,10 @@ import {
 } from "@/features/terminal/terminal-selection";
 import { useTerminalStore } from "@/stores/terminal-store";
 
+// Unversioned reports cannot prove an index is still retired. Allow the next
+// report to recheck after the normal candidate-cache freshness interval.
+const LEGACY_MISS_TTL_MS = 15_000;
+
 function terminalTitleUpdate(message: unknown): TerminalTitleUpdatedNotification | null {
   if (!message || typeof message !== "object") return null;
   const envelope = message as { type?: unknown; payload?: { event?: unknown; data?: unknown } };
@@ -27,10 +31,12 @@ export function observeTerminalTitleUpdates(
   client: MobileWsClient,
   queries: QueryClient,
   getServerId: () => string | null,
+  now = Date.now,
 ) {
   type LocationCheck = {
     update: TerminalTitleUpdatedNotification;
     pending: boolean;
+    missingSince?: number;
     afterRequest?: ReturnType<typeof paneTitlePatch>;
   };
   const checks = new WeakMap<
@@ -106,6 +112,14 @@ export function observeTerminalTitleUpdates(
         update.revision <= check.update.revision
       )
         return;
+      if (
+        update.revision === undefined &&
+        check.missingSince !== undefined &&
+        now() - check.missingSince < LEGACY_MISS_TTL_MS &&
+        update.session_id === check.update.session_id &&
+        JSON.stringify(paneTitlePatch(update)) === JSON.stringify(paneTitlePatch(check.update))
+      )
+        return;
       if (check.pending) {
         if (update.revision === undefined && check.update.revision !== undefined) return;
         const patch = paneTitlePatch(update);
@@ -123,6 +137,7 @@ export function observeTerminalTitleUpdates(
           return;
         const report = next.update;
         if (snapshots.confirmLiveReport(report, next.afterRequest)) byLocation.delete(key);
+        else next.missingSince = now();
         const store = useTerminalStore.getState();
         const entries = store.entriesByWorkspaceId[workspace];
         if (entries?.length)

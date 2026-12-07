@@ -22,6 +22,7 @@ type PaneFeed = {
   name: string;
   windows: Map<string, TitleUpdate>;
   attached?: string;
+  renamed?: TitleUpdate;
   displayed?: string;
   revision?: number;
   ticket?: { received: boolean; legacyUpdate: boolean };
@@ -99,22 +100,43 @@ export function beginTerminalProgramAttach(workspace: string, name: string) {
     if (feed.ticket !== ticket || feeds.get(paneId) !== feed) return;
     if (status === undefined && !windowId) {
       feed.ticket = undefined;
-      if (!feed.attached && !ticket.received) {
-        const latest = feed.windows.values().next().value;
-        if (latest) showUnbound(feed, paneId, latest);
+      const renamed = feed.renamed;
+      if (renamed && feed.attached) {
+        feed.windows.delete(feed.attached);
+        clearTitles({ ...renamed, tmux_window_name: name });
+        feed.displayed = undefined;
+        feed.revision = undefined;
       }
+      feed.attached = undefined;
+      feed.renamed = undefined;
+      if (renamed) applyServerTerminalTitle(renamed);
+      const latest = feed.windows.values().next().value;
+      if (latest) showUnbound(feed, paneId, latest);
       return;
     }
     if (ticket.received) return;
     ticket.received = true;
     if (windowId) {
+      if (windowId !== feed.attached) feed.renamed = undefined;
       feed.attached = windowId;
       // A native rename can precede the direct reply. Match its replay by the verified ID.
       for (const source of feeds.values()) {
         if (source === feed || source.workspace !== workspace) continue;
         const latest = source.windows.get(windowId);
         if (latest && isCurrent(latest.revision, feed.windows.get(windowId)?.revision)) {
+          feed.renamed = latest;
           feed.windows.set(windowId, { ...latest, tmux_window_name: name });
+        }
+        // A replay may have provisionally displayed the renamed key before this ACK.
+        if (latest && !source.attached && !source.ticket) {
+          source.windows.delete(windowId);
+          if (source.displayed === windowId) {
+            clearTitles(latest);
+            source.displayed = undefined;
+            source.revision = undefined;
+          }
+          const remaining = source.windows.values().next().value;
+          if (remaining) showUnbound(source, stableAgentPaneId(workspace, source.name), remaining);
         }
       }
       const previous =
@@ -140,7 +162,7 @@ export function beginTerminalProgramAttach(workspace: string, name: string) {
 
 function emptySnapshot(update: TitleUpdate): boolean {
   return (
-    update.program_status === null &&
+    update.program_status == null &&
     update.dynamic_title === null &&
     update.osc_title === null &&
     update.session_title === null
@@ -162,14 +184,23 @@ export function applyServerTerminalTitle(update: TitleUpdate) {
   const workspace = update.workspace_id?.trim();
   const name = update.tmux_window_name?.trim();
   if (!workspace || !name) return;
-  const named = feedFor(workspace, name);
-  receivePaneTitle(named, update);
-  if (!update.tmux_window_id) return;
-  // Web layouts can keep the original window name after a native rename.
-  for (const feed of feeds.values()) {
-    if (feed !== named && feed.workspace === workspace && feed.attached === update.tmux_window_id) {
-      receivePaneTitle(feed, { ...update, tmux_window_name: feed.name });
+  let bound = false;
+  if (update.tmux_window_id) {
+    for (const feed of feeds.values()) {
+      if (feed.workspace !== workspace || feed.attached !== update.tmux_window_id) continue;
+      bound = true;
+      if (isCurrent(update.revision, feed.windows.get(update.tmux_window_id)?.revision))
+        feed.renamed = feed.name === name ? undefined : update;
+      receivePaneTitle(
+        feed,
+        feed.name === name ? update : { ...update, tmux_window_name: feed.name },
+      );
     }
+  }
+  // Another PTY may be attaching under the native name. Buffer its frame until its ACK.
+  const named = feeds.get(stableAgentPaneId(workspace, name));
+  if (!bound || (named?.ticket && !named.attached)) {
+    receivePaneTitle(named ?? feedFor(workspace, name), update);
   }
 }
 
