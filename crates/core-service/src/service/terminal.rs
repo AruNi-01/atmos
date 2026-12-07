@@ -30,8 +30,8 @@ mod text_capture;
 mod title_hub;
 mod types;
 
+pub use core_engine::terminal_osc::{ProgramBlockKind, ProgramState, TerminalProgramStatus};
 use mouse_mode_watch::MouseModeWatchRegistry;
-pub use program_status::{ProgramBlockKind, ProgramState, TerminalProgramStatus};
 use run_log_tee::is_run_window_name as run_window_name_matches;
 pub use run_log_tee::{is_run_window_name, latest_log_path, RunLogTee};
 use runtime::{run_control_mode_tmux_session, run_simple_pty_session};

@@ -10,16 +10,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::program_status::{ProgramRecords, ProgramReport};
+use super::program_status::ProgramRecords;
 use super::TerminalProgramStatus;
 use crate::service::agent_status::AgentStatusService;
+use core_engine::terminal_osc::{OscEvent, OscScanner, ShimKind, TitleSequence};
 use runtime_manager::state_dir;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use tracing::debug;
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
-const MAX_OSC_BODY: usize = 1024;
 const STORE_FILE: &str = "terminal-titles.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -184,61 +184,64 @@ impl TitleStream {
         for hit in hits {
             if matches!(
                 &hit,
-                OscHit::Program(_)
-                    | OscHit::Prompt
-                    | OscHit::Reset
-                    | OscHit::Shim {
+                OscEvent::Program(_)
+                    | OscEvent::Prompt
+                    | OscEvent::Reset
+                    | OscEvent::Title(TitleSequence::Shim {
                         kind: ShimKind::Shell,
                         ..
-                    }
+                    })
             ) {
                 pane.cursor_screen.lock().take();
             }
             match hit {
-                OscHit::Program(report) => pane.programs.apply(report),
-                OscHit::Reset => pane.programs.clear(),
-                OscHit::Prompt => {
+                OscEvent::Program(report) => pane.programs.apply(report),
+                OscEvent::Reset => pane.programs.clear(),
+                OscEvent::Prompt => {
                     pane.shell_command = None;
                     pane.programs.prompt();
                 }
-                OscHit::Shim {
-                    kind: ShimKind::Shell,
-                    start,
-                    ref payload,
-                } => {
-                    if pane.programs.is_empty()
-                        && (!start || pane.shell_command.is_some())
-                        && !self.hub.is_ambiguous(&pane.logical)
-                    {
-                        self.hub.foreground_ended(
-                            &self.identity.workspace_id,
-                            &self.identity.tmux_window_name,
-                        );
+                OscEvent::Title(title) => {
+                    match &title {
+                        TitleSequence::WindowTitle(_) => {
+                            self.hub.apply(&self.identity, TitleChange::Title(title));
+                            continue;
+                        }
+                        // The host already applied this hint before forwarding its bytes.
+                        TitleSequence::Shim {
+                            kind: ShimKind::Reattach,
+                            ..
+                        } => continue,
+                        TitleSequence::Shim {
+                            kind: ShimKind::Shell,
+                            start,
+                            payload,
+                        } => {
+                            if pane.programs.is_empty()
+                                && (!start || pane.shell_command.is_some())
+                                && !self.hub.is_ambiguous(&pane.logical)
+                            {
+                                self.hub.foreground_ended(
+                                    &self.identity.workspace_id,
+                                    &self.identity.tmux_window_name,
+                                );
+                            }
+                            pane.shell_command = start
+                                .then(|| extract_command_name(payload))
+                                .filter(|command| !command.is_empty() && !is_tmux_index(command));
+                            if *start {
+                                pane.programs.clear();
+                            } else {
+                                pane.programs.prompt();
+                            }
+                        }
                     }
-                    pane.shell_command = start
-                        .then(|| extract_command_name(payload))
-                        .filter(|command| !command.is_empty() && !is_tmux_index(command));
-                    if start {
-                        pane.programs.clear();
-                    } else {
-                        pane.programs.prompt();
-                    }
-                    self.hub.apply(&self.identity, hit);
-                }
-                // The host applies its own reattach hint before forwarding it to the
-                // client. An attached-stream fallback may also see the forwarded bytes.
-                OscHit::Shim {
-                    kind: ShimKind::Reattach,
-                    ..
-                } => continue,
-                title => {
-                    self.hub.apply(&self.identity, title);
-                    continue;
+                    self.hub.apply(&self.identity, TitleChange::Title(title));
                 }
             }
             self.hub.apply(
                 &self.identity,
-                OscHit::ProgramProjection(pane.programs.current().map(|(report, app)| {
+                TitleChange::ProgramProjection(pane.programs.current().map(|(report, app)| {
                     let identity = app
                         .map(ProgramIdentity::Reporter)
                         .or_else(|| pane.shell_command.clone().map(ProgramIdentity::Foreground));
@@ -268,8 +271,10 @@ impl TitleStream {
                 .get(&self.identity.key())
                 .is_none_or(|row| row.osc_title.is_none() && row.session_title.is_none())
         {
-            self.hub
-                .apply(&self.identity, OscHit::WindowTitle(raw.to_owned()));
+            self.hub.apply(
+                &self.identity,
+                TitleChange::Title(TitleSequence::WindowTitle(raw.to_owned())),
+            );
         }
     }
 
@@ -329,26 +334,9 @@ impl TitleStream {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShimKind {
-    /// Real shell preexec/precmd. CMD_END clears the session topic.
-    Shell,
-    /// Reattach inject. CMD_END must keep the session topic.
-    Reattach,
-}
-
-#[derive(Debug)]
-enum OscHit {
-    Program(ProgramReport),
+enum TitleChange {
+    Title(TitleSequence),
     ProgramProjection(Option<(TerminalProgramStatus, Option<ProgramIdentity>)>),
-    Reset,
-    Prompt,
-    WindowTitle(String),
-    Shim {
-        kind: ShimKind,
-        start: bool,
-        payload: String,
-    },
 }
 
 pub fn title_hub(engine: &core_engine::TmuxEngine) -> TitleHub {
@@ -931,20 +919,20 @@ impl TitleHub {
         }
         self.apply(
             identity,
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Reattach,
                 start,
                 payload: payload.to_owned(),
-            },
+            }),
         );
         let kind = if start { "CMD_START" } else { "CMD_END" };
         Some(format!("\x1b]9998;{kind}:{payload}\x07").into_bytes())
     }
 
-    fn apply(&self, identity: &TitleIdentity, hit: OscHit) {
+    fn apply(&self, identity: &TitleIdentity, hit: TitleChange) {
         let key = identity.key();
         let mut records = self.inner.records.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(hit, OscHit::ProgramProjection(None)) && !records.rows.contains_key(&key) {
+        if matches!(hit, TitleChange::ProgramProjection(None)) && !records.rows.contains_key(&key) {
             return;
         }
         let current = records
@@ -998,7 +986,7 @@ impl TitleHub {
 fn reduce_title(
     mut current: TerminalTitleUpdate,
     identity: &TitleIdentity,
-    hit: OscHit,
+    hit: TitleChange,
 ) -> TerminalTitleUpdate {
     current.workspace_id = identity.workspace_id.clone();
     current.tmux_window_id.clone_from(&identity.tmux_window_id);
@@ -1013,12 +1001,11 @@ fn reduce_title(
     }
 
     match hit {
-        OscHit::ProgramProjection(value) => {
+        TitleChange::ProgramProjection(value) => {
             (current.program_status, current.program_identity) =
                 value.map_or((None, None), |(status, identity)| (Some(status), identity));
         }
-        OscHit::Program(_) | OscHit::Reset | OscHit::Prompt => {}
-        OscHit::WindowTitle(raw) => {
+        TitleChange::Title(TitleSequence::WindowTitle(raw)) => {
             let cleaned = sanitize_title(&raw);
             if cleaned.is_empty() {
                 current.osc_title = None;
@@ -1028,11 +1015,11 @@ fn reduce_title(
                 current.session_title = next_session_title(current.session_title.take(), &cleaned);
             }
         }
-        OscHit::Shim {
+        TitleChange::Title(TitleSequence::Shim {
             kind,
             start,
             payload,
-        } => {
+        }) => {
             if start {
                 let command = match kind {
                     ShimKind::Shell => extract_command_name(&payload),
@@ -1200,163 +1187,6 @@ fn persist_records(inner: &HubInner) {
     let tmp = inner.path.with_extension("json.tmp");
     if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &inner.path).is_err() {
         debug!("terminal title store rename failed");
-    }
-}
-
-#[derive(Default)]
-struct OscScanner {
-    state: Scan,
-    code: u32,
-    digits: u8,
-    body: Vec<u8>,
-    overflow: bool,
-}
-
-#[derive(Default, Clone, Copy)]
-enum Scan {
-    #[default]
-    Ground,
-    Esc,
-    Code,
-    Body,
-    BodyEsc,
-    // Opaque APC, DCS, PM and SOS payloads end at ST or cancellation.
-    ControlString,
-    ControlStringEsc,
-}
-
-impl OscScanner {
-    fn push(&mut self, data: &[u8]) -> Vec<OscHit> {
-        let mut hits = Vec::new();
-        for &byte in data {
-            match self.state {
-                Scan::Ground => {
-                    if byte == 0x1b {
-                        self.state = Scan::Esc;
-                    }
-                }
-                Scan::Esc => {
-                    if byte == b']' {
-                        self.state = Scan::Code;
-                        self.code = 0;
-                        self.digits = 0;
-                        self.body.clear();
-                        self.overflow = false;
-                    } else if matches!(byte, b'P' | b'_' | b'^' | b'X') {
-                        self.state = Scan::ControlString;
-                    } else {
-                        if byte == b'c' {
-                            hits.push(OscHit::Reset);
-                        }
-                        self.state = Scan::Ground;
-                    }
-                }
-                Scan::Code => {
-                    if byte.is_ascii_digit() {
-                        self.code = self
-                            .code
-                            .saturating_mul(10)
-                            .saturating_add((byte - b'0') as u32);
-                        self.digits = self.digits.saturating_add(1);
-                        if self.digits > 6 {
-                            self.reset();
-                        }
-                    } else if byte == b';' && self.digits > 0 {
-                        self.state = Scan::Body;
-                    } else {
-                        self.reset();
-                    }
-                }
-                Scan::Body => {
-                    if matches!(byte, 0x18 | 0x1a) {
-                        self.reset();
-                    } else if byte == 0x07 {
-                        self.finish(&mut hits, 1);
-                    } else if byte == 0x1b {
-                        self.state = Scan::BodyEsc;
-                    } else {
-                        let limit = if self.code == 7501 {
-                            4096 - 8
-                        } else {
-                            MAX_OSC_BODY
-                        };
-                        if self.body.len() < limit {
-                            self.body.push(byte);
-                        } else {
-                            self.overflow = true;
-                        }
-                    }
-                }
-                Scan::ControlString => match byte {
-                    0x1b => self.state = Scan::ControlStringEsc,
-                    0x18 | 0x1a => self.reset(),
-                    _ => {}
-                },
-                Scan::ControlStringEsc => match byte {
-                    b'\\' | 0x18 | 0x1a => self.reset(),
-                    0x1b => {}
-                    _ => self.state = Scan::ControlString,
-                },
-                Scan::BodyEsc => {
-                    if byte == b'\\' {
-                        self.finish(&mut hits, 2);
-                    } else {
-                        self.reset();
-                    }
-                }
-            }
-        }
-        hits
-    }
-
-    fn finish(&mut self, hits: &mut Vec<OscHit>, terminator_len: usize) {
-        let code = self.code;
-        if code == 7501
-            && (self.overflow
-                || 3 + self.digits as usize + self.body.len() + terminator_len > 4096
-                || !self.body.is_ascii())
-        {
-            self.reset();
-            return;
-        }
-        let body = String::from_utf8_lossy(&self.body).to_string();
-        self.reset();
-        if let Some(hit) = decode_osc(code, &body) {
-            hits.push(hit);
-        }
-    }
-
-    fn reset(&mut self) {
-        self.state = Scan::Ground;
-        self.code = 0;
-        self.digits = 0;
-        self.body.clear();
-    }
-}
-
-fn decode_osc(code: u32, body: &str) -> Option<OscHit> {
-    match code {
-        0 | 2 => Some(OscHit::WindowTitle(body.to_owned())),
-        7501 => ProgramReport::parse(body).map(OscHit::Program),
-        133 if body.split(';').next() == Some("A") => Some(OscHit::Prompt),
-        9998 | 9999 => {
-            let (kind_name, payload) = body.split_once(':')?;
-            let start = match kind_name {
-                "CMD_START" => true,
-                "CMD_END" => false,
-                _ => return None,
-            };
-            Some(OscHit::Shim {
-                kind: if code == 9999 {
-                    ShimKind::Shell
-                } else {
-                    ShimKind::Reattach
-                },
-                start,
-                payload: payload.to_string(),
-            })
-        }
-        _ => None,
     }
 }
 
@@ -1693,11 +1523,11 @@ mod tests {
         };
         hub.apply(
             &identity,
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Shell,
                 start: true,
                 payload: "claude".into(),
-            },
+            }),
         );
         assert!(hub.lookup("ws", "claude").is_some());
         hub.forget("ws", "claude");
@@ -2146,39 +1976,6 @@ mod tests {
     }
 
     #[test]
-    fn oversized_report_is_discarded_without_truncating_or_losing_next_title() {
-        let mut scanner = OscScanner::default();
-        for (terminator, limit) in [("\x07", 4088), ("\x1b\\", 4087)] {
-            let mut body = String::from("state=working:future=");
-            body.push_str(&"A".repeat(limit - body.len()));
-            assert!(matches!(
-                scanner
-                    .push(format!("\x1b]7501;{body}{terminator}").as_bytes())
-                    .as_slice(),
-                [OscHit::Program(_)]
-            ));
-            assert!(
-                matches!(scanner.push(format!("\x1b]7501;{body}x{terminator}\x1b]0;Next\x07").as_bytes()).as_slice(), [OscHit::WindowTitle(title)] if title == "Next")
-            );
-        }
-    }
-
-    #[test]
-    fn opaque_and_cancelled_controls_cannot_change_the_pane_report() {
-        let mut scanner = OscScanner::default();
-        for kind in ['P', '_', 'X', '^'] {
-            let wrapped = format!("\x1b{kind}payload\x1b]7501;state=done\x07\x1bc\x1b\\");
-            assert!(scanner.push(wrapped.as_bytes()).is_empty());
-        }
-        assert!(scanner
-            .push(b"\x1b]7501;state=working\x18:app=pi\x07")
-            .is_empty());
-        assert!(matches!(
-            scanner.push(b"\x1b]7501;state=done\x07").as_slice(),
-            [OscHit::Program(_)]
-        ));
-    }
-    #[test]
     fn pi_named_session_title_excludes_brand_and_cwd() {
         assert_eq!(
             extract_stable_topic("π - OSC - replay check - myrepo").as_deref(),
@@ -2204,7 +2001,9 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::WindowTitle("Greeting and asking who Grok is - grok".into()),
+            TitleChange::Title(TitleSequence::WindowTitle(
+                "Greeting and asking who Grok is - grok".into(),
+            )),
         );
         assert_eq!(
             current.session_title.as_deref(),
@@ -2213,7 +2012,7 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::WindowTitle("Responding - grok".into()),
+            TitleChange::Title(TitleSequence::WindowTitle("Responding - grok".into())),
         );
         assert_eq!(
             current.session_title.as_deref(),
@@ -2238,16 +2037,16 @@ mod tests {
                 program_identity: None,
             },
             &identity(),
-            OscHit::WindowTitle("debugging auth".into()),
+            TitleChange::Title(TitleSequence::WindowTitle("debugging auth".into())),
         );
         current = reduce_title(
             current,
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Reattach,
                 start: false,
                 payload: "/Users/me/proj/app".into(),
-            },
+            }),
         );
         assert_eq!(current.session_title.as_deref(), Some("debugging auth"));
         assert_eq!(current.dynamic_title.as_deref(), Some(".../proj/app"));
@@ -2255,11 +2054,11 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Shell,
                 start: false,
                 payload: "/Users/me/proj/app".into(),
-            },
+            }),
         );
         assert_eq!(current.session_title, None);
         assert_eq!(current.dynamic_title.as_deref(), Some(".../proj/app"));
@@ -2283,16 +2082,18 @@ mod tests {
                 program_identity: None,
             },
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Shell,
                 start: true,
                 payload: "grok --always-approve".into(),
-            },
+            }),
         );
         current = reduce_title(
             current,
             &identity(),
-            OscHit::WindowTitle("Introduce and overview the project - grok".into()),
+            TitleChange::Title(TitleSequence::WindowTitle(
+                "Introduce and overview the project - grok".into(),
+            )),
         );
         assert_eq!(
             current.session_title.as_deref(),
@@ -2302,11 +2103,11 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Shell,
                 start: true,
                 payload: "grok".into(),
-            },
+            }),
         );
         assert_eq!(
             current.session_title.as_deref(),
@@ -2316,11 +2117,11 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Reattach,
                 start: true,
                 payload: "vim".into(),
-            },
+            }),
         );
         assert_eq!(
             current.session_title.as_deref(),
@@ -2331,30 +2132,15 @@ mod tests {
         current = reduce_title(
             current,
             &identity(),
-            OscHit::Shim {
+            TitleChange::Title(TitleSequence::Shim {
                 kind: ShimKind::Shell,
                 start: true,
                 payload: "ls".into(),
-            },
+            }),
         );
         assert_eq!(current.session_title, None);
         assert_eq!(current.osc_title, None);
         assert_eq!(current.dynamic_title.as_deref(), Some("ls"));
-    }
-
-    #[test]
-    fn scanner_joins_split_shim_osc() {
-        let mut scanner = OscScanner::default();
-        assert!(scanner.push(b"\x1b]9999;CMD_STA").is_empty());
-        let hits = scanner.push(b"RT:git status\x07");
-        match hits.as_slice() {
-            [OscHit::Shim {
-                start: true,
-                payload,
-                ..
-            }] => assert_eq!(payload, "git status"),
-            other => panic!("unexpected {other:?}"),
-        }
     }
 
     #[test]

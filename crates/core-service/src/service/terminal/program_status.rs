@@ -1,158 +1,4 @@
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use base64::Engine;
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProgramState {
-    Idle,
-    Working,
-    Blocked,
-    Done,
-    Error,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProgramBlockKind {
-    Permission,
-    Question,
-    Auth,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TerminalProgramStatus {
-    pub app: Option<String>,
-    pub state: ProgramState,
-    pub kind: Option<ProgramBlockKind>,
-}
-
-#[derive(Debug)]
-pub(super) struct ProgramReport {
-    id: String,
-    /// None represents an explicit clear (including descendants).
-    value: Option<TerminalProgramStatus>,
-}
-
-impl ProgramReport {
-    pub fn parse(body: &str) -> Option<Self> {
-        let mut id = "";
-        let mut app = None;
-        let mut state = None;
-        let mut kind = None;
-        for pair in body.split(':') {
-            let Some((key, value)) = pair.split_once('=') else {
-                continue;
-            };
-            let key = key.trim();
-            let value = value.trim();
-            if key.len() > 16 {
-                return None;
-            }
-            if !key.bytes().all(|b| b.is_ascii_lowercase()) {
-                continue;
-            }
-            if key == "id" && !valid_id(value) {
-                return None;
-            }
-            // An invalid encoded text field invalidates the whole update.
-            match key {
-                "title" => {
-                    validate_text(value, 256, 192)?;
-                    continue;
-                }
-                "msg" => {
-                    validate_text(value, 2732, 2048)?;
-                    continue;
-                }
-                _ => {}
-            }
-            if !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b))
-            {
-                continue;
-            }
-            match key {
-                "state" => state = Some(value),
-                "app" => {
-                    if value.len() > 32 {
-                        return None;
-                    }
-                    app = valid_segment(value).then_some(value);
-                }
-                "kind" => {
-                    kind = match value {
-                        "permission" => Some(ProgramBlockKind::Permission),
-                        "question" => Some(ProgramBlockKind::Question),
-                        "auth" => Some(ProgramBlockKind::Auth),
-                        _ => None,
-                    };
-                }
-                "id" => id = value,
-                _ => {}
-            }
-        }
-        let state = match state? {
-            "idle" => ProgramState::Idle,
-            "working" => ProgramState::Working,
-            "blocked" => ProgramState::Blocked,
-            "done" => ProgramState::Done,
-            "error" => ProgramState::Error,
-            "clear" => {
-                return Some(Self {
-                    id: id.to_owned(),
-                    value: None,
-                })
-            }
-            _ => return None,
-        };
-        Some(Self {
-            id: id.to_owned(),
-            value: Some(TerminalProgramStatus {
-                app: app.map(str::to_owned),
-                state,
-                kind: if state == ProgramState::Blocked {
-                    kind
-                } else {
-                    None
-                },
-            }),
-        })
-    }
-}
-
-fn validate_text(value: &str, encoded_limit: usize, decoded_limit: usize) -> Option<()> {
-    if value.len() > encoded_limit {
-        return None;
-    }
-    let engine = if value.ends_with('=') {
-        STANDARD
-    } else {
-        STANDARD_NO_PAD
-    };
-    let bytes = engine.decode(value).ok()?;
-    if bytes.len() > decoded_limit
-        || std::str::from_utf8(&bytes)
-            .ok()?
-            .chars()
-            .any(char::is_control)
-    {
-        return None;
-    }
-    Some(())
-}
-
-fn valid_segment(value: &str) -> bool {
-    (1..=32).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 128 && id.split('/').count() <= 8 && id.split('/').all(valid_segment)
-}
+use core_engine::terminal_osc::{ProgramReport, ProgramState, TerminalProgramStatus};
 
 /// A small LRU in report order. The protocol caps a pane at 256 records.
 #[derive(Default)]
@@ -257,47 +103,10 @@ impl ProgramRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_engine::terminal_osc::ProgramBlockKind;
 
     fn report(records: &mut ProgramRecords, wire: &str) {
         records.apply(ProgramReport::parse(wire).unwrap());
-    }
-
-    #[test]
-    fn bounded_and_untrusted_fields_are_validated_before_mutation() {
-        for bad in [
-            "?",
-            "state=ready",
-            "state=clear:id=",
-            "state=done:id=a//b",
-            "state=done:id=a/b/c/d/e/f/g/h/i",
-            "state=working:title=YQo=",
-            "state=done:msg=//8=",
-            "state=done:title=Y@==",
-            "state=done:msg=a",
-            "state=done:abcdefghijklmnopq=x",
-        ] {
-            assert!(ProgramReport::parse(bad).is_none(), "{bad}");
-        }
-        for bad in [
-            format!("state=idle:app={}", "a".repeat(33)),
-            format!("state=done:id={}", "x".repeat(33)),
-            format!("state=done:title={}", STANDARD.encode("a".repeat(193))),
-            format!("state=done:msg={}", STANDARD.encode("a".repeat(2049))),
-        ] {
-            assert!(ProgramReport::parse(&bad).is_none());
-        }
-        let mut records = ProgramRecords::default();
-        report(
-            &mut records,
-            " state = idle :unknown=x:bad:state=blocked:app=arbitrary-CLI.1+:kind=question:msg=SGk",
-        );
-        let (status, _) = records.current().unwrap();
-        assert_eq!(status.state, ProgramState::Blocked);
-        assert_eq!(status.app.as_deref(), Some("arbitrary-CLI.1+"));
-        assert_eq!(status.kind, Some(ProgramBlockKind::Question));
-        report(&mut records, "state=working:kind=question");
-        let (status, _) = records.current().unwrap();
-        assert_eq!((status.app, status.kind), (None, None));
     }
 
     #[test]
@@ -331,9 +140,11 @@ mod tests {
     #[test]
     fn anonymous_siblings_and_reused_record_ids_do_not_borrow_another_reporter() {
         let mut records = ProgramRecords::default();
-        report(&mut records, "state=working:id=one:app=pi");
+        report(&mut records, "state=blocked:id=one:app=pi:kind=question");
         report(&mut records, "state=idle:id=one");
-        assert_eq!(records.current().unwrap().1.as_deref(), Some("pi"));
+        let (status, identity) = records.current().unwrap();
+        assert_eq!((status.app, status.kind), (None, None));
+        assert_eq!(identity.as_deref(), Some("pi"));
         report(&mut records, "state=working:id=two");
         assert_eq!(records.current().unwrap().1, None);
         report(&mut records, "state=clear:id=one");
