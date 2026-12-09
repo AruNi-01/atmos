@@ -26,7 +26,7 @@ use super::store::AgentChatStore;
 use super::types::{
     advertised_option_for_kind, apply_context_usage, apply_text_offset, config_kind_matches,
     config_values_equal, elapsed_ms, keep_pending_session_selection, map_advertised_select_value,
-    merge_session_usage, order_assistant_parts, parse_session_usage, parse_turn_usage,
+    merge_session_usage, message_part_fold_id, parse_session_usage, parse_turn_usage,
     pending_context_change, pending_fast_change, pending_permission_mode_change,
     pending_session_config_change, pending_thinking_change, resolve_session_config_select,
     sort_parts_by_recorded_ordinals, AgentChatEvent, AgentChatMeta, AgentChatPayload,
@@ -54,6 +54,9 @@ pub(super) struct RuntimeState {
     pub(super) pending_permission: Option<PendingPermission>,
     pub(super) pending_session_op: Option<PendingSessionOp>,
     pub(super) parts: HashMap<String, TrackedPart>,
+    // Provider message IDs can change several times in one displayed turn.
+    // Keep counting across settlement too, for agents that wake the same turn.
+    next_part_ordinal: u32,
     pub(super) known_turns: std::collections::HashSet<String>,
     pub(super) last_activity: Instant,
     pub(super) turn_started_at: Option<chrono::DateTime<Utc>>,
@@ -77,6 +80,7 @@ impl RuntimeState {
             pending_permission: None,
             pending_session_op: None,
             parts: HashMap::new(),
+            next_part_ordinal: 0,
             known_turns,
             last_activity: Instant::now(),
             turn_started_at: None,
@@ -86,6 +90,12 @@ impl RuntimeState {
             turn_usage: None,
             snapshot_dirty: false,
         }
+    }
+
+    fn take_part_ordinal(&mut self) -> u32 {
+        let ordinal = self.next_part_ordinal;
+        self.next_part_ordinal = ordinal.saturating_add(1);
+        ordinal
     }
 
     pub(super) fn begin_turn(&mut self, turn_id: String, started_at: chrono::DateTime<Utc>) {
@@ -237,7 +247,7 @@ pub(super) async fn apply_event(
             part_id,
             message_id,
             parent_part_id,
-            ordinal,
+            ordinal: _,
             kind,
             offset,
             text,
@@ -250,7 +260,6 @@ pub(super) async fn apply_event(
                 part_id,
                 message_id,
                 parent_part_id,
-                ordinal,
                 kind,
                 offset,
                 text,
@@ -352,13 +361,16 @@ pub(super) async fn apply_event(
                 .lock()
                 .await
                 .persist_turn_id(adapter_turn_id.as_deref());
-            upsert_plan_part(state, turn_id.clone(), plan.clone()).await;
+            let ordinal = upsert_plan_part(state, turn_id.clone(), plan.clone()).await;
             store.append_record(
                 chat_id,
                 &TranscriptEnvelope::with_id(
                     adapter_event_id.clone(),
                     turn_id,
-                    TranscriptEvent::Plan { plan: plan.clone() },
+                    TranscriptEvent::Plan {
+                        plan: plan.clone(),
+                        ordinal: Some(ordinal),
+                    },
                 ),
             )?;
         }
@@ -377,13 +389,18 @@ pub(super) async fn apply_event(
                 plan_todos: request.plan_todos,
                 status: "pending".into(),
             };
-            state.lock().await.pending_permission = Some(pending.clone());
+            let ordinal = {
+                let mut state = state.lock().await;
+                state.pending_permission = Some(pending.clone());
+                state.take_part_ordinal()
+            };
             store.append_record(
                 chat_id,
                 &TranscriptEnvelope::with_id(
                     adapter_event_id.clone(),
                     turn_id,
                     TranscriptEvent::Permission {
+                        ordinal: Some(ordinal),
                         request: pending.clone(),
                     },
                 ),
@@ -420,7 +437,10 @@ pub(super) async fn apply_event(
                 &TranscriptEnvelope::with_id(
                     adapter_event_id.clone(),
                     turn_id,
-                    TranscriptEvent::Permission { request: resolved },
+                    TranscriptEvent::Permission {
+                        request: resolved,
+                        ordinal: None,
+                    },
                 ),
             )?;
             store.update_meta(chat_id, |meta| {
@@ -1396,7 +1416,6 @@ async fn apply_text_chunk(
     part_id: String,
     message_id: String,
     parent_part_id: Option<String>,
-    _ordinal: u32,
     kind: TextKind,
     offset: u64,
     text: String,
@@ -1421,7 +1440,7 @@ async fn apply_text_chunk(
             state.mark_thinking(previous_activity);
         }
         if !state.parts.contains_key(&part_id) {
-            let ordinal = next_ordinal(&state.parts, &message_id);
+            let ordinal = state.take_part_ordinal();
             state.parts.insert(
                 part_id.clone(),
                 TrackedPart {
@@ -1613,7 +1632,7 @@ async fn upsert_tool_part(
         .max_by_key(|tracked| tracked.part.ordinal)
         .map(|tracked| tracked.part.message_id.clone())
         .unwrap_or_else(|| format!("tool-{part_id}"));
-    let ordinal = next_ordinal(&state.parts, &message_id);
+    let ordinal = state.take_part_ordinal();
     let parent_part_id = tool.parent_tool_call_id.clone();
     state.parts.insert(
         part_id.clone(),
@@ -1633,13 +1652,17 @@ async fn upsert_tool_part(
     ordinal
 }
 
-async fn upsert_plan_part(state: &Mutex<RuntimeState>, turn_id: String, plan: serde_json::Value) {
+async fn upsert_plan_part(
+    state: &Mutex<RuntimeState>,
+    turn_id: String,
+    plan: serde_json::Value,
+) -> u32 {
     let mut state = state.lock().await;
     state.snapshot_dirty = true;
     let part_id = format!("plan-{turn_id}");
     if let Some(tracked) = state.parts.get_mut(&part_id) {
         tracked.part.body = PartBody::Plan { plan };
-        return;
+        return tracked.part.ordinal;
     }
     let message_id = state
         .parts
@@ -1648,7 +1671,7 @@ async fn upsert_plan_part(state: &Mutex<RuntimeState>, turn_id: String, plan: se
         .max_by_key(|tracked| tracked.part.ordinal)
         .map(|tracked| tracked.part.message_id.clone())
         .unwrap_or_else(|| format!("plan-{turn_id}"));
-    let ordinal = next_ordinal(&state.parts, &message_id);
+    let ordinal = state.take_part_ordinal();
     state.parts.insert(
         part_id.clone(),
         TrackedPart {
@@ -1664,16 +1687,7 @@ async fn upsert_plan_part(state: &Mutex<RuntimeState>, turn_id: String, plan: se
             opened_at: Utc::now(),
         },
     );
-}
-
-fn next_ordinal(parts: &HashMap<String, TrackedPart>, message_id: &str) -> u32 {
-    parts
-        .values()
-        .filter(|tracked| tracked.part.message_id == message_id)
-        .map(|tracked| tracked.part.ordinal)
-        .max()
-        .map(|ordinal| ordinal.saturating_add(1))
-        .unwrap_or(0)
+    ordinal
 }
 
 fn text_part_finished(part: &Part, duration_ms: Option<u64>) -> Option<TranscriptEvent> {
@@ -1874,11 +1888,10 @@ fn live_turn_folded_messages(state: &RuntimeState) -> Vec<FoldedMessage> {
         .values()
         .filter(|tracked| turn_ids.contains(tracked.turn_id.as_str()))
         .collect();
-    parts.sort_by_key(|tracked| (tracked.part.message_id.clone(), tracked.part.ordinal));
+    parts.sort_by_key(|tracked| tracked.part.ordinal);
     for tracked in parts {
         overlay_tracked_part(&mut messages, &tracked.part, tracked.opened_at);
     }
-    apply_recorded_ordinal_order(&mut messages, state);
     let now = Utc::now();
     let worked_ms = state.turn_started_at.map(|start| elapsed_ms(start, now));
     let open_thinking_ms = state
@@ -1961,7 +1974,7 @@ pub(super) async fn flush_turn_snapshot(
 /// Slot-sort numbered parts by host ordinals; unmapped parts keep their slots.
 /// Same rule as jsonl fold (#307).
 fn apply_recorded_ordinal_order(messages: &mut [FoldedMessage], state: &RuntimeState) {
-    let overlay_ordinals: HashMap<String, u32> = state
+    let overlay_ordinals = state
         .parts
         .iter()
         .map(|(id, tracked)| (id.clone(), tracked.part.ordinal))
@@ -1979,7 +1992,7 @@ fn apply_recorded_ordinal_order(messages: &mut [FoldedMessage], state: &RuntimeS
 /// `part_id`, not a text splice.
 pub(super) fn overlay_live_state(snapshot: &mut AgentChatSnapshot, state: &RuntimeState) {
     let mut parts: Vec<&TrackedPart> = state.parts.values().collect();
-    parts.sort_by_key(|tracked| (tracked.part.message_id.clone(), tracked.part.ordinal));
+    parts.sort_by_key(|tracked| tracked.part.ordinal);
     for tracked in parts {
         overlay_tracked_part(&mut snapshot.messages, &tracked.part, tracked.opened_at);
     }
@@ -2058,26 +2071,26 @@ fn stamp_open_thinking_duration(parts: &mut [MessagePart], duration_ms: u64) {
 }
 
 fn message_has_overlay_part(message: &FoldedMessage, part_id: &str) -> bool {
-    message.parts.iter().any(|item| match item {
-        MessagePart::Text {
-            message_id: Some(id),
-            ..
-        } => id == part_id,
-        MessagePart::Thinking {
-            tool_call_id: Some(id),
-            ..
-        } => id == part_id,
-        _ => false,
-    })
+    message.role == "assistant"
+        && message
+            .parts
+            .iter()
+            .any(|item| message_part_fold_id(item) == Some(part_id))
 }
 
 fn overlay_target(messages: &[FoldedMessage], part: &Part) -> Option<usize> {
-    if let Some(index) = messages.iter().rposition(|item| item.id == part.message_id) {
-        return Some(index);
+    if let [only] = messages {
+        return (only.role == "assistant").then_some(0);
     }
     if let Some(index) = messages
         .iter()
         .rposition(|item| message_has_overlay_part(item, &part.id))
+    {
+        return Some(index);
+    }
+    if let Some(index) = messages
+        .iter()
+        .rposition(|item| item.role == "assistant" && item.id == part.message_id)
     {
         return Some(index);
     }
@@ -2101,7 +2114,6 @@ fn overlay_tracked_part(
 ) {
     if let Some(index) = overlay_target(messages, part) {
         upsert_overlay_part(&mut messages[index], part);
-        messages[index].parts = order_assistant_parts(std::mem::take(&mut messages[index].parts));
         if part.closed_at.is_none() && matches!(part.body, PartBody::Text { .. }) {
             messages[index].streaming = true;
         }
@@ -3285,6 +3297,30 @@ mod tests {
             }
             other => panic!("unexpected parts: {other:?}"),
         }
+    }
+
+    #[test]
+    fn late_tool_update_keeps_the_owning_row_after_a_new_prompt() {
+        let mut snapshot = snapshot_with_assistant();
+        snapshot.messages[0].id = "history-row".into();
+        snapshot.messages[0].parts = vec![snapshot_tool("read")];
+        snapshot.messages.push(FoldedMessage {
+            id: "new-prompt".into(),
+            role: "user".into(),
+            ..Default::default()
+        });
+        snapshot.messages.push(FoldedMessage {
+            id: "new-reply".into(),
+            role: "assistant".into(),
+            ..Default::default()
+        });
+        let mut state = runtime();
+        let mut update = live_tool("read", 1);
+        update.part.message_id = "new-reply".into();
+        state.parts.insert("read".into(), update);
+        overlay_live_state(&mut snapshot, &state);
+        assert_eq!(snapshot.messages[0].parts.len(), 1);
+        assert!(snapshot.messages[2].parts.is_empty());
     }
 
     #[test]

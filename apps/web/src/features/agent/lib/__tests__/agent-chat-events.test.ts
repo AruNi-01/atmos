@@ -1913,7 +1913,7 @@ describe("agent chat fold stays on AgentMessage", () => {
       { id: "a0", role: "assistant", parts: [{ type: "text", text: "prior" }] },
       { id: "u1", role: "user", parts: [{ type: "text", text: "next" }] },
       {
-        id: "assistant:u1",
+        id: "session-after-reconnect",
         role: "assistant",
         parts: [{ type: "text", text: "Hel", message_id: "p1" }],
         streaming: true,

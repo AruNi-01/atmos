@@ -3067,6 +3067,123 @@ async fn interleaved_text_tool_text_thinking_tool_survives_disk_reload() {
 }
 
 #[tokio::test]
+async fn chat_and_host_session_import_keep_first_seen_order_after_compaction() {
+    use super::apply_event::{apply_event, RuntimeState};
+    use super::store::{agent_events_to_transcript, fold_agent_events};
+    use super::types::{flatten_messages, FoldedMessage};
+
+    let chunk = |id: &str, kind| AgentEvent::TextChunk {
+        part_id: id.into(),
+        message_id: id.into(),
+        parent_part_id: None,
+        ordinal: 0,
+        kind,
+        offset: 0,
+        text: id.into(),
+    };
+    let approval = agent::AgentPermissionRequest {
+        request_id: "approval".into(),
+        tool: "Read".into(),
+        description: "Read a file".into(),
+        content_markdown: None,
+        options: Vec::new(),
+        questions: Vec::new(),
+        plan_todos: Vec::new(),
+    };
+    let events: Vec<_> = [
+        chunk("z-opening", TextKind::Answer),
+        AgentEvent::PlanUpdated {
+            plan: serde_json::json!({ "step": 1 }),
+        },
+        AgentEvent::ToolCallStarted {
+            tool_call: execute_tool("read", AgentToolStatus::Running),
+        },
+        AgentEvent::PermissionRequested { request: approval },
+        chunk("m-thinking", TextKind::Thinking),
+        chunk("a-final", TextKind::Answer),
+        AgentEvent::ToolCallCompleted {
+            tool_call: execute_tool("read", AgentToolStatus::Completed),
+        },
+        AgentEvent::PlanUpdated {
+            plan: serde_json::json!({ "step": 2 }),
+        },
+        AgentEvent::PartClosed {
+            part_id: "a-final".into(),
+            duration_ms: None,
+        },
+        AgentEvent::PartClosed {
+            part_id: "z-opening".into(),
+            duration_ms: None,
+        },
+        AgentEvent::TurnCompleted {
+            turn_id: "turn".into(),
+            stop: agent::TurnStop::Completed,
+        },
+    ]
+    .into_iter()
+    .map(|payload| AgentEventEnvelope::new(Some("turn".into()), payload))
+    .collect();
+
+    fn assert_order(messages: &[FoldedMessage]) {
+        let parts: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .flat_map(|message| &message.parts)
+            .map(|part| match part {
+                MessagePart::Text { text, .. } | MessagePart::Thinking { text, .. } => {
+                    text.as_str()
+                }
+                MessagePart::Plan { plan } if plan["step"] == 2 => "plan",
+                MessagePart::ToolCall {
+                    tool_call_id,
+                    status: AgentToolStatus::Completed,
+                    ..
+                } => tool_call_id.as_str(),
+                MessagePart::Permission { request } => request.request_id.as_str(),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "z-opening",
+                "plan",
+                "read",
+                "approval",
+                "m-thinking",
+                "a-final"
+            ]
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = AgentChatStore::new(dir.path().join("chats"));
+    let chat = store.create(create_req("/tmp/proj")).unwrap();
+    let state = tokio::sync::Mutex::new(RuntimeState::new(Some("turn".into())));
+    let (sender, _receiver) = tokio::sync::broadcast::channel(64);
+    let recent = Default::default();
+    for event in &events {
+        apply_event(&chat.id, event.clone(), &store, &state, &sender, &recent)
+            .await
+            .unwrap();
+    }
+    assert_order(&store.get_snapshot(&chat.id).unwrap().messages);
+    assert_order(&flatten_messages(fold_agent_events(&events)).0);
+
+    let imported = store.create(create_req("/tmp/proj")).unwrap();
+    for record in agent_events_to_transcript(&events) {
+        store.append_record(&imported.id, &record).unwrap();
+    }
+    assert_order(
+        &store
+            .get_snapshot_page(&imported.id, 1, None)
+            .unwrap()
+            .0
+            .messages,
+    );
+}
+
+#[tokio::test]
 async fn live_turn_snapshot_keeps_text_tool_thinking_ordinal_order() {
     let provider = Arc::new(FakeAgentProvider::new("claude"));
     provider.set_auto_complete(false);
@@ -3089,7 +3206,7 @@ async fn live_turn_snapshot_keeps_text_tool_thinking_ordinal_order() {
     provider
         .push_event(AgentEvent::TextChunk {
             part_id: "txt-0".into(),
-            message_id: "a1".into(),
+            message_id: "z-opening".into(),
             parent_part_id: None,
             ordinal: 0,
             kind: TextKind::Answer,
@@ -3112,9 +3229,9 @@ async fn live_turn_snapshot_keeps_text_tool_thinking_ordinal_order() {
     provider
         .push_event(AgentEvent::TextChunk {
             part_id: "txt-1".into(),
-            message_id: "a1".into(),
+            message_id: "m-update".into(),
             parent_part_id: None,
-            ordinal: 1,
+            ordinal: 0,
             kind: TextKind::Answer,
             offset: 0,
             text: "mid".into(),
@@ -3124,9 +3241,9 @@ async fn live_turn_snapshot_keeps_text_tool_thinking_ordinal_order() {
     provider
         .push_event(AgentEvent::TextChunk {
             part_id: "think-1".into(),
-            message_id: "a1".into(),
+            message_id: "a-thinking".into(),
             parent_part_id: None,
-            ordinal: 2,
+            ordinal: 0,
             kind: TextKind::Thinking,
             offset: 0,
             text: "hmm".into(),
@@ -3155,6 +3272,10 @@ async fn live_turn_snapshot_keeps_text_tool_thinking_ordinal_order() {
     })
     .await
     .expect("live TurnSnapshot containing the second tool call");
+    assert_eq!(
+        assistant.id, "z-opening",
+        "later provider messages must keep the original assistant row"
+    );
     let kinds: Vec<_> = assistant
         .parts
         .iter()
@@ -4286,6 +4407,19 @@ fn coalesce_gap_does_not_invent_bytes() {
     let held = coalescer.flush_all();
     assert_eq!(held.len(), 1);
     assert_eq!(coalesce_text(&held[0]), ("p", 5, "cd"));
+}
+
+#[test]
+fn coalesce_gap_cannot_overtake_an_earlier_part() {
+    let mut coalescer = TextChunkCoalescer::new();
+    coalescer.push(coalesce_chunk("opening", 0, "a"));
+    coalescer.push(coalesce_chunk("next", 0, "b"));
+    let flushed = coalescer.push(coalesce_chunk("next", 4, "c"));
+    assert_eq!(
+        flushed.iter().map(coalesce_text).collect::<Vec<_>>(),
+        [("opening", 0, "a"), ("next", 0, "b")]
+    );
+    assert_eq!(coalesce_text(&coalescer.flush_all()[0]), ("next", 4, "c"));
 }
 
 #[test]

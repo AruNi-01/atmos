@@ -259,13 +259,14 @@ pub(crate) fn map_event(
             ))
         }
         AcpSessionEvent::Error { message, .. } => turn_id.map(|turn_id| {
-            wrap(
+            let failed = wrap(
                 Some(turn_id.clone()),
                 AgentEvent::TurnFailed {
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     error: message,
                 },
-            )
+            );
+            seal_host_text_at_turn_end(state, turn_id, failed)
         }),
         AcpSessionEvent::Plan(plan) => Some(complete_before_thinking(
             state,
@@ -931,6 +932,26 @@ mod tests {
             state.assistant_message_id.as_deref(),
             Some(second_message.as_str())
         );
+    }
+
+    #[test]
+    fn retry_after_error_starts_a_new_answer() {
+        let mut state = state();
+        let before = payloads(&mut state, stream_delta("message", "interrupted"));
+        let failed = payloads(
+            &mut state,
+            AcpSessionEvent::Error {
+                code: "failed".into(),
+                message: "interrupted".into(),
+                recoverable: true,
+            },
+        );
+        let retry = payloads(&mut state, stream_delta("message", "retry"));
+        assert!(matches!((&before[..], &failed[..], &retry[..]), (
+            [AgentEvent::TextChunk { part_id: original, .. }],
+            [AgentEvent::PartClosed { part_id: closed, .. }, AgentEvent::TurnFailed { .. }],
+            [AgentEvent::TextChunk { part_id: next, offset: 0, .. }],
+        ) if original == closed && next != original));
     }
 
     #[test]

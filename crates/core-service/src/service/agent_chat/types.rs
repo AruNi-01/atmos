@@ -915,8 +915,7 @@ pub struct Part {
     pub id: String,
     pub message_id: String,
     pub parent_part_id: Option<String>,
-    /// Assigned by the host at part creation, monotonic within `message_id`
-    /// across all part kinds, in arrival order.
+    /// Host arrival order across all provider messages and part kinds in a turn.
     pub ordinal: u32,
     pub body: PartBody,
     /// None while the part may still grow.
@@ -1481,24 +1480,20 @@ fn is_answer_text_part(part: &MessagePart) -> bool {
     )
 }
 
-/// Session chrome first; trailing text after the last process part is the reply.
-/// Interleaved mid-turn text stays with tools. History that stored the answer
-/// first (`[text, thinking, tools]`) still moves that leading text after process.
-pub fn order_assistant_parts(parts: Vec<MessagePart>) -> Vec<MessagePart> {
-    let mut session = Vec::new();
-    let mut rest = Vec::new();
-    for part in parts {
-        match part {
-            MessagePart::SessionLifecycle { .. }
+fn is_session_chrome(part: &MessagePart) -> bool {
+    matches!(
+        part,
+        MessagePart::SessionLifecycle { .. }
             | MessagePart::SessionConfigChange { .. }
-            | MessagePart::SessionHint { .. } => session.push(part),
-            _ => rest.push(part),
-        }
-    }
-    let (process, answer) = split_trailing_answer(rest);
-    session.extend(process);
-    session.extend(answer);
-    session
+            | MessagePart::SessionHint { .. }
+    )
+}
+
+/// Keep session chrome above the transcript. A leading text part may still
+/// be commentary even if no final answer has arrived yet.
+pub fn order_assistant_parts(mut parts: Vec<MessagePart>) -> Vec<MessagePart> {
+    parts.sort_by_key(|part| !is_session_chrome(part));
+    parts
 }
 
 /// Fold/overlay identity used as the ordinal-map key.
@@ -1521,73 +1516,55 @@ pub fn message_part_fold_id(part: &MessagePart) -> Option<&str> {
     }
 }
 
-/// Rebuild interleaved thinking, tool, and text order from persisted host
-/// ordinals.
-///
-/// Tools go to `transcript.jsonl` immediately; thinking `PartFinished` is
-/// written later at close, so jsonl append order groups tools then text then
-/// thinking. Sort only parts whose fold id is in `ordinals` (text via stored
-/// `part_id`) and write them back into those slots so unmapped parts — session
-/// chrome, or disk text missing from a live overlay map — keep their relative
-/// positions. Older jsonl without recorded ordinals keeps append order.
+/// Rebuild the order of numbered parts without displacing untracked disk parts.
 pub fn sort_parts_by_recorded_ordinals(
     parts: Vec<MessagePart>,
     ordinals: &HashMap<String, u32>,
 ) -> Vec<MessagePart> {
-    let slots: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter_map(|(index, part)| {
-            message_part_fold_id(part)
-                .is_some_and(|id| ordinals.contains_key(id))
-                .then_some(index)
+    sort_positioned_parts(parts, |part| {
+        message_part_fold_id(part).and_then(|id| ordinals.get(id).copied())
+    })
+}
+
+pub(super) fn sort_positioned_parts<K: Ord>(
+    parts: Vec<MessagePart>,
+    position: impl Fn(&MessagePart) -> Option<K>,
+) -> Vec<MessagePart> {
+    let mut moving = Vec::new();
+    let slots = parts
+        .into_iter()
+        .map(|part| {
+            if let Some(key) = position(&part) {
+                moving.push((key, part));
+                None
+            } else {
+                Some(part)
+            }
         })
-        .collect();
-    if slots.len() < 2 {
-        return order_assistant_parts(parts);
-    }
-    let mut taken: Vec<Option<MessagePart>> = parts.into_iter().map(Some).collect();
-    let mut moving: Vec<(u32, usize, MessagePart)> = slots
-        .iter()
-        .map(|&index| {
-            let part = taken[index].take().expect("occupied sort slot");
-            let ordinal = message_part_fold_id(&part)
-                .and_then(|id| ordinals.get(id).copied())
-                .expect("slot has recorded ordinal");
-            (ordinal, index, part)
-        })
-        .collect();
-    moving.sort_by_key(|(ordinal, index, _)| (*ordinal, *index));
-    for (slot, (_, _, part)) in slots.into_iter().zip(moving) {
-        taken[slot] = Some(part);
-    }
+        .collect::<Vec<_>>();
+    moving.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut sorted = moving.into_iter().map(|(_, part)| part);
     order_assistant_parts(
-        taken
+        slots
             .into_iter()
-            .map(|part| part.expect("refilled sort slot"))
+            .map(|slot| slot.unwrap_or_else(|| sorted.next().expect("one part per slot")))
             .collect(),
     )
 }
 
-fn split_trailing_answer(mut parts: Vec<MessagePart>) -> (Vec<MessagePart>, Vec<MessagePart>) {
-    let last_process = parts.iter().rposition(|part| !is_answer_text_part(part));
-    let Some(index) = last_process else {
-        return (Vec::new(), parts);
-    };
-    if parts.iter().skip(index + 1).any(is_answer_text_part) {
-        let answer = parts.split_off(index + 1);
-        return (parts, answer);
-    }
-    let first_process = parts
+/// Early snapshot-only transcripts sometimes stored the full answer first.
+pub(super) fn order_legacy_snapshot_parts(parts: Vec<MessagePart>) -> Vec<MessagePart> {
+    let mut parts = order_assistant_parts(parts);
+    let start = parts.partition_point(is_session_chrome);
+    let content = &mut parts[start..];
+    let leading_text = content
         .iter()
-        .position(|part| !is_answer_text_part(part))
-        .unwrap_or(parts.len());
-    let has_later_answer = parts.iter().skip(first_process).any(is_answer_text_part);
-    if first_process > 0 && !has_later_answer {
-        let process = parts.split_off(first_process);
-        return (process, parts);
+        .take_while(|part| is_answer_text_part(part))
+        .count();
+    if !content[leading_text..].iter().any(is_answer_text_part) {
+        content.rotate_left(leading_text);
     }
-    (parts, Vec::new())
+    parts
 }
 
 struct TurnTiming {
@@ -1889,9 +1866,13 @@ pub enum TranscriptEvent {
         ordinal: Option<u32>,
     },
     Plan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordinal: Option<u32>,
         plan: serde_json::Value,
     },
     Permission {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordinal: Option<u32>,
         request: PendingPermission,
     },
     TurnCompleted {
@@ -2219,8 +2200,8 @@ mod assistant_part_order_tests {
     }
 
     #[test]
-    fn moves_leading_answer_after_process() {
-        let ordered = order_assistant_parts(vec![text("final"), thinking("hmm")]);
+    fn legacy_snapshot_moves_leading_answer_after_process() {
+        let ordered = super::order_legacy_snapshot_parts(vec![text("final"), thinking("hmm")]);
         match &ordered[..] {
             [MessagePart::Thinking { text: think, .. }, MessagePart::Text {
                 text: answer,
@@ -2232,6 +2213,12 @@ mod assistant_part_order_tests {
             }
             other => panic!("unexpected parts: {other:?}"),
         }
+    }
+
+    #[test]
+    fn leading_commentary_keeps_its_position_while_work_is_in_progress() {
+        let ordered = order_assistant_parts(vec![text("checking"), tool("read"), thinking("hmm")]);
+        assert_eq!(part_kinds(&ordered), ["text", "tool", "thinking"]);
     }
 
     #[test]

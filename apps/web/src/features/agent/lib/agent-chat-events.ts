@@ -1,3 +1,4 @@
+import { shouldAdoptSnapshotAssistant } from "@atmos/agent-transcript";
 import {
   applyPartClosed,
   applyTextChunk,
@@ -524,31 +525,6 @@ function mergeSnapshotMessage(prev: AgentMessage, incoming: AgentMessage): Agent
     return prev;
   }
   return { ...prev, ...incoming, parts };
-}
-
-function toolCallIdsOf(message: AgentMessage): Set<string> {
-  const ids = new Set<string>();
-  for (const part of message.parts) {
-    if (part.type === "tool_call" && part.tool_call_id) ids.add(part.tool_call_id);
-  }
-  return ids;
-}
-
-/** Live tool-first rows use `assistant:<user-id>` until the snapshot's canonical id arrives. */
-function shouldAdoptSnapshotAssistant(prev: AgentMessage, snap: AgentMessage): boolean {
-  if (prev.role !== "assistant" || snap.role !== "assistant") return false;
-  if (prev.id === snap.id) return false;
-  const prevTools = toolCallIdsOf(prev);
-  if (prevTools.size > 0) {
-    for (const part of snap.parts) {
-      if (part.type === "tool_call" && part.tool_call_id && prevTools.has(part.tool_call_id)) {
-        return true;
-      }
-    }
-  }
-  const id = prev.id.trim();
-  if (id === "assistant" || id.startsWith("assistant:")) return true;
-  return !prev.parts.some((part) => part.type === "text" || part.type === "thinking");
 }
 
 /** Snapshot-seq filter for tests. Live hydrate uses EventGate instead of `revision <= after`. */

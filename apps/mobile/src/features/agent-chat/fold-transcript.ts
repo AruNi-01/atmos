@@ -1,3 +1,4 @@
+import { shouldAdoptSnapshotAssistant } from "@atmos/agent-transcript";
 import {
   applyPartClosed,
   applyTextChunk,
@@ -303,27 +304,6 @@ function currentTurnAssistantAt(
   return null;
 }
 
-function shouldAdoptSnapshotAssistant(prev: AgentMessage, snap: AgentMessage): boolean {
-  if (prev.role !== "assistant" || snap.role !== "assistant") return false;
-  if (prev.id === snap.id) return false;
-  const prevTools = new Set(
-    prev.parts
-      .filter(
-        (part): part is Extract<AgentPart, { type: "tool_call" }> => part.type === "tool_call",
-      )
-      .map((part) => part.tool_call_id)
-      .filter(Boolean),
-  );
-  if (prevTools.size > 0) {
-    for (const part of snap.parts) {
-      if (part.type === "tool_call" && prevTools.has(part.tool_call_id)) return true;
-    }
-  }
-  const id = prev.id.trim();
-  if (id === "assistant" || id.startsWith("assistant:")) return true;
-  return !prev.parts.some((part) => part.type === "text" || part.type === "thinking");
-}
-
 function withCurrentAssistant(
   messages: AgentMessage[],
   turnId: string | null | undefined,
@@ -503,7 +483,7 @@ export function applyChatEvent(
         shouldAdoptSnapshotAssistant(current.message, snap)
       ) {
         seen.add(snap.id);
-        messages[current.index] = snap;
+        messages[current.index] = restoreToolDetailsOnMessage(snap, current.message);
         continue;
       }
       seen.add(snap.id);

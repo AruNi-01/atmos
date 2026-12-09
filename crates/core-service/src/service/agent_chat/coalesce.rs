@@ -47,8 +47,9 @@ impl TextChunkCoalescer {
             if try_concat_pending(pending, &incoming) {
                 return Vec::new();
             }
-            let flushed = self.pending.remove(&part_id).into_iter().collect();
-            self.order.retain(|id| id != &part_id);
+            // A gap ends the batch. A later part must not jump ahead of an
+            // earlier part that is still waiting for the timer.
+            let flushed = self.flush_all();
             self.insert(part_id, incoming);
             return flushed;
         }

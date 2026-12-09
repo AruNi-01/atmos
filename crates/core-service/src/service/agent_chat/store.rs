@@ -17,12 +17,13 @@ use super::transcript_page::{
 };
 use super::types::{
     agent_chat_source_is_excluded, agent_chat_text_looks_like_md_live, apply_rewind_view,
-    apply_text_offset, chat_descriptor, flatten_messages, normalize_agent_chat_source,
-    sort_parts_by_recorded_ordinals, AgentChatIndexEntry, AgentChatListFilter, AgentChatMeta,
-    AgentChatSnapshot, CreateAgentChatRequest, FoldedMessage, FoldedTurn, MaterializedTextPart,
-    MessagePart, PendingPermission, QueueItem, RuntimeStatus, SessionHintTone,
-    SessionLifecycleAction, SessionLifecycleStatus, ToolCallState, TranscriptEnvelope,
-    TranscriptEvent, TurnStatus, AGENT_CHAT_SOURCE_MD_LIVE,
+    apply_text_offset, chat_descriptor, flatten_messages, message_part_fold_id,
+    normalize_agent_chat_source, order_legacy_snapshot_parts, sort_positioned_parts,
+    AgentChatIndexEntry, AgentChatListFilter, AgentChatMeta, AgentChatSnapshot,
+    CreateAgentChatRequest, FoldedMessage, FoldedTurn, MaterializedTextPart, MessagePart,
+    PendingPermission, QueueItem, RuntimeStatus, SessionHintTone, SessionLifecycleAction,
+    SessionLifecycleStatus, ToolCallState, TranscriptEnvelope, TranscriptEvent, TurnStatus,
+    AGENT_CHAT_SOURCE_MD_LIVE,
 };
 use agent::{
     AgentCurrentConfig, AgentEvent, AgentEventEnvelope, AgentPermissionRequest, TextKind, TurnStop,
@@ -750,7 +751,7 @@ fn last_pending_permission(path: &Path) -> Result<Option<super::types::PendingPe
         let Some(record) = parse_transcript_envelope_line(&line) else {
             continue;
         };
-        if let TranscriptEvent::Permission { request } = record.event {
+        if let TranscriptEvent::Permission { request, .. } = record.event {
             pending = if request.status == "pending" {
                 Some(request)
             } else {
@@ -761,11 +762,51 @@ fn last_pending_permission(path: &Path) -> Result<Option<super::types::PendingPe
     Ok(pending)
 }
 
+#[derive(Clone, Copy)]
+struct PartPosition {
+    ordinal: u32,
+    opened_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct TurnPartPositions {
+    parts: HashMap<String, PartPosition>,
+    plans: HashMap<String, PartPosition>,
+    permissions: HashMap<String, PartPosition>,
+}
+
+impl TurnPartPositions {
+    fn order_message(&self, message: &mut FoldedMessage) {
+        let position = |part: &MessagePart| match part {
+            MessagePart::Plan { .. } => self.plans.get(&message.id),
+            MessagePart::Permission { request } => self.permissions.get(&request.request_id),
+            _ => message_part_fold_id(part).and_then(|id| self.parts.get(id)),
+        };
+        let parts = std::mem::take(&mut message.parts);
+        let mut seen = HashSet::new();
+        // Older hosts restarted ordinals for each provider message. PartFinished
+        // carries opening time even if it was appended late during settlement.
+        let collision = parts
+            .iter()
+            .filter_map(position)
+            .any(|pos| !seen.insert(pos.ordinal));
+        message.parts = if collision {
+            sort_positioned_parts(parts, |part| position(part).map(|pos| pos.opened_at))
+        } else if seen.is_empty() {
+            order_legacy_snapshot_parts(parts)
+        } else {
+            sort_positioned_parts(parts, |part| position(part).map(|pos| pos.ordinal))
+        };
+    }
+}
+
+type TranscriptPositions = HashMap<String, TurnPartPositions>;
+
 pub fn fold_transcript(path: &Path) -> Result<Vec<FoldedTurn>> {
     let mut turns = Vec::new();
     let mut open_text: HashMap<String, HashSet<String>> = HashMap::new();
     let mut closed_parts: HashSet<String> = HashSet::new();
-    let mut ordinals: HashMap<String, u32> = HashMap::new();
+    let mut ordinals = TranscriptPositions::new();
     apply_jsonl_file(
         path,
         &mut turns,
@@ -905,7 +946,7 @@ fn apply_jsonl_file(
     turns: &mut Vec<FoldedTurn>,
     open_text: &mut HashMap<String, HashSet<String>>,
     closed_parts: &mut HashSet<String>,
-    ordinals: &mut HashMap<String, u32>,
+    ordinals: &mut TranscriptPositions,
 ) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -922,14 +963,14 @@ fn apply_jsonl_file(
     Ok(())
 }
 
-fn finalize_folded_turns(turns: &mut [FoldedTurn], ordinals: &HashMap<String, u32>) {
+fn finalize_folded_turns(turns: &mut [FoldedTurn], ordinals: &TranscriptPositions) {
+    let empty = TurnPartPositions::default();
     for turn in turns {
+        let positions = ordinals.get(&turn.id).unwrap_or(&empty);
         for message in &mut turn.messages {
-            if message.role != "assistant" {
-                continue;
+            if message.role == "assistant" {
+                positions.order_message(message);
             }
-            message.parts =
-                sort_parts_by_recorded_ordinals(std::mem::take(&mut message.parts), ordinals);
         }
     }
 }
@@ -938,7 +979,7 @@ pub fn fold_envelopes(envelopes: impl IntoIterator<Item = TranscriptEnvelope>) -
     let mut turns = Vec::new();
     let mut open_text: HashMap<String, HashSet<String>> = HashMap::new();
     let mut closed_parts: HashSet<String> = HashSet::new();
-    let mut ordinals: HashMap<String, u32> = HashMap::new();
+    let mut ordinals = TranscriptPositions::new();
     for envelope in envelopes {
         apply_record(
             &mut turns,
@@ -1105,8 +1146,17 @@ pub(crate) fn agent_events_to_transcript(
 ) -> Vec<TranscriptEnvelope> {
     let mut out = Vec::new();
     let mut open: HashMap<String, OpenTextPart> = HashMap::new();
-    for envelope in envelopes {
+    // Host-session imports see the same provider-local ordinals as live Chat.
+    // Keep a part's first position through deltas, close and later tool updates.
+    let mut part_ordinals = HashMap::new();
+    for (index, envelope) in envelopes.iter().enumerate() {
+        let event_ordinal = u32::try_from(index).unwrap_or(u32::MAX);
         let turn_id = envelope.turn_id.clone();
+        let mut ordinal_for = |id| {
+            *part_ordinals
+                .entry((envelope.turn_id.as_deref(), id))
+                .or_insert(event_ordinal)
+        };
         match &envelope.payload {
             AgentEvent::TurnStarted { turn_id: started } => {
                 out.push(transcript_from_agent(
@@ -1138,15 +1188,16 @@ pub(crate) fn agent_events_to_transcript(
                 part_id,
                 message_id,
                 parent_part_id,
-                ordinal,
+                ordinal: _,
                 kind,
                 offset,
                 text,
             } => {
+                let ordinal = ordinal_for(part_id.as_str());
                 let acc = open.entry(part_id.clone()).or_insert_with(|| OpenTextPart {
                     message_id: message_id.clone(),
                     parent_part_id: parent_part_id.clone(),
-                    ordinal: *ordinal,
+                    ordinal,
                     kind: *kind,
                     text: String::new(),
                 });
@@ -1158,7 +1209,7 @@ pub(crate) fn agent_events_to_transcript(
                         part_id: part_id.clone(),
                         message_id: message_id.clone(),
                         parent_part_id: parent_part_id.clone(),
-                        ordinal: *ordinal,
+                        ordinal,
                         kind: *kind,
                         offset: *offset,
                         text: text.clone(),
@@ -1192,14 +1243,20 @@ pub(crate) fn agent_events_to_transcript(
                 out.push(transcript_from_agent(
                     envelope,
                     turn_id,
-                    TranscriptEvent::tool_call(ToolCallState::from(tool_call.clone())),
+                    TranscriptEvent::tool_call_with_ordinal(
+                        ToolCallState::from(tool_call.clone()),
+                        ordinal_for(tool_call.tool_call_id.as_str()),
+                    ),
                 ));
             }
             AgentEvent::PlanUpdated { plan } => {
                 out.push(transcript_from_agent(
                     envelope,
                     turn_id,
-                    TranscriptEvent::Plan { plan: plan.clone() },
+                    TranscriptEvent::Plan {
+                        plan: plan.clone(),
+                        ordinal: Some(event_ordinal),
+                    },
                 ));
             }
             AgentEvent::PermissionRequested { request } => {
@@ -1207,6 +1264,7 @@ pub(crate) fn agent_events_to_transcript(
                     envelope,
                     turn_id,
                     TranscriptEvent::Permission {
+                        ordinal: Some(event_ordinal),
                         request: pending_from_agent_request(request, "pending"),
                     },
                 ));
@@ -1216,6 +1274,7 @@ pub(crate) fn agent_events_to_transcript(
                     envelope,
                     turn_id,
                     TranscriptEvent::Permission {
+                        ordinal: None,
                         request: PendingPermission {
                             request_id: request_id.clone(),
                             tool: String::new(),
@@ -1285,10 +1344,21 @@ fn apply_record(
     envelope: TranscriptEnvelope,
     open_text: &mut HashMap<String, HashSet<String>>,
     closed_parts: &mut HashSet<String>,
-    ordinals: &mut HashMap<String, u32>,
+    positions: &mut TranscriptPositions,
 ) {
     let turn_id = envelope.turn_id.clone().unwrap_or_else(|| "unknown".into());
     let created_at = envelope.timestamp;
+    let mut record_position = |id: &str, ordinal: u32| {
+        positions
+            .entry(turn_id.clone())
+            .or_default()
+            .parts
+            .entry(id.to_owned())
+            .or_insert(PartPosition {
+                ordinal,
+                opened_at: created_at,
+            });
+    };
     match envelope.event {
         TranscriptEvent::TurnStarted => {
             if !turns.iter().any(|turn| turn.id == turn_id) {
@@ -1349,7 +1419,7 @@ fn apply_record(
             offset,
             text,
         } => {
-            ordinals.insert(part_id.clone(), ordinal);
+            record_position(&part_id, ordinal);
             let closed = closed_parts.contains(&part_id);
             let turn = upsert_turn(turns, &turn_id, created_at);
             apply_folded_text_part(
@@ -1375,7 +1445,7 @@ fn apply_record(
             text,
             duration_ms,
         } => {
-            ordinals.insert(part_id.clone(), ordinal);
+            record_position(&part_id, ordinal);
             closed_parts.insert(part_id.clone());
             let turn = upsert_turn(turns, &turn_id, created_at);
             apply_folded_text_part(
@@ -1435,16 +1505,38 @@ fn apply_record(
         }
         TranscriptEvent::ToolCall { tool, ordinal } => {
             if let Some(ordinal) = ordinal {
-                ordinals.insert(tool.tool_call_id.clone(), ordinal);
+                record_position(&tool.tool_call_id, ordinal);
             }
             let turn = upsert_turn(turns, &turn_id, created_at);
             apply_tool_call(turn, tool, created_at);
         }
-        TranscriptEvent::Plan { plan } => {
+        TranscriptEvent::Plan { plan, ordinal } => {
             let turn = upsert_turn(turns, &turn_id, created_at);
-            apply_plan(turn, plan, created_at);
+            let message = apply_plan(turn, plan, created_at);
+            if let Some(ordinal) = ordinal {
+                positions
+                    .entry(turn_id.clone())
+                    .or_default()
+                    .plans
+                    .entry(message.id.clone())
+                    .or_insert(PartPosition {
+                        ordinal,
+                        opened_at: created_at,
+                    });
+            }
         }
-        TranscriptEvent::Permission { request } => {
+        TranscriptEvent::Permission { request, ordinal } => {
+            if let Some(ordinal) = ordinal {
+                positions
+                    .entry(turn_id.clone())
+                    .or_default()
+                    .permissions
+                    .entry(request.request_id.clone())
+                    .or_insert(PartPosition {
+                        ordinal,
+                        opened_at: created_at,
+                    });
+            }
             let turn = upsert_turn(turns, &turn_id, created_at);
             if request.status == "pending" {
                 turn.status = TurnStatus::WaitingPermission;
@@ -1926,7 +2018,11 @@ fn apply_permission(
     upsert_message(turn, created);
 }
 
-fn apply_plan(turn: &mut FoldedTurn, plan: serde_json::Value, created_at: chrono::DateTime<Utc>) {
+fn apply_plan(
+    turn: &mut FoldedTurn,
+    plan: serde_json::Value,
+    created_at: chrono::DateTime<Utc>,
+) -> &FoldedMessage {
     let part = MessagePart::Plan { plan };
     if let Some(index) = open_assistant_index(turn) {
         let message = &mut turn.messages[index];
@@ -1937,11 +2033,11 @@ fn apply_plan(turn: &mut FoldedTurn, plan: serde_json::Value, created_at: chrono
         {
             *existing = part;
             note_message_activity(message, created_at);
-            return;
+            return message;
         }
         message.parts.push(part);
         note_message_activity(message, created_at);
-        return;
+        return message;
     }
     let mut created = FoldedMessage {
         id: format!("plan-{}", turn.id),
@@ -1953,7 +2049,7 @@ fn apply_plan(turn: &mut FoldedTurn, plan: serde_json::Value, created_at: chrono
         ..Default::default()
     };
     note_message_activity(&mut created, created_at);
-    upsert_message(turn, created);
+    upsert_message(turn, created)
 }
 
 fn apply_tool_call(turn: &mut FoldedTurn, tool: ToolCallState, created_at: chrono::DateTime<Utc>) {
@@ -1988,11 +2084,13 @@ fn apply_tool_call(turn: &mut FoldedTurn, tool: ToolCallState, created_at: chron
     upsert_message(turn, created);
 }
 
-fn upsert_message(turn: &mut FoldedTurn, message: FoldedMessage) {
-    if let Some(existing) = turn.messages.iter_mut().find(|item| item.id == message.id) {
-        *existing = message;
+fn upsert_message(turn: &mut FoldedTurn, message: FoldedMessage) -> &FoldedMessage {
+    if let Some(index) = turn.messages.iter().position(|item| item.id == message.id) {
+        turn.messages[index] = message;
+        &turn.messages[index]
     } else {
         turn.messages.push(message);
+        turn.messages.last().expect("just inserted")
     }
 }
 
@@ -3859,6 +3957,51 @@ mod tests {
     }
 
     #[test]
+    fn old_message_local_ordinals_recover_opening_tools_and_final_reply() {
+        let (_dir, store) = store();
+        let chat = create(&store, "/tmp/a");
+        let started = Utc::now();
+        let record =
+            |second, event| rec_at("turn", started + chrono::Duration::seconds(second), event);
+        let finished = |id: &str, kind| TranscriptEvent::PartFinished {
+            part_id: id.into(),
+            message_id: id.into(),
+            parent_part_id: None,
+            ordinal: 0,
+            kind,
+            text: id.into(),
+            duration_ms: None,
+        };
+        let tool = |id, ordinal| TranscriptEvent::tool_call_with_ordinal(execute_tool(id), ordinal);
+        // Older hosts numbered every new provider message from zero. Finished text
+        // may only reach the permanent log at teardown, after later tool events.
+        for row in [
+            record(0, TranscriptEvent::TurnStarted),
+            record(2, tool("read", 1)),
+            record(4, tool("search", 2)),
+            record(5, finished("a-final", TextKind::Answer)),
+            record(3, finished("m-thinking", TextKind::Thinking)),
+            record(1, finished("z-opening", TextKind::Answer)),
+            record(6, tool("read", 1)),
+        ] {
+            store.append_record(&chat.id, &row).unwrap();
+        }
+        let full = store.get_snapshot(&chat.id).unwrap();
+        let (page, _) = store.get_snapshot_page(&chat.id, 1, None).unwrap();
+        for snapshot in [full, page] {
+            let ids: Vec<_> = snapshot.messages[0]
+                .parts
+                .iter()
+                .filter_map(message_part_fold_id)
+                .collect();
+            assert_eq!(
+                ids,
+                ["z-opening", "read", "m-thinking", "search", "a-final"]
+            );
+        }
+    }
+
+    #[test]
     fn fold_restores_thinking_tool_order_from_tool_ordinals() {
         let turns = fold_envelopes([
             rec("t1", TranscriptEvent::TurnStarted),
@@ -4011,6 +4154,7 @@ mod tests {
                     turn_id,
                     now,
                     TranscriptEvent::Plan {
+                        ordinal: None,
                         plan: serde_json::json!({ "entries": [{ "content": "one" }] }),
                     },
                 ),
@@ -4036,6 +4180,7 @@ mod tests {
                     turn_id,
                     now,
                     TranscriptEvent::Plan {
+                        ordinal: None,
                         plan: serde_json::json!({ "entries": [{ "content": "two" }] }),
                     },
                 ),

@@ -285,10 +285,10 @@ pub(crate) fn close_nested_subagent_text(
     let Some(head) = closed.first().cloned() else {
         return next;
     };
-    for event in closed.into_iter().skip(1) {
-        pending.push_back(event);
+    pending.push_front(next);
+    for event in closed.into_iter().skip(1).rev() {
+        pending.push_front(event);
     }
-    pending.push_back(next);
     head
 }
 
@@ -306,13 +306,15 @@ pub(crate) fn close_open_parts(
         return next;
     };
     let head = AgentEventEnvelope::new(turn_id.clone(), parts.close(first.clone(), None));
-    for part_id in rest {
-        pending.push_back(AgentEventEnvelope::new(
+    // `next` is the head of a mapped frame. Its tail (including a possible
+    // PartClosed for the new chunk) may already be queued.
+    pending.push_front(next);
+    for part_id in rest.iter().rev() {
+        pending.push_front(AgentEventEnvelope::new(
             turn_id.clone(),
             parts.close(part_id.clone(), None),
         ));
     }
-    pending.push_back(next);
     head
 }
 

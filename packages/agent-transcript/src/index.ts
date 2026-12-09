@@ -207,7 +207,11 @@ export {
   USER_MESSAGE_COLLAPSE_LINES,
 } from "./user-message-collapse";
 
-export { foldedPartIsOpen, foldedPartIsStreamingDisplayTail } from "./folded-part";
+export {
+  foldedPartIsOpen,
+  foldedPartIsStreamingDisplayTail,
+  shouldAdoptSnapshotAssistant,
+} from "./folded-part";
 
 export { isSessionChromeOnly, shouldShowAssistantTurnEndedChrome } from "./assistant-turn-chrome";
 

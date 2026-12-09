@@ -184,6 +184,37 @@ describe("applyChatEvent", () => {
     expect(snap.state.messages[3]?.streaming).toBe(true);
   });
 
+  test("a reconnect before the first tool keeps one assistant row when its provider ID changes", () => {
+    const state = createChatTranscript("chat-1");
+    state.messages = [
+      { id: "u1", role: "user", parts: [{ type: "text", text: "hello" }] },
+      {
+        id: "session-after-reconnect",
+        role: "assistant",
+        parts: [{ type: "thinking", tool_call_id: "reason", text: "checking" }],
+      },
+    ];
+    const message = {
+      id: "provider-message",
+      role: "assistant" as const,
+      parts: [
+        ...state.messages[1]!.parts,
+        { type: "text" as const, message_id: "final", text: "done" },
+      ],
+    };
+    const next = applyChatEvent(
+      state,
+      event("chat-1", {
+        type: "turn_snapshot",
+        turn_id: "t1",
+        messages: [message],
+        open_part_ids: ["final"],
+      }),
+    ).state;
+    expect(next.messages.map((row) => row.id)).toEqual(["u1", "provider-message"]);
+    expect(next.messages[1]!.parts).toEqual(message.parts);
+  });
+
   test("turn_snapshot adopts a tool-first provisional row instead of duplicating it", () => {
     const user = applyChatEvent(
       createChatTranscript("chat-1"),

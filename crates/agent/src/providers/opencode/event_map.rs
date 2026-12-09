@@ -46,7 +46,7 @@ pub(crate) struct EventMapState {
     pub ignored_parts: HashSet<String>,
     pub pending_part_deltas: HashMap<String, Vec<(String, String)>>,
     pub started_tools: HashSet<String>,
-    pub seen_parts: HashSet<String>,
+    seen_tools: HashSet<String>,
     pub closed_turn: Option<String>,
     pub last_assistant: Option<Value>,
     pub user_message_ids: HashSet<String>,
@@ -87,7 +87,7 @@ impl EventMapState {
             ignored_parts: HashSet::new(),
             pending_part_deltas: HashMap::new(),
             started_tools: HashSet::new(),
-            seen_parts: HashSet::new(),
+            seen_tools: HashSet::new(),
             closed_turn: None,
             last_assistant: None,
             user_message_ids: HashSet::new(),
@@ -258,7 +258,6 @@ fn map_part_updated(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if let Some(part_id) = part_id {
-        state.seen_parts.insert(part_id.to_string());
         if !part_type.is_empty() {
             state
                 .part_kinds
@@ -541,14 +540,7 @@ fn map_patch(state: &mut EventMapState, turn_id: Option<String>, part: &Value) -
             },
             result: None,
         };
-        let event = complete_before_thinking(
-            state,
-            turn_id.clone(),
-            wrap(
-                turn_id.clone(),
-                AgentEvent::ToolCallCompleted { tool_call: tool },
-            ),
-        );
+        let event = map_visible_tool(state, turn_id.clone(), tool, ToolEventKind::Completed);
         if first.is_none() {
             first = Some(event);
         } else {
@@ -605,13 +597,26 @@ fn map_tool(state: &mut EventMapState, turn_id: Option<String>, part: &Value) ->
             if matches!(kind, ToolEventKind::Completed | ToolEventKind::Failed) {
                 state.started_tools.remove(&tool.tool_call_id);
             }
-            emit(complete_before_thinking(
-                state,
-                turn_id.clone(),
-                wrap(turn_id, tool_event(tool, kind)),
-            ))
+            emit(map_visible_tool(state, turn_id, tool, kind))
         }
         None => MapOut::Skip,
+    }
+}
+
+fn map_visible_tool(
+    state: &mut EventMapState,
+    turn_id: Option<String>,
+    tool: AgentTool,
+    kind: ToolEventKind,
+) -> AgentEventEnvelope {
+    let first = state.seen_tools.insert(tool.tool_call_id.clone());
+    let event = tool_event(tool, kind);
+    if first {
+        // Deltas without a partID reuse an open synthesized part. End it here
+        // so the next anonymous answer starts after the tool.
+        complete_open_streams(state, turn_id, event)
+    } else {
+        wrap(turn_id, event)
     }
 }
 
@@ -1450,6 +1455,107 @@ mod tests {
             }
         }
         (thinking, assistant)
+    }
+
+    #[test]
+    fn anonymous_deltas_split_at_a_new_tool_but_continue_through_its_updates() {
+        let mut state = EventMapState::new("ses_test".into(), AgentCurrentConfig::default());
+        let delta = |text| {
+            bus(
+                "message.part.delta",
+                serde_json::json!({
+                    "sessionID": "ses_test", "messageID": "m", "field": "text", "delta": text,
+                }),
+            )
+        };
+        let tool = |status| {
+            bus(
+                "message.part.updated",
+                serde_json::json!({
+                    "sessionID": "ses_test", "part": {
+                        "type": "tool", "messageID": "m", "callID": "read", "tool": "read",
+                        "state": { "status": status },
+                    }
+                }),
+            )
+        };
+        let mut events = Vec::new();
+        for frame in [
+            delta("opening"),
+            tool("running"),
+            delta("after"),
+            tool("completed"),
+            delta(" tool"),
+        ] {
+            events.extend(
+                drain_mapped(&mut state, Some("t".into()), frame)
+                    .0
+                    .into_iter()
+                    .map(|e| e.payload),
+            );
+        }
+        let [AgentEvent::TextChunk {
+            part_id: opening, ..
+        }, AgentEvent::PartClosed {
+            part_id: closed, ..
+        }, AgentEvent::ToolCallStarted { .. }, AgentEvent::TextChunk {
+            part_id: answer,
+            offset: 0,
+            ..
+        }, AgentEvent::ToolCallCompleted { .. }, AgentEvent::TextChunk {
+            part_id: continued,
+            offset: 5,
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}")
+        };
+        assert_eq!(opening, closed);
+        assert_ne!(opening, answer);
+        assert_eq!(answer, continued);
+    }
+
+    #[test]
+    fn buffered_deltas_keep_their_order_when_a_snapshot_names_the_part() {
+        let mut state = EventMapState::new("ses_test".into(), AgentCurrentConfig::default());
+        let pending = |text| {
+            bus(
+                "message.part.delta",
+                serde_json::json!({
+                    "sessionID": "ses_test", "messageID": "m", "partID": "answer", "field": "text", "delta": text,
+                }),
+            )
+        };
+        let snapshot = |id, kind, text| {
+            bus(
+                "message.part.updated",
+                serde_json::json!({
+                    "sessionID": "ses_test", "part": { "id": id, "messageID": "m", "type": kind, "text": text }
+                }),
+            )
+        };
+        let mut events = Vec::new();
+        for frame in [
+            snapshot("thought", "reasoning", "think"),
+            pending("one"),
+            pending("two"),
+            snapshot("answer", "text", "onetwothree"),
+        ] {
+            events.extend(
+                drain_mapped(&mut state, Some("t".into()), frame)
+                    .0
+                    .into_iter()
+                    .map(|e| e.payload),
+            );
+        }
+        assert!(matches!(events.as_slice(), [
+            AgentEvent::TextChunk { kind: TextKind::Thinking, .. },
+            AgentEvent::PartClosed { part_id, .. },
+            AgentEvent::TextChunk { offset: 0, .. },
+            AgentEvent::TextChunk { offset: 3, .. },
+            AgentEvent::TextChunk { offset: 6, .. },
+        ] if part_id == "thought"));
+        assert_eq!(reassembled_text(&events, TextKind::Answer), "onetwothree");
     }
 
     #[test]

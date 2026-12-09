@@ -1249,6 +1249,7 @@ impl AgentChatService {
             &TranscriptEnvelope::new(
                 turn_id,
                 TranscriptEvent::Permission {
+                    ordinal: None,
                     request: PendingPermission {
                         request_id: request_id.to_string(),
                         tool: String::new(),

@@ -112,7 +112,12 @@ pub fn map_event(
             None
         }
         "agent_settled" => turn_id.clone().map(|id| map_settled(state, id)),
-        "message_start" => map_message_start(state, turn_id, frame),
+        "message_start" => {
+            if frame.get("message").map(message_role) == Some("assistant") {
+                complete_open_streams(state, turn_id);
+            }
+            state.pending.pop_front()
+        }
         "message_update" => map_message_update(state, turn_id, frame),
         "message_end" => map_message_end(state, turn_id, frame),
         "tool_execution_start" => map_tool(state, turn_id, frame, AgentToolStatus::Running, false),
@@ -161,27 +166,8 @@ fn map_settled(state: &mut EventMapState, turn_id: String) -> AgentEventEnvelope
             stop: TurnStop::Completed,
         },
     };
-    wrap(Some(turn_id), payload)
-}
-
-fn map_message_start(
-    state: &mut EventMapState,
-    turn_id: Option<String>,
-    frame: &Value,
-) -> Option<AgentEventEnvelope> {
-    let message = frame.get("message")?;
-    if message_role(message) != "assistant" {
-        let _ = turn_id;
-        return None;
-    }
-    if message_has_thinking(message) {
-        let _ = ensure_thinking_id(state);
-    }
-    if message_has_text(message) {
-        let _ = ensure_assistant_id(state);
-    }
-    let _ = turn_id;
-    None
+    push(state, wrap(Some(turn_id), payload));
+    state.pending.pop_front().expect("settlement was enqueued")
 }
 
 fn map_message_end(
@@ -191,30 +177,33 @@ fn map_message_end(
 ) -> Option<AgentEventEnvelope> {
     let message = frame.get("message");
     record_turn_outcome(state, message);
-    if message.map(message_role) != Some("assistant") {
+    let Some(message) = message.filter(|message| message_role(message) == "assistant") else {
         return state.pending.pop_front();
-    }
-    let text = message.map(message_text).unwrap_or_default();
-    let thinking = message.map(message_thinking).unwrap_or_default();
-    if !thinking.is_empty() {
-        let id = ensure_thinking_id(state);
-        for event in apply_snapshot(state, &id, 0, TextKind::Thinking, &thinking) {
-            push(state, wrap(turn_id.clone(), event));
+    };
+    // The final snapshot addresses the same content indexes as the deltas,
+    // including blocks which closed before another block started.
+    match message.get("content") {
+        Some(Value::String(text)) => {
+            enqueue_snapshot(state, turn_id.clone(), 0, TextKind::Answer, text)
         }
-        state.thinking_message_id = None;
-        close_kind(state, turn_id.clone(), TextKind::Thinking);
+        Some(Value::Array(blocks)) => {
+            for (index, block) in blocks.iter().enumerate() {
+                let (kind, text) = match block.get("type").and_then(Value::as_str) {
+                    Some("text") => (TextKind::Answer, block.get("text")),
+                    Some("thinking" | "reasoning") => (
+                        TextKind::Thinking,
+                        block.get("thinking").or_else(|| block.get("text")),
+                    ),
+                    _ => continue,
+                };
+                if let Some(text) = text.and_then(Value::as_str) {
+                    enqueue_snapshot(state, turn_id.clone(), index as i64, kind, text);
+                }
+            }
+        }
+        _ => {}
     }
-    if text.is_empty() && state.assistant_message_id.is_none() {
-        return state.pending.pop_front();
-    }
-    // The streamed deltas already carry the body; only the bytes they did not
-    // deliver come from the `message_end` snapshot.
-    let message_id = ensure_assistant_id(state);
-    for event in apply_snapshot(state, &message_id, 0, TextKind::Answer, &text) {
-        push(state, wrap(turn_id.clone(), event));
-    }
-    state.assistant_message_id = None;
-    close_kind(state, turn_id, TextKind::Answer);
+    complete_open_streams(state, turn_id);
     state.pending.pop_front()
 }
 
@@ -243,33 +232,30 @@ fn text_chunk(
 
 /// Apply a vendor full-text snapshot to one part: append the tail it adds, or —
 /// when Pi replaced content it had already sent — close the part and restart.
-fn apply_snapshot(
+fn enqueue_snapshot(
     state: &mut EventMapState,
-    message_id: &str,
+    turn_id: Option<String>,
     content_index: i64,
     kind: TextKind,
     snapshot: &str,
-) -> Vec<AgentEvent> {
-    let vendor_key = part_id_of(message_id, content_index);
+) {
+    let message_id = match kind {
+        TextKind::Answer => ensure_assistant_id(state),
+        TextKind::Thinking => ensure_thinking_id(state),
+    };
+    let vendor_key = part_id_of(&message_id, content_index);
     let part_id = state.parts.current(&vendor_key);
-    match state.parts.snapshot(&part_id, snapshot) {
-        Snapshot::Unchanged => Vec::new(),
-        Snapshot::Appends(suffix) => {
-            let suffix = suffix.to_string();
-            vec![state.parts.chunk(&part_id, message_id, None, kind, suffix)]
-        }
+    let (id, text) = match state.parts.snapshot(&part_id, snapshot) {
+        Snapshot::Unchanged => return,
+        Snapshot::Appends(suffix) => (part_id, suffix.to_owned()),
         Snapshot::Revised => {
-            let snapshot = snapshot.to_string();
             let closed = state.parts.close(part_id, None);
-            let revised = state.parts.revise(&vendor_key);
-            vec![
-                closed,
-                state
-                    .parts
-                    .chunk(&revised, message_id, None, kind, snapshot),
-            ]
+            push(state, wrap(turn_id.clone(), closed));
+            (state.parts.revise(&vendor_key), snapshot.to_owned())
         }
-    }
+    };
+    let chunk = state.parts.chunk(&id, &message_id, None, kind, text);
+    push(state, wrap(turn_id, chunk));
 }
 
 fn map_message_update(
@@ -326,24 +312,6 @@ fn map_message_update(
                 wrap(turn_id, chunk),
             ))
         }
-        "text_end" => {
-            // `content` is the settled body. Pi sometimes rewrites what it
-            // streamed, which closes the part and restarts under a new id.
-            if let Some(content) = event.get("content").and_then(Value::as_str) {
-                let content = content.to_string();
-                let message_id = ensure_assistant_id(state);
-                for payload in apply_snapshot(
-                    state,
-                    &message_id,
-                    content_index,
-                    TextKind::Answer,
-                    &content,
-                ) {
-                    push(state, wrap(turn_id.clone(), payload));
-                }
-            }
-            state.pending.pop_front()
-        }
         "thinking_start" => {
             let _ = ensure_thinking_id(state);
             state.pending.pop_front()
@@ -362,9 +330,18 @@ fn map_message_update(
                 wrap(turn_id, chunk),
             ))
         }
-        "thinking_end" => {
-            state.thinking_message_id = None;
-            close_kind(state, turn_id, TextKind::Thinking);
+        "text_end" | "thinking_end" => {
+            let kind = if ty == "thinking_end" {
+                TextKind::Thinking
+            } else {
+                TextKind::Answer
+            };
+            if let Some(content) = event.get("content").and_then(Value::as_str) {
+                enqueue_snapshot(state, turn_id.clone(), content_index, kind, content);
+            }
+            if kind == TextKind::Thinking {
+                close_kind(state, turn_id, kind);
+            }
             state.pending.pop_front()
         }
         "toolcall_start" => {
@@ -427,7 +404,9 @@ fn map_tool(
             turn_id.clone(),
             wrap(turn_id, AgentEvent::PlanUpdated { plan }),
         )),
-        ToolMapOut::FoldThinking { text, done } => fold_thinking(state, turn_id, text, done),
+        ToolMapOut::FoldThinking { text, done } => {
+            fold_thinking(state, turn_id, tool_call_id, text, done)
+        }
         ToolMapOut::Tool(tool) => {
             let event = tool_event(&tool, status, is_error);
             state.tools.insert(tool.tool_call_id.clone(), tool);
@@ -595,16 +574,16 @@ pub fn is_dialog_needing_immediate_cancel(frame: &Value) -> Option<String> {
 fn fold_thinking(
     state: &mut EventMapState,
     turn_id: Option<String>,
+    tool_call_id: &str,
     text: String,
     done: bool,
 ) -> Option<AgentEventEnvelope> {
-    let message_id = ensure_thinking_id(state);
+    let message_id = format!("pi-thinking:{tool_call_id}");
     if !text.is_empty() {
         let chunk = text_chunk(state, &message_id, 0, TextKind::Thinking, text);
         push(state, wrap(turn_id.clone(), chunk));
     }
     if done {
-        state.thinking_message_id = None;
         close_kind(state, turn_id, TextKind::Thinking);
     }
     state.pending.pop_front()
@@ -622,9 +601,6 @@ fn complete_before_thinking(
     turn_id: Option<String>,
     next: AgentEventEnvelope,
 ) -> AgentEventEnvelope {
-    if !state.parts.open_of(TextKind::Thinking).is_empty() {
-        state.thinking_message_id = None;
-    }
     close_open_parts(
         &mut state.parts,
         &mut state.pending,
@@ -639,9 +615,6 @@ fn complete_before_assistant(
     turn_id: Option<String>,
     next: AgentEventEnvelope,
 ) -> AgentEventEnvelope {
-    if !state.parts.open_of(TextKind::Answer).is_empty() {
-        state.assistant_message_id = None;
-    }
     close_open_parts(
         &mut state.parts,
         &mut state.pending,
@@ -685,46 +658,6 @@ fn usage_nonzero(usage: &Value) -> bool {
         .is_some_and(|total| total > 0.0)
 }
 
-fn message_text(message: &Value) -> String {
-    if let Some(text) = message.get("content").and_then(Value::as_str) {
-        return text.to_string();
-    }
-    let Some(items) = message.get("content").and_then(Value::as_array) else {
-        return String::new();
-    };
-    items
-        .iter()
-        .filter_map(|part| {
-            if part.get("type").and_then(Value::as_str) == Some("text") {
-                part.get("text").and_then(Value::as_str)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-fn message_thinking(message: &Value) -> String {
-    let Some(items) = message.get("content").and_then(Value::as_array) else {
-        return String::new();
-    };
-    items
-        .iter()
-        .filter_map(|part| {
-            if matches!(
-                part.get("type").and_then(Value::as_str),
-                Some("thinking" | "reasoning")
-            ) {
-                part.get("thinking")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 fn message_role(message: &Value) -> &str {
     message.get("role").and_then(Value::as_str).unwrap_or("")
 }
@@ -749,14 +682,6 @@ fn record_turn_outcome(state: &mut EventMapState, message: Option<&Value>) {
         }
         _ => {}
     }
-}
-
-fn message_has_text(message: &Value) -> bool {
-    !message_text(message).is_empty()
-}
-
-fn message_has_thinking(message: &Value) -> bool {
-    !message_thinking(message).is_empty()
 }
 
 #[cfg(test)]
@@ -795,6 +720,39 @@ mod tests {
         assert_eq!(reassembled_text(&events, TextKind::Answer), "Hello");
         // `text_end` repeats the settled body, so it must not append a second copy.
         assert_eq!(reassemble(&events).len(), 1);
+    }
+
+    #[test]
+    fn message_end_keeps_each_streamed_or_snapshot_only_block_in_order() {
+        let events = map_jsonl(
+            r#"
+{"type":"message_start","message":{"role":"assistant","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"opening"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":1,"delta":"reason"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":1,"content":"reason"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":2,"delta":"fin"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"opening"},{"type":"thinking","thinking":"reason"},{"type":"text","text":"final"},{"type":"text","text":"tail"}]}}
+{"type":"agent_settled"}
+"#,
+            "t1",
+        );
+        let blocks: Vec<_> = reassemble(&events)
+            .into_iter()
+            .map(|(_, kind, text)| (kind, text))
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                (TextKind::Answer, "opening".into()),
+                (TextKind::Thinking, "reason".into()),
+                (TextKind::Answer, "final".into()),
+                (TextKind::Answer, "tail".into()),
+            ]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnCompleted { .. })
+        ));
     }
 
     #[test]

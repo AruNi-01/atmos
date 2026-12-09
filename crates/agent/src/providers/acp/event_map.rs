@@ -173,6 +173,7 @@ pub(crate) fn map_event(
             let nested_parent = (!seen)
                 .then(|| update.parent_tool_call_id.clone())
                 .flatten();
+            let new_host_tool = !seen && update.parent_tool_call_id.is_none();
             match map_tool_call(&state.provider_id, &update, &mut state.overlay) {
                 ToolMapOut::FoldThinking { text, done } => {
                     let event = fold_thinking(state, turn_id.clone(), text, done);
@@ -183,10 +184,11 @@ pub(crate) fn map_event(
                     if state.is_cursor() {
                         state.plan_document_active = false;
                     }
-                    Some(complete_before_thinking(
+                    Some(close_before_tool(
                         state,
                         turn_id.clone(),
                         wrap(turn_id, AgentEvent::PlanUpdated { plan }),
+                        new_host_tool,
                     ))
                 }
                 ToolMapOut::Hide => None,
@@ -221,7 +223,7 @@ pub(crate) fn map_event(
                             },
                         ));
                     }
-                    Some(complete_before_thinking(state, turn_id, mapped))
+                    Some(close_before_tool(state, turn_id, mapped, new_host_tool))
                 }
                 ToolMapOut::Replace { tool_call_id, tool } => {
                     debug_assert_eq!(tool_call_id, tool.tool_call_id);
@@ -230,11 +232,8 @@ pub(crate) fn map_event(
                         crate::contract::AgentToolStatus::Failed => ToolEventKind::Failed,
                         _ => ToolEventKind::Updated,
                     };
-                    Some(complete_before_thinking(
-                        state,
-                        turn_id.clone(),
-                        wrap(turn_id, tool_event(tool, kind)),
-                    ))
+                    // A poll can have a new wire ID while updating an existing tool.
+                    Some(wrap(turn_id, tool_event(tool, kind)))
                 }
             }
         }
@@ -286,20 +285,21 @@ pub(crate) fn map_event(
                     stop: TurnStop::Completed,
                 },
             };
-            Some(complete_before_thinking(
+            Some(close_host_streams(
                 state,
                 Some(turn_id.clone()),
                 wrap(Some(turn_id), event),
             ))
         }
         AcpSessionEvent::Error { message, .. } => turn_id.map(|turn_id| {
-            wrap(
+            let event = wrap(
                 Some(turn_id.clone()),
                 AgentEvent::TurnFailed {
-                    turn_id,
+                    turn_id: turn_id.clone(),
                     error: message,
                 },
-            )
+            );
+            close_host_streams(state, Some(turn_id), event)
         }),
         AcpSessionEvent::Plan(plan) => {
             if state.should_suppress_session_plan() {
@@ -363,7 +363,7 @@ pub(crate) fn map_event(
         AcpSessionEvent::SessionClosed { .. } | AcpSessionEvent::SessionEnded => {
             state.overlay.grok_tasks.clear();
             state.tools.clear();
-            Some(complete_before_thinking(
+            Some(close_host_streams(
                 state,
                 turn_id.clone(),
                 wrap(turn_id, AgentEvent::SessionClosed),
@@ -629,6 +629,28 @@ fn complete_before_thinking(
         TextKind::Thinking,
         next,
     )
+}
+
+fn close_before_tool(
+    state: &mut EventMapState,
+    turn_id: Option<String>,
+    next: AgentEventEnvelope,
+    new_host_tool: bool,
+) -> AgentEventEnvelope {
+    if new_host_tool {
+        close_host_streams(state, turn_id, next)
+    } else {
+        next
+    }
+}
+
+fn close_host_streams(
+    state: &mut EventMapState,
+    turn_id: Option<String>,
+    next: AgentEventEnvelope,
+) -> AgentEventEnvelope {
+    let next = complete_before_assistant(state, turn_id.clone(), next);
+    complete_before_thinking(state, turn_id, next)
 }
 
 fn complete_before_assistant(
@@ -939,6 +961,93 @@ mod tests {
             usage: None,
             session_id: None,
         })
+    }
+
+    #[test]
+    fn unclosed_answer_splits_at_a_new_tool_and_at_turn_end() {
+        let mut state = state();
+        let tool = |status| {
+            AcpSessionEvent::ToolCall(ToolCallUpdate {
+                tool_call_id: "read".into(),
+                parent_tool_call_id: None,
+                session_id: None,
+                tool: "Read".into(),
+                acp_kind: Some("read".into()),
+                description: String::new(),
+                status,
+                raw_input: None,
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_output: None,
+                detail: None,
+            })
+        };
+        let mut events = Vec::new();
+        for event in [
+            stream_delta("message", "checking"),
+            tool(ToolCallStatus::Running),
+            stream_delta("message", "found"),
+            tool(ToolCallStatus::Completed),
+            stream_delta("message", " it"),
+            AcpSessionEvent::TurnEnd(AcpTurnStop::Completed),
+        ] {
+            events.extend(payloads(&mut state, event));
+        }
+        let [AgentEvent::TextChunk {
+            part_id: opening, ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_opening,
+            ..
+        }, AgentEvent::ToolCallStarted { .. }, AgentEvent::TextChunk {
+            part_id: answer,
+            offset: 0,
+            ..
+        }, AgentEvent::ToolCallCompleted { .. }, AgentEvent::TextChunk {
+            part_id: continued,
+            offset: 5,
+            ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_answer,
+            ..
+        }, AgentEvent::TurnCompleted { .. }] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}")
+        };
+        assert_eq!(opening, closed_opening);
+        assert_ne!(opening, answer);
+        assert_eq!(answer, continued);
+        assert_eq!(answer, closed_answer);
+        let next = map_event(
+            &mut state,
+            Some("turn-2".into()),
+            stream_delta("message", "next"),
+        )
+        .unwrap();
+        assert!(
+            matches!(next.payload, AgentEvent::TextChunk { part_id, offset: 0, .. } if &part_id != answer)
+        );
+    }
+
+    #[test]
+    fn finished_answer_after_thinking_emits_its_chunk_before_its_close() {
+        let mut state = state();
+        payloads(&mut state, stream_delta("thinking", "checking"));
+        let events = payloads(
+            &mut state,
+            AcpSessionEvent::Stream(StreamDelta {
+                role: "assistant".into(),
+                kind: "message".into(),
+                delta: "done".into(),
+                done: true,
+                usage: None,
+                session_id: None,
+            }),
+        );
+        assert!(matches!(events.as_slice(), [
+            AgentEvent::PartClosed { part_id: thinking, .. },
+            AgentEvent::TextChunk { part_id: answer, .. },
+            AgentEvent::PartClosed { part_id: closed_answer, .. },
+        ] if thinking != answer && answer == closed_answer));
     }
 
     #[test]

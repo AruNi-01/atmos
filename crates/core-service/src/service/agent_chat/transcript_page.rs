@@ -263,7 +263,7 @@ fn try_build_page(
 fn last_pending_permission_from(envelopes: &[TranscriptEnvelope]) -> Option<PendingPermission> {
     let mut pending = None;
     for envelope in envelopes {
-        if let TranscriptEvent::Permission { request } = &envelope.event {
+        if let TranscriptEvent::Permission { request, .. } = &envelope.event {
             pending = if request.status == "pending" {
                 Some(request.clone())
             } else {

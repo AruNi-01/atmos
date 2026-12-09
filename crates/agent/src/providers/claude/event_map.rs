@@ -17,14 +17,21 @@ use super::codec::{frame_kind, ClaudeFrameKind};
 use super::rpc::{pending_from_can_use_tool, permission_request_event};
 use super::tool_map::{map_tool_result, map_tool_use_nested, ToolMapOut};
 
+struct StreamedBlock {
+    index: u64,
+    kind: TextKind,
+    message_id: String,
+}
+
 pub(crate) struct EventMapState {
     pub persistence: Option<AgentPersistenceHandle>,
     pub pending: VecDeque<AgentEventEnvelope>,
     pub assistant_message_id: Option<String>,
     pub thinking_message_id: Option<String>,
-    /// Open parts are the only "a stream is in flight" state — the old
-    /// `streamed_assistant` / `streamed_thinking` flags duplicated it.
     pub parts: TextParts,
+    // A closing snapshot can repeat a block already closed by a later delta.
+    // Parent and child messages can stream on the same stdout.
+    streamed_blocks: HashMap<Option<String>, Vec<StreamedBlock>>,
     pub tools: HashMap<String, AgentTool>,
     pub identity: AgentIdentity,
     pub capabilities: crate::contract::AgentCapabilities,
@@ -53,6 +60,7 @@ impl EventMapState {
             assistant_message_id: None,
             thinking_message_id: None,
             parts: TextParts::default(),
+            streamed_blocks: HashMap::new(),
             tools: HashMap::new(),
             identity: AgentIdentity {
                 id: "claude".into(),
@@ -196,6 +204,7 @@ fn map_stream_event(
     // `--include-partial-messages`: occupancy often lands on message_start
     // (`message.usage` with input + cache) rather than the later assistant frame.
     if event_type == Some("message_start") {
+        state.streamed_blocks.remove(&parent_tool_use_id(frame));
         if let Some(usage) = event
             .get("message")
             .and_then(|message| message.get("usage"))
@@ -211,53 +220,61 @@ fn map_stream_event(
     let parent_tool_call_id = parent_tool_use_id(frame);
     // `event.index` is the vendor's content-block index: two blocks are two parts.
     let block_index = content_block_index(event);
-    match delta.get("type").and_then(Value::as_str) {
-        Some("text_delta") => {
-            let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
-            if text.is_empty() {
-                return MappedFrame::Omit;
-            }
-            let message_id = assistant_id(state);
-            let chunk = text_chunk(
-                state,
-                &message_id,
-                block_index,
-                TextKind::Answer,
-                text.to_string(),
-                parent_tool_call_id,
-            );
-            MappedFrame::Envelope(complete_before_thinking(
-                state,
-                turn_id.clone(),
-                wrap(turn_id, chunk),
-            ))
+    let (kind, text) = match delta.get("type").and_then(Value::as_str) {
+        Some("text_delta") => (TextKind::Answer, delta.get("text")),
+        Some("thinking_delta") => (
+            TextKind::Thinking,
+            delta.get("thinking").or_else(|| delta.get("text")),
+        ),
+        _ => return MappedFrame::Omit,
+    };
+    let Some(text) = text.and_then(Value::as_str).filter(|text| !text.is_empty()) else {
+        return MappedFrame::Omit;
+    };
+    let known = state
+        .streamed_blocks
+        .get(&parent_tool_call_id)
+        .and_then(|blocks| {
+            blocks
+                .iter()
+                .find(|block| block.index == block_index && block.kind == kind)
+        });
+    let message_id = match known {
+        Some(block) => block.message_id.clone(),
+        None => {
+            let id = if parent_tool_call_id.is_some() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                match kind {
+                    TextKind::Answer => assistant_id(state),
+                    TextKind::Thinking => thinking_id(state),
+                }
+            };
+            state
+                .streamed_blocks
+                .entry(parent_tool_call_id.clone())
+                .or_default()
+                .push(StreamedBlock {
+                    index: block_index,
+                    kind,
+                    message_id: id.clone(),
+                });
+            id
         }
-        Some("thinking_delta") => {
-            let text = delta
-                .get("thinking")
-                .or_else(|| delta.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if text.is_empty() {
-                return MappedFrame::Omit;
-            }
-            let message_id = thinking_id(state);
-            let chunk = text_chunk(
-                state,
-                &message_id,
-                block_index,
-                TextKind::Thinking,
-                text.to_string(),
-                parent_tool_call_id,
-            );
-            MappedFrame::Envelope(complete_before_assistant(
-                state,
-                turn_id.clone(),
-                wrap(turn_id, chunk),
-            ))
-        }
-        _ => MappedFrame::Omit,
-    }
+    };
+    let chunk = text_chunk(
+        state,
+        &message_id,
+        block_index,
+        kind,
+        text.to_owned(),
+        parent_tool_call_id,
+    );
+    let event = wrap(turn_id.clone(), chunk);
+    MappedFrame::Envelope(match kind {
+        TextKind::Answer => complete_before_thinking(state, turn_id, event),
+        TextKind::Thinking => complete_before_assistant(state, turn_id, event),
+    })
 }
 
 fn content_block_index(event: &Value) -> u64 {
@@ -346,22 +363,41 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
         .cloned()
         .unwrap_or_default();
 
-    let mut first: Option<AgentEventEnvelope> = None;
-    let push = |state: &mut EventMapState,
-                first: &mut Option<AgentEventEnvelope>,
-                event: AgentEventEnvelope| {
-        if first.is_none() {
-            *first = Some(event);
-        } else {
-            state.pending.push_back(event);
-        }
+    // A single assistant frame can contain several blocks. Drain each block's
+    // queued events after its head before mapping the next block.
+    let mut frame_events = VecDeque::new();
+    let mut push = |state: &mut EventMapState, event: AgentEventEnvelope| {
+        frame_events.push_back(event);
+        frame_events.append(&mut state.pending);
     };
 
-    // The `assistant` frame snapshots the message the stream was building, so a
-    // block lands on the stream's own part when one is open and only opens a part
-    // of its own when nothing streamed.
-    let mut streamed_answer = state.parts.open_of(TextKind::Answer).into_iter().next();
-    let mut streamed_thinking = state.parts.open_of(TextKind::Thinking).into_iter().next();
+    let mut streamed = state
+        .streamed_blocks
+        .remove(&parent_tool_call_id)
+        .unwrap_or_default();
+    let mut snapshot_block = |state: &mut EventMapState, index, kind| {
+        // A partial assistant frame may omit earlier blocks and renumber the
+        // remaining snapshot indexes. Match their original kind in stream order.
+        let found = streamed
+            .iter()
+            .position(|block| block.index == index && block.kind == kind)
+            .or_else(|| streamed.iter().position(|block| block.kind == kind));
+        match found {
+            Some(position) => {
+                let block = streamed.remove(position);
+                let part_id = part_id_of(&block.message_id, block.index);
+                (block.message_id, part_id)
+            }
+            None => {
+                let message_id = match kind {
+                    TextKind::Answer => assistant_id(state),
+                    TextKind::Thinking => thinking_id(state),
+                };
+                let part_id = part_id_of(&message_id, index);
+                (message_id, part_id)
+            }
+        }
+    };
 
     for (block_index, block) in content.iter().enumerate() {
         let block_index = block_index as u64;
@@ -377,10 +413,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let message_id = thinking_id(state);
-                let part_id = streamed_thinking
-                    .take()
-                    .unwrap_or_else(|| part_id_of(&message_id, block_index));
+                let (message_id, part_id) = snapshot_block(state, block_index, TextKind::Thinking);
                 for chunk in apply_snapshot(
                     state,
                     &part_id,
@@ -394,10 +427,10 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                         turn_id.clone(),
                         wrap(turn_id.clone(), chunk),
                     );
-                    push(state, &mut first, event);
+                    push(state, event);
                 }
                 for event in close_parts(state, turn_id.clone(), TextKind::Thinking) {
-                    push(state, &mut first, event);
+                    push(state, event);
                 }
                 state.thinking_message_id = None;
             }
@@ -407,10 +440,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let message_id = assistant_id(state);
-                let part_id = streamed_answer
-                    .take()
-                    .unwrap_or_else(|| part_id_of(&message_id, block_index));
+                let (message_id, part_id) = snapshot_block(state, block_index, TextKind::Answer);
                 for chunk in apply_snapshot(
                     state,
                     &part_id,
@@ -424,7 +454,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                         turn_id.clone(),
                         wrap(turn_id.clone(), chunk),
                     );
-                    push(state, &mut first, event);
+                    push(state, event);
                 }
             }
             "tool_use" => {
@@ -456,7 +486,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), chunk),
                         );
-                        push(state, &mut first, event);
+                        push(state, event);
                     }
                     ToolMapOut::FoldPlan { plan } => {
                         let event = complete_open_streams(
@@ -464,7 +494,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), AgentEvent::PlanUpdated { plan }),
                         );
-                        push(state, &mut first, event);
+                        push(state, event);
                     }
                     ToolMapOut::SyncMode { mode, tool } => {
                         state.current_config.mode = Some(mode.clone());
@@ -485,11 +515,11 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), AgentEvent::ConfigChanged { config }),
                         );
-                        push(state, &mut first, config_event);
+                        push(state, config_event);
                         if let Some(tool) = tool {
                             let tool_event =
                                 wrap(turn_id.clone(), tool_event(tool, AgentToolStatus::Running));
-                            push(state, &mut first, tool_event);
+                            push(state, tool_event);
                         }
                     }
                     ToolMapOut::Hide => {}
@@ -499,14 +529,14 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), tool_event(wait, AgentToolStatus::Running)),
                         );
-                        push(state, &mut first, wait_event);
+                        push(state, wait_event);
                         let status = parent.status;
                         let parent_event = complete_open_streams(
                             state,
                             turn_id.clone(),
                             wrap(turn_id.clone(), merge_tool_event(parent, status)),
                         );
-                        push(state, &mut first, parent_event);
+                        push(state, parent_event);
                     }
                     ToolMapOut::Merge { tool } => {
                         let status = tool.status;
@@ -515,7 +545,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), merge_tool_event(tool, status)),
                         );
-                        push(state, &mut first, event);
+                        push(state, event);
                     }
                     ToolMapOut::Tool(tool) => {
                         let event = complete_open_streams(
@@ -523,7 +553,7 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
                             turn_id.clone(),
                             wrap(turn_id.clone(), tool_event(tool, AgentToolStatus::Running)),
                         );
-                        push(state, &mut first, event);
+                        push(state, event);
                     }
                 }
             }
@@ -532,10 +562,12 @@ fn map_assistant(state: &mut EventMapState, turn_id: Option<String>, frame: &Val
     }
 
     for event in close_parts(state, turn_id.clone(), TextKind::Answer) {
-        push(state, &mut first, event);
+        push(state, event);
     }
     state.assistant_message_id = None;
 
+    let first = frame_events.pop_front();
+    state.pending = frame_events;
     match first {
         Some(event) => MappedFrame::Envelope(event),
         None => MappedFrame::Omit,
@@ -608,6 +640,7 @@ fn map_user(state: &mut EventMapState, turn_id: Option<String>, frame: &Value) -
 }
 
 fn map_result(state: &mut EventMapState, turn_id: Option<String>, frame: &Value) -> MappedFrame {
+    state.streamed_blocks.remove(&parent_tool_use_id(frame));
     // Nested child `result` frames must not settle the host turn.
     if parent_tool_use_id(frame).is_some() {
         return MappedFrame::Omit;
@@ -1063,6 +1096,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn assistant_frame_emits_each_block_and_its_closes_in_content_order() {
+        let mut state = EventMapState::new(AgentCurrentConfig::default());
+        let frame = json!({
+            "type": "assistant", "message": { "id": "m", "content": [
+                { "type": "text", "text": "first" },
+                { "type": "text", "text": "second" },
+                { "type": "thinking", "thinking": "checking" },
+                { "type": "tool_use", "id": "read", "name": "Read", "input": { "file_path": "README.md" } },
+                { "type": "text", "text": "final" },
+            ] }
+        });
+        let (mapped, _) = drain_mapped(&mut state, Some("t".into()), &frame);
+        let events: Vec<_> = mapped.into_iter().map(|e| e.payload).collect();
+        let [AgentEvent::TextChunk { part_id: first, .. }, AgentEvent::TextChunk {
+            part_id: second, ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_first,
+            ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_second,
+            ..
+        }, AgentEvent::TextChunk {
+            part_id: thought,
+            kind: TextKind::Thinking,
+            ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_thought,
+            ..
+        }, AgentEvent::ToolCallStarted { .. }, AgentEvent::TextChunk {
+            part_id: answer,
+            text,
+            ..
+        }, AgentEvent::PartClosed {
+            part_id: closed_answer,
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}")
+        };
+        assert_eq!(first, closed_first);
+        assert_eq!(second, closed_second);
+        assert_eq!(thought, closed_thought);
+        assert_eq!(answer, closed_answer);
+        assert_eq!(text, "final");
+    }
+
+    #[test]
+    fn assistant_snapshot_reuses_streamed_blocks_even_after_thinking_closed() {
+        let mut state = EventMapState::new(AgentCurrentConfig::default());
+        let delta = |index, delta: Value| {
+            json!({
+                "type": "stream_event",
+                "event": { "type": "content_block_delta", "index": index, "delta": delta }
+            })
+        };
+        let mut events = Vec::new();
+        for frame in [
+            delta(0, json!({"type":"thinking_delta","thinking":"reason"})),
+            delta(1, json!({"type":"text_delta","text":"first"})),
+            delta(2, json!({"type":"text_delta","text":"sec"})),
+            json!({"type":"assistant","message":{"id":"native","content":[
+                {"type":"thinking","thinking":"reason"},
+                {"type":"text","text":"first"},
+                {"type":"text","text":"second"},
+            ]}}),
+        ] {
+            let (mapped, _) = drain_mapped(&mut state, Some("t".into()), &frame);
+            events.extend(mapped.into_iter().map(|e| e.payload));
+        }
+        let blocks: Vec<_> = reassemble(&events)
+            .into_iter()
+            .map(|(_, kind, text)| (kind, text))
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                (TextKind::Thinking, "reason".into()),
+                (TextKind::Answer, "first".into()),
+                (TextKind::Answer, "second".into()),
+            ]
+        );
     }
 
     #[test]
