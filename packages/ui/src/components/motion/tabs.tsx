@@ -44,6 +44,7 @@ function useTabs() {
 
 const PILL_MS = 320;
 const PILL_TRANSFORM = `transform ${PILL_MS}ms ${EASE_OUT_CSS}`;
+const SELECTED_TAB = '[role="tab"][aria-selected="true"]';
 
 type IndicatorBox = { x: number; y: number; w: number; h: number };
 
@@ -57,7 +58,7 @@ function boxesNear(a: IndicatorBox, b: IndicatorBox, eps = 0.5) {
 }
 
 function measureSelectedTab(list: HTMLElement, underline: boolean, orientation: Orientation) {
-  const selected = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+  const selected = list.querySelector<HTMLElement>(SELECTED_TAB);
   if (!selected) return null;
   const listRect = list.getBoundingClientRect();
   const tabRect = selected.getBoundingClientRect();
@@ -184,11 +185,13 @@ export function TabsList({
   children,
   className,
   indicatorClassName,
+  isReordering = false,
   trailing,
 }: {
   children: ReactNode;
   className?: string;
   indicatorClassName?: string;
+  isReordering?: boolean;
   /** Chrome that must stay outside the sliding pill's clip box (e.g. + / overflow). */
   trailing?: ReactNode;
 }) {
@@ -205,6 +208,12 @@ export function TabsList({
     const list = listRef.current;
     const indicator = indicatorRef.current;
     if (!list || !indicator) return;
+
+    if (isReordering) {
+      list.dataset.centerTabsInlineIndicator = "";
+      layoutRef.current = null;
+      return;
+    }
 
     const place = (animate: boolean) => {
       const box = measureSelectedTab(list, underline, orientation);
@@ -228,18 +237,34 @@ export function TabsList({
       });
     };
 
-    place(layoutRef.current != null);
+    let settleRaf = 0;
+    if (list.hasAttribute("data-center-tabs-inline-indicator")) {
+      // Keep the fill on the tab until its sortable transform has settled,
+      // then position the shared pill before showing it again.
+      const restoreIndicator = () => {
+        const sortable = list.querySelector(SELECTED_TAB)?.closest("[data-center-tab-sortable]");
+        if (sortable && getComputedStyle(sortable).transform !== "none") {
+          settleRaf = requestAnimationFrame(restoreIndicator);
+          return;
+        }
+        place(false);
+        delete list.dataset.centerTabsInlineIndicator;
+      };
+      settleRaf = requestAnimationFrame(restoreIndicator);
+    } else {
+      place(layoutRef.current != null);
+    }
 
     let followRaf = 0;
     const follow = (animate: boolean) => {
       if (followRaf) return;
       followRaf = requestAnimationFrame(() => {
         followRaf = 0;
-        place(animate);
+        if (!list.hasAttribute("data-center-tabs-inline-indicator")) place(animate);
       });
     };
 
-    const selected = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    const selected = list.querySelector<HTMLElement>(SELECTED_TAB);
     const scroller = list.querySelector<HTMLElement>("[data-center-tabs-scroll]") ?? list;
     const resizeObserver = new ResizeObserver(() => follow(true));
     resizeObserver.observe(list);
@@ -255,16 +280,18 @@ export function TabsList({
     const onScroll = () => follow(false);
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      cancelAnimationFrame(settleRaf);
       cancelAnimationFrame(followRaf);
       resizeObserver.disconnect();
       mutationObserver.disconnect();
       scroller.removeEventListener("scroll", onScroll);
     };
-  }, [orientation, reduce, underline, value]);
+  }, [isReordering, orientation, reduce, underline, value]);
 
   const indicator = (
     <span
       ref={indicatorRef}
+      data-tab-indicator=""
       aria-hidden
       className={cn(
         "pointer-events-none absolute top-0 left-0 z-0",

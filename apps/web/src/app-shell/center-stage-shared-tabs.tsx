@@ -173,6 +173,7 @@ export function CenterStageTabList({
   afterTabs,
   children,
   className,
+  isReordering,
   onValueChange,
   orientation = "horizontal",
   value,
@@ -183,6 +184,7 @@ export function CenterStageTabList({
   afterTabs?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  isReordering?: boolean;
   onValueChange?: (value: string) => void;
   orientation?: "horizontal" | "vertical";
   value: string;
@@ -215,6 +217,7 @@ export function CenterStageTabList({
               : "flex h-8 max-w-full min-w-0 justify-start overflow-hidden bg-background py-0.5 pr-0 pl-0.5"
           }
           indicatorClassName={CENTER_STAGE_TAB_INDICATOR_CLASS}
+          isReordering={isReordering}
           trailing={afterTabs}
         >
           {children}

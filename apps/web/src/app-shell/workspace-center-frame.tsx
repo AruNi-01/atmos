@@ -410,8 +410,9 @@ function WorkspaceCenterFrameImpl({
 
   const panelVisible = React.useCallback(
     (panelTabId: string, paneId?: string) => {
-      if (paneId && paneActiveTabById) {
-        return paneActiveTabById[paneId] === panelTabId;
+      if (paneActiveTabById) {
+        const owner = paneId ?? tabToPaneId?.[panelTabId];
+        return Boolean(owner && paneActiveTabById[owner] === panelTabId);
       }
       return isFramePanelVisible({
         isActiveFrame: isActiveContext,
@@ -420,7 +421,7 @@ function WorkspaceCenterFrameImpl({
         panelTabId,
       });
     },
-    [frameActiveTab, isActiveContext, multiActiveTabIds, paneActiveTabById],
+    [frameActiveTab, isActiveContext, multiActiveTabIds, paneActiveTabById, tabToPaneId],
   );
 
   const panelStyle = React.useCallback(
@@ -443,26 +444,30 @@ function WorkspaceCenterFrameImpl({
     [contextOpenFiles],
   );
   const explorerSinglePane = isCenterExplorerSinglePaneLayout({
+    paneActiveTabById,
     multiActiveTabIds,
     paneSlotBoxes,
   });
-  // Hosts follow the pane's *active* tab, not strip membership. Files still
-  // sitting in the tab bar must not keep a sidecar mounted over Agent Chat.
+  // A preview without pane geometry can use the validated root selection.
+  const rootExplorerTab =
+    (isUrlSyncedActive || galleryPreview) && panelVisible(frameActiveTab) ? frameActiveTab : null;
+  const explorerHostInput = {
+    paneActiveTabById,
+    paneSlotBoxes,
+    frameActiveTab: rootExplorerTab,
+    singlePane: explorerSinglePane,
+  };
   const fileExplorerHostPaneIds = stabilizeExplorerHostPaneIds(
     collectExplorerSidecarHostPaneIds({
-      paneActiveTabById,
-      frameActiveTab,
+      ...explorerHostInput,
       isSurfaceTab: (tabId) => isFileExplorerSurfaceTab(tabId, regularFilePathSet),
-      singlePane: explorerSinglePane,
     }),
     { singlePane: explorerSinglePane },
   );
   const changesExplorerHostPaneIds = stabilizeExplorerHostPaneIds(
     collectExplorerSidecarHostPaneIds({
-      paneActiveTabById,
-      frameActiveTab,
+      ...explorerHostInput,
       isSurfaceTab: isChangesExplorerSurfaceTab,
-      singlePane: explorerSinglePane,
     }),
     { singlePane: explorerSinglePane },
   );
@@ -513,7 +518,7 @@ function WorkspaceCenterFrameImpl({
       const activeTab = paneActiveTabId({
         paneId,
         paneActiveTabById,
-        frameActiveTab,
+        frameActiveTab: rootExplorerTab,
       });
       if (kind === "files") {
         if (explorerLayout.filesCollapsed) return 0;
@@ -531,9 +536,9 @@ function WorkspaceCenterFrameImpl({
       explorerLayout.filesCollapsed,
       explorerLayout.filesWidth,
       explorerLayoutActions,
-      frameActiveTab,
       paneActiveTabById,
       regularFilePathSet,
+      rootExplorerTab,
     ],
   );
 
@@ -1200,7 +1205,7 @@ function WorkspaceCenterFrameImpl({
         const activeTab = paneActiveTabId({
           paneId,
           paneActiveTabById,
-          frameActiveTab,
+          frameActiveTab: rootExplorerTab,
         });
         const showing = isFileExplorerSurfaceTab(activeTab, regularFilePathSet);
         if (!showing) return null;
@@ -1254,7 +1259,7 @@ function WorkspaceCenterFrameImpl({
         const activeTab = paneActiveTabId({
           paneId,
           paneActiveTabById,
-          frameActiveTab,
+          frameActiveTab: rootExplorerTab,
         });
         const foldScopeId = changesExplorerFoldScopeId(activeTab);
         if (!foldScopeId) return null;

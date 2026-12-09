@@ -164,6 +164,24 @@ describe("resolveFrameActiveTab / panel visibility", () => {
     }
   });
 
+  it("preserves an empty selection before the incoming frame gets its slot geometry", () => {
+    const activeTabIds = resolveWorkspaceFrameActiveTabIds({
+      isActiveContext: true,
+      isUrlSyncedActive: false,
+      liveActiveTabIds: ["terminal"],
+      retainedActiveTabIds: [],
+    });
+    expect(activeTabIds).toEqual([]);
+    expect(
+      isFramePanelVisible({
+        isActiveFrame: true,
+        frameActiveTab: "changes",
+        frameActiveTabIds: activeTabIds,
+        panelTabId: "changes",
+      }),
+    ).toBe(false);
+  });
+
   it("keeps the leaving frame live-bound until deferred URL-sync catches paint", () => {
     expect(
       resolveWorkspaceFrameLiveBinding({

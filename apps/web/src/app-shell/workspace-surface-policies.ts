@@ -167,8 +167,9 @@ export function resolveWorkspaceFrameActiveTabIds(input: {
   retainedActiveTabIds?: readonly string[] | null;
 }): readonly string[] | null {
   if (input.isUrlSyncedActive) return input.liveActiveTabIds ?? null;
-  if (input.isActiveContext) return null;
-  return input.retainedActiveTabIds ?? null;
+  const retained = input.retainedActiveTabIds ?? null;
+  if (input.isActiveContext && retained?.length) return null;
+  return retained;
 }
 
 /**

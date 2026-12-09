@@ -27,6 +27,12 @@ import {
 } from "@/app-shell/center-explorer-layout";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  buildPaneActiveTabById,
+  createDefaultLayout,
+  removeTabFromLayout,
+  splitPane,
+} from "@/app-shell/center-pane/center-pane-layout";
 import type { OpenFile } from "@/features/editor/store/editor-store-types";
 
 function file(path: string): OpenFile {
@@ -116,12 +122,17 @@ describe("center explorer layout", () => {
   test("mounts explorer sidecars only on panes whose active tab is the surface", () => {
     const isFiles = (tabId: string | null | undefined) =>
       tabId === "files" || Boolean(tabId?.startsWith("/repo/"));
+    const paneSlotBoxes = {
+      "pane-a": { top: 32, left: 0, width: 400, height: 600 },
+      "pane-b": { top: 32, left: 400, width: 400, height: 600 },
+    };
     expect(
       collectExplorerSidecarHostPaneIds({
         paneActiveTabById: {
           "pane-a": "agent-chat:chat-1",
           "pane-b": "files",
         },
+        paneSlotBoxes,
         frameActiveTab: "agent-chat:chat-1",
         isSurfaceTab: isFiles,
       }),
@@ -153,11 +164,62 @@ describe("center explorer layout", () => {
           "pane-a": "files",
           "pane-b": "/repo/a.ts",
         },
+        paneSlotBoxes,
         frameActiveTab: "files",
         isSurfaceTab: isFiles,
         singlePane: true,
       }),
     ).toEqual(["pane-a"]);
+  });
+
+  test("closing the last tab clears both explorers even with a remembered frame tab", () => {
+    const files = new Set(["/repo/src/a.ts"]);
+    const isFiles = (id: string | null | undefined) => isFileExplorerSurfaceTab(id, files);
+    for (const [tabId, isSurfaceTab] of [
+      ["files", isFiles],
+      ["/repo/src/a.ts", isFiles],
+      ["changes", isChangesExplorerSurfaceTab],
+      ["diff-group://unstaged", isChangesExplorerSurfaceTab],
+    ] as const) {
+      const layout = removeTabFromLayout(createDefaultLayout([tabId], tabId), tabId);
+      for (const paneActiveTabById of [buildPaneActiveTabById(layout), {}]) {
+        expect(
+          collectExplorerSidecarHostPaneIds({
+            paneActiveTabById,
+            paneSlotBoxes: { [layout.order[0]!]: { top: 32, left: 0, width: 880, height: 640 } },
+            frameActiveTab: tabId,
+            isSurfaceTab,
+          }),
+        ).toHaveLength(0);
+      }
+    }
+  });
+
+  test("keeps an explorer in its own slot when the sibling is an empty launcher", () => {
+    const layout = splitPane(createDefaultLayout(["changes"], "changes"), { direction: "right" });
+    const paneId = layout.order[0]!;
+    const paneActiveTabById = buildPaneActiveTabById(layout);
+    const unmeasured = { [layout.order[1]!]: { top: 32, left: 440, width: 440, height: 640 } };
+    const paneSlotBoxes = {
+      ...unmeasured,
+      [paneId]: { top: 32, left: 0, width: 440, height: 640 },
+    };
+    const input = {
+      paneActiveTabById,
+      frameActiveTab: "changes",
+      isSurfaceTab: isChangesExplorerSurfaceTab,
+    };
+
+    expect(
+      isCenterExplorerSinglePaneLayout({
+        paneActiveTabById,
+        multiActiveTabIds: ["changes"],
+        paneSlotBoxes: { [paneId]: paneSlotBoxes[paneId]! },
+      }),
+    ).toBe(false);
+    expect(collectExplorerSidecarHostPaneIds(input)).toEqual([]);
+    expect(collectExplorerSidecarHostPaneIds({ ...input, paneSlotBoxes: unmeasured })).toEqual([]);
+    expect(collectExplorerSidecarHostPaneIds({ ...input, paneSlotBoxes })).toEqual([paneId]);
   });
 
   test("sets a CSS inset variable instead of shrinking the panel geometry", () => {
@@ -498,7 +560,7 @@ describe("center explorer layout", () => {
     ).toBe(true);
   });
 
-  test("reads the pane active tab in mosaic and falls back on the frame tab", () => {
+  test("reads explorer selection from the pane map when available", () => {
     expect(
       paneActiveTabId({
         paneId: "pane-a",
@@ -510,6 +572,13 @@ describe("center explorer layout", () => {
       paneActiveTabId({
         paneId: undefined,
         paneActiveTabById: { "pane-a": "/repo/a.ts" },
+        frameActiveTab: "files",
+      }),
+    ).toBeNull();
+    expect(
+      paneActiveTabId({
+        paneId: undefined,
+        paneActiveTabById: null,
         frameActiveTab: "files",
       }),
     ).toBe("files");

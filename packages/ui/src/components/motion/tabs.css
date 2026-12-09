@@ -1,3 +1,11 @@
+[data-center-tabs-inline-indicator] > [data-tab-indicator] {
+  visibility: hidden;
+}
+
+[data-center-tabs-inline-indicator] [role="tab"][aria-selected="true"] {
+  background-color: var(--active);
+}
+
 /* Center tab-strip edge fade is scroll-driven CSS so slow wheel/trackpad
    motion never re-renders React. The named timeline lives on the scroller;
    timeline-scope hoists it so the sibling overlay can bind. */

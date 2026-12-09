@@ -580,6 +580,7 @@ export function CenterStageTabBar({
   }, [baseOrderedDescriptors, tabStripOrder]);
 
   const scrollableTabsRef = React.useRef<HTMLDivElement>(null);
+  const [isReorderingTabs, setIsReorderingTabs] = React.useState(false);
 
   const stripDndSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
@@ -588,6 +589,7 @@ export function CenterStageTabBar({
 
   const handleStripDragEnd = React.useCallback(
     (event: DragEndEvent) => {
+      setIsReorderingTabs(false);
       const { active, over } = event;
       if (!over || active.id === over.id) return;
       const ids = orderedDescriptors.map((tab) => tab.id);
@@ -942,6 +944,7 @@ export function CenterStageTabBar({
   return (
     <CenterStageTabList
       value={activeValue}
+      isReordering={isReorderingTabs}
       onValueChange={handleCenterStageTabChange}
       afterTabs={
         <CenterStageStickyTabActions>
@@ -1102,7 +1105,9 @@ export function CenterStageTabBar({
           sensors={stripDndSensors}
           collisionDetection={closestCenter}
           modifiers={[restrictToHorizontalAxis]}
+          onDragStart={() => setIsReorderingTabs(true)}
           onDragEnd={handleStripDragEnd}
+          onDragCancel={() => setIsReorderingTabs(false)}
         >
           <SortableContext
             items={orderedDescriptors.map((tab) => tab.id)}
@@ -1178,6 +1183,7 @@ function SortableCenterStripTab({
   return (
     <div
       ref={setNodeRef}
+      data-center-tab-sortable=""
       style={{
         transform: CSS.Translate.toString(transform),
         transition,

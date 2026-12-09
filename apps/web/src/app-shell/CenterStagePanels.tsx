@@ -490,6 +490,8 @@ export function CenterStagePanels({
   ]);
 
   const fallbackTerminalTitle = t("fallbackTerminalTitle");
+  const paintHasNoActiveTabs =
+    paneActiveTabById != null && !Object.values(paneActiveTabById).some(Boolean);
   const liveGeometry: FrameMosaicGeometry = {
     tabToPaneId: tabToPaneId ?? null,
     tabHostPaneIds: tabHostPaneIds ?? null,
@@ -529,7 +531,12 @@ export function CenterStagePanels({
         const mountedTabIds = mountedTerminalTabsByContext[contextId] ?? EMPTY_MOUNTED_TAB_IDS;
         const mountPlanKeys = mountedKeysForContext(mountPlan, contextId).join("\0");
         const contextLayout = layoutsByContext[contextId];
-        const retainedActiveTabIds = contextLayout ? collectActiveTabIds(contextLayout) : null;
+        const retainedActiveTabIds = contextLayout
+          ? collectActiveTabIds(contextLayout)
+          : (contextId === paintContextId && paintHasNoActiveTabs) ||
+              isExtraCenterSpaceKey(contextId)
+            ? []
+            : null;
         const contextMaps = layoutMapsFor(layoutMapsCacheRef.current, contextId, contextLayout);
         const frozenGeometry =
           liveBinding === "frozen" && lastLiveGeometryRef.current?.contextId === contextId

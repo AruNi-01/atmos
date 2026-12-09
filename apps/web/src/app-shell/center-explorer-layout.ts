@@ -67,17 +67,17 @@ export function resolveExplorerSlotBox(
 }
 
 /**
- * Overlay hosting always passes `multiActiveTabIds` — even for one pane.
- * Right-anchor the sidecar whenever this is not a true multi-pane mosaic so
- * slot remasure (editor mode switches) cannot CSS-transition `left`.
- * Only count usable slot boxes (ignore zero-size leftovers). Two live pane
- * tabs stay mosaic even if one box is still unmeasured — otherwise a Files
- * sidecar right-anchors onto Agent Chat / the sibling pane.
+ * Count every pane in the layout, including empty launchers. Root previews
+ * estimate the pane count from the available boxes and active tabs.
+ * Single-pane sidecars right-anchor while their slot is remeasured.
  */
 export function isCenterExplorerSinglePaneLayout(input: {
+  paneActiveTabById?: Readonly<Record<string, string>> | null;
   multiActiveTabIds?: readonly string[] | null;
   paneSlotBoxes?: Readonly<Record<string, CenterExplorerSlotBox>> | null;
 }): boolean {
+  // Empty panes still occupy a slot in the layout.
+  if (input.paneActiveTabById) return Object.keys(input.paneActiveTabById).length <= 1;
   if (input.multiActiveTabIds && input.multiActiveTabIds.length > 1) {
     return false;
   }
@@ -218,21 +218,22 @@ export function collectChangesExplorerFoldScopeIds(input: {
 }
 
 /**
- * Sidecar hosts are panes whose *active* tab is the explorer surface.
- * Do not mount from strip membership (Files still in the tab bar while Agent
- * Chat is showing) — that left a width-0 overlay hanging on every tab.
+ * Sidecars follow the current pane selection, including an empty launcher.
+ * Slotted sidecars need their own box before they can paint.
  */
 export function collectExplorerSidecarHostPaneIds(input: {
   paneActiveTabById?: Readonly<Record<string, string>> | null;
+  paneSlotBoxes?: Readonly<Record<string, CenterExplorerSlotBox>> | null;
   frameActiveTab: string | null | undefined;
   isSurfaceTab: (tabId: string | null | undefined) => boolean;
   singlePane?: boolean;
 }): Array<string | undefined> {
   const map = input.paneActiveTabById;
-  if (map && Object.keys(map).length > 0) {
+  if (map) {
     const hosts: string[] = [];
     for (const [paneId, tabId] of Object.entries(map)) {
       if (!paneId || !input.isSurfaceTab(tabId)) continue;
+      if (!isUsableExplorerSlotBox(input.paneSlotBoxes?.[paneId])) continue;
       hosts.push(paneId);
     }
     if (input.singlePane) return hosts.length > 0 ? [hosts[0]!] : [];
@@ -307,8 +308,8 @@ export function paneActiveTabId(input: {
   paneActiveTabById?: Readonly<Record<string, string>> | null;
   frameActiveTab: string | null | undefined;
 }): string | null {
-  if (input.paneId && input.paneActiveTabById) {
-    return input.paneActiveTabById[input.paneId] ?? null;
+  if (input.paneActiveTabById) {
+    return input.paneId ? input.paneActiveTabById[input.paneId] || null : null;
   }
   return input.frameActiveTab ?? null;
 }

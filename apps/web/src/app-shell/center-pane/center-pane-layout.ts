@@ -355,15 +355,15 @@ export function pruneEmptySecondaryPanes(
 
 /** All active tab ids across panes (unique, focus order first). */
 export function collectActiveTabIds(layout: CenterPaneLayout): string[] {
-  const focused = getFocusedPane(layout).activeTabId;
+  const focused = getFocusedPane(layout);
   const ids: string[] = [];
   const seen = new Set<string>();
-  if (focused) {
-    ids.push(focused);
-    seen.add(focused);
+  if (!isEmptyPane(focused) && focused.activeTabId) {
+    ids.push(focused.activeTabId);
+    seen.add(focused.activeTabId);
   }
   for (const pane of layout.panes) {
-    if (pane.activeTabId && !seen.has(pane.activeTabId)) {
+    if (!isEmptyPane(pane) && pane.activeTabId && !seen.has(pane.activeTabId)) {
       ids.push(pane.activeTabId);
       seen.add(pane.activeTabId);
     }
@@ -416,7 +416,7 @@ export function buildTabHostPaneIds(layout: CenterPaneLayout): Record<string, st
 export function buildPaneActiveTabById(layout: CenterPaneLayout): Record<string, string> {
   const map: Record<string, string> = {};
   for (const pane of layout.panes) {
-    if (pane.activeTabId) map[pane.id] = pane.activeTabId;
+    map[pane.id] = isEmptyPane(pane) ? EMPTY_PANE_ACTIVE_TAB_ID : pane.activeTabId;
   }
   return map;
 }
