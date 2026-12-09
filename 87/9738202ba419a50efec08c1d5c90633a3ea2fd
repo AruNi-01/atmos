@@ -1,0 +1,62 @@
+apps/web/src/app-shell/__tests__/center-explorer-layout.test.ts
+  s_0b4d840aff11b9::t_1db5677da8a6ec 30-35,175-176,178,181-184,195-219,221-224,563,577-581,583
+  s_0b4d840aff11b9::t_80b09f48e53b58 177,179-180,185-188,190-194
+  s_0b4d840aff11b9::t_c617973b620986 125-128,135,167,189,220
+  s_1cda84e6239fc6::t_7edd9a6cff9ecf 582
+apps/web/src/app-shell/center-stage-shared-tabs.tsx
+  s_1cda84e6239fc6::t_eed65c87b7853e 176,187,220
+apps/web/src/app-shell/workspace-surface-policies.ts
+  s_0b4d840aff11b9::t_246c98eb819324 170-172
+apps/web/src/app-shell/CenterStagePanels.tsx
+  s_0b4d840aff11b9::t_57f772f6710ab0 493-494,534-539
+apps/web/src/app-shell/workspace-center-frame.tsx
+  s_0b4d840aff11b9::t_cc94402c7fbf6b 413-415,424,447,451-459,462,469,521,541,1208,1262
+apps/web/src/app-shell/CenterStageTabBar.tsx
+  s_1cda84e6239fc6::t_eed65c87b7853e 583,592,947,1108,1110,1186
+packages/ui/src/components/motion/tabs.css
+  s_1cda84e6239fc6::t_eed65c87b7853e 1-8
+apps/web/src/app-shell/__tests__/workspace-surface-policies.test.ts
+  s_0b4d840aff11b9::t_2e7ef8c874a8b6 167-184
+apps/web/src/app-shell/center-explorer-layout.ts
+  s_0b4d840aff11b9::t_064424b86cfd1b 75,79-80,221-222,226,232,311-312
+  s_0b4d840aff11b9::t_36807ff96c58cb 70-72,236
+packages/ui/src/components/motion/tabs.tsx
+  s_1cda84e6239fc6::t_000ce925441c47 246
+  s_1cda84e6239fc6::t_eed65c87b7853e 47,61,188,194,212-217,240-245,247-256,263,267,283,289,294
+apps/web/src/app-shell/center-pane/center-pane-layout.ts
+  s_0b4d840aff11b9::t_e2a1c7d04547ac 358,361-363,366,419
+apps/web/AGENTS.md
+  s_ae697fd64ec45b::t_36591f3d48ef1d 122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "879738202ba419a50efec08c1d5c90633a3ea2fd",
+  "prompts": {},
+  "sessions": {
+    "s_0b4d840aff11b9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a1f-f109-7481-be0f-bb29314f841c",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    },
+    "s_1cda84e6239fc6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a23-45cf-7411-9a20-eb38200ffe7f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    },
+    "s_ae697fd64ec45b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2538a-8d1b-72a1-abab-ba5f2c458bdc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
