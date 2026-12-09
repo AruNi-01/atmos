@@ -1,0 +1,92 @@
+apps/mobile/src/features/agent-chat/fold-transcript.ts
+  s_132745dd9c6b6c::t_efe60f9958464c 1
+  s_132745dd9c6b6c::t_f7aee0dc7cbe4c 486
+packages/agent-transcript/src/folded-part.ts
+  s_132745dd9c6b6c::t_efe60f9958464c 1,13-25,30-40
+  s_132745dd9c6b6c::t_f2118dcfad8c22 26-29
+  s_132745dd9c6b6c::t_f315466699fbe7 41
+apps/web/src/features/agent/lib/agent-chat-events.ts
+  s_132745dd9c6b6c::t_efe60f9958464c 1
+crates/core-service/src/service/agent_chat/types.rs
+  s_132745dd9c6b6c::t_db6801a31e09d1 1483-1486,1488-1491,1519,1524-1527,1529-1532,1536-1542,1546,2220
+  s_132745dd9c6b6c::t_d2e94d7966e17d 918,1492-1493,1528,1535,1544,1558,1567
+  s_132745dd9c6b6c::t_f0a95e1c159a4e 1494-1496,1533-1534,1545,1548,1550,1555-1557,1559-1560,1562-1565,1869-1870,1874-1875,2203-2204,2219,2221-2224
+crates/core-service/src/service/agent_chat/apply_event.rs
+  s_132745dd9c6b6c::t_ee3c4316690b27 29,2074-2078,2091-2094,3307-3316
+  s_132745dd9c6b6c::t_db6801a31e09d1 364,392-396,403,1665,1690
+  s_132745dd9c6b6c::t_944dd9b4003de3 370-373,440-443,1655-1659,3302-3306,3317,3321-3323
+  s_132745dd9c6b6c::t_36201475f804ce 2082-2083,3318-3320
+  s_132745dd9c6b6c::t_217bf68186e2ef 57-59,83,95-100,250,1443,1635,1674,1891,1977,1995,2096,3324
+  s_132745dd9c6b6c::t_e03b51bb943ad4 2095,3325
+crates/agent/src/providers/pi/event_map.rs
+  s_132745dd9c6b6c::t_903f15249d8a93 115-120,169-170,183-184,187,189-194,196-201,334-337,407,744-745
+  s_132745dd9c6b6c::t_6cdfe4f6a78f6f 725-730
+  s_132745dd9c6b6c::t_ed6e81de28093c 180,182,185-186,195,237,241-246,248-250,253-254,256-258,333
+  s_132745dd9c6b6c::t_3cf6c678f65f74 202-204,206,235,338-344,408-409,577,581,731-743,746-757
+crates/agent/src/providers/claude/event_map.rs
+  s_132745dd9c6b6c::t_02506d2957014f 20-25,32-34,63,207,223-262,264-277,366-371,374-387,532,548,1101-1111,1162-1163
+  s_132745dd9c6b6c::t_4ed7530fda8f03 1112-1119
+  s_132745dd9c6b6c::t_e8ab25dd0287f7 489
+  s_132745dd9c6b6c::t_530f8193cee2bb 539,1120-1148,1150,1152,1154,1166
+  s_132745dd9c6b6c::t_56aa76a8d7abb3 388-400,416,430,433,443,457,497,518,522,556,565,569-570,643,1149,1151,1153,1155-1161,1164-1165,1167-1184
+crates/agent/src/providers/opencode/event_map.rs
+  s_132745dd9c6b6c::t_f106dc3146b468 620,1460-1517,1519-1520
+  s_132745dd9c6b6c::t_60450f94ad8d13 49,90,543,600,606-619
+  s_132745dd9c6b6c::t_7ffe13e21188d9 621-622,1518,1521-1560
+packages/agent-transcript/src/index.ts
+  s_132745dd9c6b6c::t_f2118dcfad8c22 210-214
+crates/agent/src/providers/acp/event_map.rs
+  s_132745dd9c6b6c::t_70b5bd42b7d809 176,187,191,226,288,295,298,301-302,366,634,636-643,645,651
+  s_132745dd9c6b6c::t_914a9dcabd8484 235-236,635,654,966-1012,1018,1020,1022,1024,1029,1032,1035,1047
+  s_132745dd9c6b6c::t_681c9f98585cbd 644,646-650,652-653,655,1013-1017,1019,1021,1023,1025-1028,1030-1031,1033-1034,1036-1046,1048-1052
+crates/core-service/src/service/agent_chat/store.rs
+  s_132745dd9c6b6c::t_c81cc676598114 21-26,754,765-799,949,967,969,971-972,982,1149,1152,1246,2036
+  s_132745dd9c6b6c::t_2d9492b03b98c1 20,800,1151,1153
+  s_132745dd9c6b6c::t_0af56239abb127 801-804,809,966,1150,1155-1159,1191,1196,1200,1212,1247-1249,1256-1259,1267,1277,1347,1351-1361,1422,1448,1508,1513,1515-1526,1528-1539,2021-2025,2040,2052,2087-2090,2093,3959-4003,4157,4183
+crates/agent/src/providers/grok/event_map.rs
+  s_132745dd9c6b6c::t_a32e1125bc7dcf 262,265,268-269,937-946,948-954
+  s_132745dd9c6b6c::t_e0eecde0cbc051 947,955-956
+crates/agent/src/providers/text_parts.rs
+  s_132745dd9c6b6c::t_8813af455443ce 288-290,309-313
+crates/core-service/src/service/agent_chat/service.rs
+  s_132745dd9c6b6c::t_db6801a31e09d1 1252
+crates/core-service/src/service/agent_chat/tests.rs
+  s_132745dd9c6b6c::t_6cfb332ee4eac7 3076-3082,3084-3092,3095-3101,3104-3125,3128-3135,3137-3141,3144-3156,3166-3168,3177-3183,3275-3278,4418-4421
+  s_132745dd9c6b6c::t_8ddeb4e59ac4bf 3070-3075,3083,3093-3094,3102-3103,3126-3127,3136,3142-3143,3157-3165,3169-3176,3184-3185
+  s_132745dd9c6b6c::t_972ea5b65752c5 3209,3232,3234,3244,3246
+  s_132745dd9c6b6c::t_e003675f4e555c 4413-4417,4422-4424
+  s_ae697fd64ec45b::t_812b7f0210ac6a 3069,4412
+crates/core-service/src/service/agent_chat/coalesce.rs
+  s_132745dd9c6b6c::t_67d879582db4cf 50-52
+apps/mobile/src/features/agent-chat/fold-transcript.test.ts
+  s_132745dd9c6b6c::t_0fcf06ff979ad4 187-193,195-201,203-211,213-217
+  s_132745dd9c6b6c::t_b8e75c87b3f83d 194,202,212
+crates/core-service/src/service/agent_chat/transcript_page.rs
+  s_132745dd9c6b6c::t_db6801a31e09d1 266
+apps/web/src/features/agent/lib/__tests__/agent-chat-events.test.ts
+  s_132745dd9c6b6c::t_539e8ba09093d8 1916
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4accacfdd18f8a158a4a8c268cd91de8ab9df7e1",
+  "prompts": {},
+  "sessions": {
+    "s_132745dd9c6b6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a28-7bd3-7400-a336-3df1510f86fe",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    },
+    "s_ae697fd64ec45b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2538a-8d1b-72a1-abab-ba5f2c458bdc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
