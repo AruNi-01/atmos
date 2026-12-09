@@ -9,7 +9,7 @@ use std::thread;
 
 use core_engine::tmux::control::{
     encode_refresh_client_report_command, encode_send_keys_hex_commands, parse_control_line_bytes,
-    ControlModeEvent, TmuxPassthroughUnwrapper,
+    ControlModeEvent, TmuxPaneOutputDecoder,
 };
 use core_engine::TmuxEngine;
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
@@ -317,7 +317,7 @@ pub(super) fn run_control_mode_tmux_session(
     let reader_handle = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
-        let mut passthrough_unwrapper = TmuxPassthroughUnwrapper::default();
+        let mut output_decoder = TmuxPaneOutputDecoder::default();
         // The session-wide observer normally owns mouse state. Observe it here
         // only if the observer could not attach.
         let mut mouse = mouse_fallback.map(|tmux| {
@@ -356,10 +356,9 @@ pub(super) fn run_control_mode_tmux_session(
                     | Some(ControlModeEvent::ExtendedOutput { pane_id, data, .. })
                         if pane_id == reader_pane_id =>
                     {
-                        // Always feed bytes through the DCS passthrough
-                        // unwrapper so its state machine stays in sync
-                        // with the live stream even while we drop them.
-                        let data = passthrough_unwrapper.push(&data);
+                        // Keep decoding discarded chunks during hydration so
+                        // split control sequences stay aligned on resume.
+                        let data = output_decoder.push(&data);
                         if let Some((tmux, modes)) = mouse.as_mut() {
                             if modes.observe_bytes(&data) {
                                 if let Err(error) =

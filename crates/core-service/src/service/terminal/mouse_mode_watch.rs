@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use core_engine::tmux::control::{
-    parse_control_line_bytes, ControlModeEvent, TmuxPassthroughUnwrapper,
+    parse_control_line_bytes, ControlModeEvent, TmuxPaneOutputDecoder,
 };
 use core_engine::tmux::MouseModeState;
 use core_engine::TmuxEngine;
@@ -21,7 +21,7 @@ struct PaneWatch {
     window_index: u32,
     title: TitleStream,
     mouse: MouseModeState,
-    passthrough: TmuxPassthroughUnwrapper,
+    output_decoder: TmuxPaneOutputDecoder,
 }
 
 type Panes = Arc<Mutex<HashMap<String, PaneWatch>>>;
@@ -239,7 +239,7 @@ impl MouseModeWatchRegistry {
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
-                    passthrough: TmuxPassthroughUnwrapper::default(),
+                    output_decoder: TmuxPaneOutputDecoder::default(),
                 };
                 locked.insert(pane_id, pane);
             }
@@ -310,9 +310,9 @@ fn start_watch(tmux: Arc<TmuxEngine>, session: &str, panes: Panes) -> io::Result
                         return;
                     }
                     for pane in registered.values_mut() {
-                        // Never join a partial OSC or DCS across two control clients.
+                        // Keep partial control sequences scoped to one client.
                         pane.title.reset_decoder();
-                        pane.passthrough = TmuxPassthroughUnwrapper::default();
+                        pane.output_decoder = TmuxPaneOutputDecoder::default();
                     }
                     drop(registered);
                     loop {
@@ -419,7 +419,7 @@ fn read_output(
         };
         let mut panes = panes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pane) = panes.get_mut(&pane_id) {
-            let bytes = pane.passthrough.push(&data);
+            let bytes = pane.output_decoder.push(&data);
             pane.title.observe(&bytes);
             if pane.mouse.observe_bytes(&bytes) {
                 let _ = tmux.set_pane_mouse_tracking_by_id(&pane_id, &pane.mouse);

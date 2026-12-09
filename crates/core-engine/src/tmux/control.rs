@@ -179,25 +179,27 @@ const SYNC_OUTPUT_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PassthroughState {
+enum PaneOutputState {
     #[default]
     Normal,
-    Inside,
-    AfterEsc,
+    Passthrough,
+    PassthroughEsc,
+    WindowRename,
+    WindowRenameEsc,
 }
 
-/// Stateful tmux DCS passthrough unwrapper.
+/// Prepare tmux control-mode output for the terminal emulator.
 ///
-/// Control mode does not guarantee output chunk boundaries align with DCS
-/// boundaries, so callers that process a stream should keep one unwrapper per
-/// tmux client and feed every pane output through it in order.
+/// Unwrap DCS passthrough and consume tmux's `ESC k ... ST` window rename
+/// command, whose payload xterm.js otherwise renders as text. Keep one decoder
+/// per pane stream since control messages can split either sequence.
 #[derive(Debug, Default, Clone)]
-pub struct TmuxPassthroughUnwrapper {
+pub struct TmuxPaneOutputDecoder {
     prefix_len: usize,
-    state: PassthroughState,
+    state: PaneOutputState,
 }
 
-impl TmuxPassthroughUnwrapper {
+impl TmuxPaneOutputDecoder {
     pub fn push(&mut self, data: &[u8]) -> Vec<u8> {
         let mut output = Vec::with_capacity(data.len());
 
@@ -210,38 +212,59 @@ impl TmuxPassthroughUnwrapper {
 
     fn push_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
         match self.state {
-            PassthroughState::Normal => self.push_normal_byte(byte, output),
-            PassthroughState::Inside => {
+            PaneOutputState::Normal => self.push_normal_byte(byte, output),
+            PaneOutputState::Passthrough => {
                 if byte == ESC {
-                    self.state = PassthroughState::AfterEsc;
+                    self.state = PaneOutputState::PassthroughEsc;
                 } else {
                     output.push(byte);
                 }
             }
-            PassthroughState::AfterEsc => match byte {
+            PaneOutputState::PassthroughEsc => match byte {
                 b'\\' => {
-                    self.state = PassthroughState::Normal;
+                    self.state = PaneOutputState::Normal;
                 }
                 ESC => {
                     output.push(ESC);
-                    self.state = PassthroughState::Inside;
+                    self.state = PaneOutputState::Passthrough;
                 }
                 _ => {
                     output.push(ESC);
                     output.push(byte);
-                    self.state = PassthroughState::Inside;
+                    self.state = PaneOutputState::Passthrough;
                 }
             },
+            PaneOutputState::WindowRename => match byte {
+                ESC => self.state = PaneOutputState::WindowRenameEsc,
+                0x18 | 0x1a => {
+                    self.state = PaneOutputState::Normal;
+                    output.push(byte);
+                }
+                _ => {}
+            },
+            PaneOutputState::WindowRenameEsc => {
+                self.state = PaneOutputState::Normal;
+                if byte != b'\\' {
+                    // A new escape sequence interrupts the rename string.
+                    self.prefix_len = 1;
+                    self.push_normal_byte(byte, output);
+                }
+            }
         }
     }
 
     fn push_normal_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
         if self.prefix_len > 0 {
+            if self.prefix_len == 1 && byte == b'k' {
+                self.prefix_len = 0;
+                self.state = PaneOutputState::WindowRename;
+                return;
+            }
             if byte == TMUX_PASSTHROUGH_PREFIX[self.prefix_len] {
                 self.prefix_len += 1;
                 if self.prefix_len == TMUX_PASSTHROUGH_PREFIX.len() {
                     self.prefix_len = 0;
-                    self.state = PassthroughState::Inside;
+                    self.state = PaneOutputState::Passthrough;
                 }
                 return;
             }
@@ -257,8 +280,7 @@ impl TmuxPassthroughUnwrapper {
         }
     }
 
-    /// Flush bytes held only because they might have started a passthrough
-    /// prefix. Stream readers normally do not need this until shutdown.
+    /// Flush unclassified escape bytes when the stream ends.
     pub fn finish(&mut self) -> Vec<u8> {
         let mut output = Vec::new();
 
@@ -267,24 +289,20 @@ impl TmuxPassthroughUnwrapper {
             self.prefix_len = 0;
         }
 
-        if self.state == PassthroughState::AfterEsc {
+        if self.state == PaneOutputState::PassthroughEsc {
             output.push(ESC);
-            self.state = PassthroughState::Inside;
+            self.state = PaneOutputState::Passthrough;
         }
 
         output
     }
 }
 
-/// Unwrap tmux DCS passthrough sequences before forwarding to xterm.js.
-///
-/// Programs running inside tmux often emit `ESC Ptmux; ... ESC \` wrappers for
-/// terminal feature queries and graphics protocols. Browser xterm.js is the
-/// actual terminal emulator here, not tmux, so it needs the inner payload.
-pub fn unwrap_tmux_passthrough(data: &[u8]) -> Vec<u8> {
-    let mut unwrapper = TmuxPassthroughUnwrapper::default();
-    let mut output = unwrapper.push(data);
-    output.extend(unwrapper.finish());
+/// Decode a complete chunk of tmux pane output.
+pub fn decode_tmux_pane_output(data: &[u8]) -> Vec<u8> {
+    let mut decoder = TmuxPaneOutputDecoder::default();
+    let mut output = decoder.push(data);
+    output.extend(decoder.finish());
     output
 }
 
@@ -520,7 +538,7 @@ mod tests {
     #[test]
     fn unwraps_tmux_passthrough_queries() {
         assert_eq!(
-            unwrap_tmux_passthrough(b"a\x1bPtmux;\x1b\x1b[?2026$p\x1b\\b"),
+            decode_tmux_pane_output(b"a\x1bPtmux;\x1b\x1b[?2026$p\x1b\\b"),
             b"a\x1b[?2026$pb".to_vec()
         );
     }
@@ -528,28 +546,63 @@ mod tests {
     #[test]
     fn unwraps_nested_inner_st() {
         assert_eq!(
-            unwrap_tmux_passthrough(b"\x1bPtmux;\x1b\x1b_Gdata\x1b\x1b\\\x1b\\"),
+            decode_tmux_pane_output(b"\x1bPtmux;\x1b\x1b_Gdata\x1b\x1b\\\x1b\\"),
             b"\x1b_Gdata\x1b\\".to_vec()
         );
     }
 
     #[test]
     fn unwraps_passthrough_across_chunks() {
-        let mut unwrapper = TmuxPassthroughUnwrapper::default();
+        let mut decoder = TmuxPaneOutputDecoder::default();
 
-        assert_eq!(unwrapper.push(b"a\x1bPtm"), b"a".to_vec());
-        assert_eq!(unwrapper.push(b"ux;\x1b"), Vec::<u8>::new());
-        assert_eq!(unwrapper.push(b"\x1b[?2026$p"), b"\x1b[?2026$p".to_vec());
-        assert_eq!(unwrapper.push(b"\x1b"), Vec::<u8>::new());
-        assert_eq!(unwrapper.push(b"\\b"), b"b".to_vec());
+        assert_eq!(decoder.push(b"a\x1bPtm"), b"a".to_vec());
+        assert_eq!(decoder.push(b"ux;\x1b"), Vec::<u8>::new());
+        assert_eq!(decoder.push(b"\x1b[?2026$p"), b"\x1b[?2026$p".to_vec());
+        assert_eq!(decoder.push(b"\x1b"), Vec::<u8>::new());
+        assert_eq!(decoder.push(b"\\b"), b"b".to_vec());
     }
 
     #[test]
     fn preserves_split_non_passthrough_escape_sequences() {
-        let mut unwrapper = TmuxPassthroughUnwrapper::default();
+        let mut decoder = TmuxPaneOutputDecoder::default();
 
-        assert_eq!(unwrapper.push(b"\x1b"), Vec::<u8>::new());
-        assert_eq!(unwrapper.push(b"[31mred"), b"\x1b[31mred".to_vec());
+        assert_eq!(decoder.push(b"\x1b"), Vec::<u8>::new());
+        assert_eq!(decoder.push(b"[31mred"), b"\x1b[31mred".to_vec());
+    }
+
+    #[test]
+    fn drops_window_rename_from_split_control_output() {
+        let mut decoder = TmuxPaneOutputDecoder::default();
+        let mut output = Vec::new();
+
+        for line in [
+            r"%output %0 \033[32mls\033[0m\015\012\033",
+            r"%output %0 kls\033",
+            r"%output %0 \134AGENTS.md\015\012\033]2;Shell\007",
+        ] {
+            let Some(ControlModeEvent::Output { data, .. }) = parse_control_line(line) else {
+                panic!("expected pane output from {line:?}");
+            };
+            output.extend(decoder.push(&data));
+        }
+
+        assert_eq!(
+            output,
+            b"\x1b[32mls\x1b[0m\r\nAGENTS.md\r\n\x1b]2;Shell\x07"
+        );
+    }
+
+    #[test]
+    fn preserves_output_after_interrupted_window_rename() {
+        for next_sequence in ["\x18", "\x1a", "\x1b[32m", "\x1b]2;Shell\x07"] {
+            let input = format!("\x1bkold title{next_sequence}output");
+            let expected = format!("{next_sequence}output");
+
+            assert_eq!(
+                decode_tmux_pane_output(input.as_bytes()),
+                expected.as_bytes()
+            );
+        }
     }
 
     #[test]
