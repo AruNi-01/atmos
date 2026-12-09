@@ -1,0 +1,20 @@
+apps/landing/src/lib/changelog-data.ts
+  s_132745dd9c6b6c::t_7595d885ba64be 37-86
+  s_132745dd9c6b6c::t_dc443ad99ba612 36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "924b90a54e092b0ebee190a522cac221e44cece0",
+  "prompts": {},
+  "sessions": {
+    "s_132745dd9c6b6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a28-7bd3-7400-a336-3df1510f86fe",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
