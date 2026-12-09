@@ -34,6 +34,57 @@ export interface ChangelogItem {
 
 export const changelogData: ChangelogItem[] = [
   {
+    id: "desktop-2026.12.9",
+    title: {
+      zh: "在「更改」面板切换 Git 仓库",
+      en: "Switch Git repositories in Changes",
+    },
+    description: {
+      zh: "现在可以在一个项目里审查多个仓库的改动。Agent Chat 的最终回复会排在进度说明和工具调用之后，终端重连时也会恢复每个分窗的 Agent 状态。",
+      en: "Review changes across multiple repositories in one project. Agent Chat keeps final replies after progress messages and tool calls, and each terminal pane restores its Agent status when you reconnect.",
+    },
+    date: "2026-12-09",
+    version: "2026.12.9",
+    releaseUrl: "https://github.com/AruNi-01/atmos/releases/tag/desktop-electron-2026.12.9",
+    tags: [
+      { zh: "Git", en: "Git" },
+      { zh: "Agent Chat", en: "Agent Chat" },
+      { zh: "终端", en: "Terminal" },
+    ],
+    content: {
+      zh: {
+        features: [
+          "在**更改**面板或侧栏中，可以选择项目主仓库、嵌套仓库、关联工作树或已初始化的子模块。查看差异、暂存文件、提交和查看历史都在选中的仓库内进行。",
+          "重新连接终端后，每个分窗都会恢复 Agent 名称、标题和活动状态，包括手动启动的 Agent。Devin 和 Kilo 新增了状态钩子，支持上报授权状态的 Agent 会在需要批准时显示提示。",
+        ],
+        fixes: [
+          "**Agent Chat** 的最终回复会跟在本轮的进度说明和工具调用之后。即使 Agent 重发了较早的文本块，实时聊天、重新打开的会话和分页加载的历史记录也会保持相同顺序。",
+          "相邻分窗为空时，**文件**和**更改**面板会留在各自的分窗内。拖动选中的标签页时，高亮会跟随标签移动。",
+          "文件树会遵守子目录中的 `.gitignore` 规则。全局搜索在打开「文件」标签时才扫描文件树。",
+          "终端窗口改名时，分窗中会正确显示命令输出，不再混入窗口标题。",
+        ],
+        others: [
+          "[查看自 2026.11.20 以来的全部变更](https://github.com/AruNi-01/atmos/compare/desktop-electron-2026.11.20...desktop-electron-2026.12.9)",
+        ],
+      },
+      en: {
+        features: [
+          "Select the project repository, a nested checkout, a linked worktree, or an initialized submodule from **Changes** or its sidebar. Diffs, staging, commits, and history follow the selected repository.",
+          "Each terminal pane restores its Agent name, title, and activity on reconnect, including for agents you started manually. Devin and Kilo now support status hooks, and supported agents show when they are waiting for approval.",
+        ],
+        fixes: [
+          "**Agent Chat** keeps a final reply after the progress messages and tool calls that led to it. Live chat, reopened conversations, and paged history show the same order, even if the agent resends an earlier text block.",
+          "**Files** and **Changes** stay in their own pane when a neighboring pane is empty. The selected tab keeps its highlight as you drag it to a new position.",
+          "File browsing respects nested `.gitignore` rules. Global search waits until you open the Files tab before scanning the file tree.",
+          "Renaming a terminal window no longer prints its title in the pane’s output.",
+        ],
+        others: [
+          "[Compare all changes since 2026.11.20](https://github.com/AruNi-01/atmos/compare/desktop-electron-2026.11.20...desktop-electron-2026.12.9)",
+        ],
+      },
+    },
+  },
+  {
     id: "desktop-2026.11.20",
     title: {
       zh: "Agent Chat 会话续接、终端标签隔离与远程流式传输",
