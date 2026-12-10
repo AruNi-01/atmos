@@ -21,21 +21,29 @@ mock.module("electron", () => ({
 }));
 
 const client = await import("../desktop-use/client.ts");
-const check = {
-  installed: true,
-  phase: "ready",
-  daemon_running: true,
-  daemon_responding: true,
-  accessibility: true,
-  screen_recording: false,
-};
+let phase = "ready";
 spyOn(client, "desktopUseStatus").mockImplementation(async () => ({
-  driver: { installed: check.installed, phase: check.phase },
+  driver: { installed: phase !== "not_installed", phase },
   host_app_name: "Atmos Desktop Use",
 }));
-const checkDriver = spyOn(client, "desktopUseDriverCheck").mockImplementation(async () => ({
-  check,
-}));
+const checkDriver = spyOn(client, "desktopUseDriverCheck").mockImplementation(async () => {
+  const running = phase === "ready";
+  const installed = phase !== "not_installed";
+  return {
+    ok: true,
+    action: "check",
+    healthy: running,
+    check: {
+      installed,
+      phase,
+      daemon_running: running,
+      daemon_responding: running,
+      healthy: running,
+      ...(running ? { accessibility: true, screen_recording: false } : {}),
+      ...(installed ? { engine_version: "0.73.7" } : {}),
+    },
+  };
+});
 const restarting = spyOn(client, "runDesktopUseJson").mockImplementation(async (args) => {
   assert.deepEqual(args, ["driver", "restart"]);
   return {};
@@ -89,19 +97,16 @@ async function verifyInjectReload() {
     assert.equal(readFileSync(dest, "utf8"), "new");
     assert.equal(existsSync(marker), true);
 
-    check.daemon_running = false;
-    check.phase = "stopped";
+    phase = "stopped";
     assert.equal(await ensureHostShiftReady(), false);
-    check.installed = false;
+    phase = "not_installed";
     assert.equal(await ensureHostShiftReady(), false);
     checkDriver.mockRejectedValueOnce(new Error("CLI_UPDATE_REQUIRED"));
     assert.equal(await ensureHostShiftReady(), false);
     assert.equal(restarting.mock.calls.length, 1);
     assert.equal(existsSync(marker), true);
 
-    check.installed = true;
-    check.daemon_running = true;
-    check.phase = "ready";
+    phase = "ready";
     assert.equal(await ensureHostShiftReady(), true);
     assert.equal(restarting.mock.calls.length, 2);
     assert.equal(existsSync(marker), false);

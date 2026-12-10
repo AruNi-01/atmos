@@ -104,7 +104,8 @@ pub fn install_from_archive(
     let mut host_icon_override_sha256 = None;
     let host_app = if let Some(rel) = &entry.host_app_inner_path {
         let dest = host_dir.join(&host_name);
-        let selected_icon = selected_host_icon()?.or_else(|| retained_host_icon(&dest, data_dir));
+        let selected_icon = selected_host_icon()?
+            .or_else(|| retained_host_icon(&dest, data_dir).map(|(icon, _)| icon));
         let icon = selected_icon.as_deref().unwrap_or(HOST_APP_ICON_ICNS);
         let staged_app = staging.path().join(&host_name);
         stage_host_app(&extracted.join(rel), &staged_app, manifest, icon)?;
@@ -317,10 +318,19 @@ pub(crate) fn install_from_binary(
 ) -> Result<(), String> {
     let bin = prepare_engine(src, engine)?;
     let data = tempfile::tempdir_in(data_dir).map_err(install_error)?;
+    // The raw client does not replace the signed host kept for later package installs.
+    let host_icon_override_sha256 = host_app_path(data_dir, manifest)
+        .and_then(|host| retained_host_icon(&host, data_dir))
+        .map(|(_, digest)| digest);
     let changes = vec![
         (bin.path().join("engine"), engine.to_owned()),
         (
-            prepare_receipt(data.path(), manifest, InstallSource::RawBinary, None)?,
+            prepare_receipt(
+                data.path(),
+                manifest,
+                InstallSource::RawBinary,
+                host_icon_override_sha256,
+            )?,
             data_dir.join("installed.json"),
         ),
     ];
@@ -458,14 +468,17 @@ fn selected_host_icon() -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A plain CLI ensure can reuse an icon selected by Desktop on an earlier install.
-fn retained_host_icon(host: &Path, data_dir: &Path) -> Option<Vec<u8>> {
+fn retained_host_icon(host: &Path, data_dir: &Path) -> Option<(Vec<u8>, String)> {
     let receipt = InstallReceipt::read(data_dir)?;
-    if receipt.source != Some(InstallSource::Archive) {
+    if !matches!(
+        receipt.source,
+        Some(InstallSource::Archive | InstallSource::RawBinary)
+    ) {
         return None;
     }
     let digest = receipt.host_icon_override_sha256?;
     let bytes = fs::read(host.join("Contents/Resources/AppIcon.icns")).ok()?;
-    (hex::encode(Sha256::digest(&bytes)) == digest).then_some(bytes)
+    (hex::encode(Sha256::digest(&bytes)) == digest).then_some((bytes, digest))
 }
 
 fn plist_value(plist: &Path, key: &str) -> Option<String> {
@@ -658,6 +671,64 @@ mod tests {
         assert!(cache.join("previous-release.tar.gz").is_file());
     }
 
+    #[test]
+    fn raw_replacements_preserve_only_the_verified_host_icon_for_the_next_package() {
+        let mut manifest = EngineManifest::embedded().unwrap();
+        manifest.binaries.truncate(1);
+        manifest.binaries[0].platform = current_platform().into();
+        manifest.binaries[0].host_app_inner_path = Some("fixture.app".into());
+        let icon = b"icns-selected-by-desktop".as_slice();
+        let custom = Some(icon);
+        let changed = Some(b"icns-unrecorded-image".as_slice());
+        let digest = hex::encode(Sha256::digest(icon));
+        for (before_raw, before_package) in [
+            (custom, custom),
+            (custom, changed),
+            (custom, None),
+            (changed, custom),
+            (None, custom),
+        ] {
+            let data = tempdir().unwrap();
+            let app = data
+                .path()
+                .join("host")
+                .join(format!("{}.app", manifest.host_app_name));
+            let path = app.join("Contents/Resources/AppIcon.icns");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let write_icon = |bytes: Option<&[u8]>| match bytes {
+                Some(bytes) => fs::write(&path, bytes).unwrap(),
+                None if path.exists() => fs::remove_file(&path).unwrap(),
+                None => (),
+            };
+            write_icon(before_raw);
+            fs::write(data.path().join("installed.json"), serde_json::json!({
+                "engine_version":manifest.engine_version, "source":"archive", "host_icon_override_sha256":digest,
+            }).to_string()).unwrap();
+            let raw = data.path().join("raw");
+            let bin = data.path().join("bin/engine");
+            fs::write(&raw, b"raw client").unwrap();
+            for _ in 0..2 {
+                install_from_binary(&raw, data.path(), &bin, &manifest).unwrap();
+                let receipt = InstallReceipt::read(data.path()).unwrap();
+                assert_eq!(receipt.source, Some(InstallSource::RawBinary));
+                assert_eq!(
+                    receipt.host_icon_override_sha256.as_deref(),
+                    (before_raw == custom).then_some(digest.as_str())
+                );
+            }
+            write_icon(before_package);
+            let retained = retained_host_icon(&app, data.path()).map(|(bytes, _)| bytes);
+            assert_eq!(
+                retained.as_deref(),
+                if before_raw == custom && before_package == custom {
+                    custom
+                } else {
+                    None
+                }
+            );
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn signs_after_icon_and_plist_changes_and_never_edits_a_live_bundle() {
@@ -718,7 +789,9 @@ mod tests {
                 "engine_version": manifest.engine_version, "source": "archive", "host_icon_override_sha256": digest,
             }).to_string()).unwrap();
             assert_eq!(
-                retained_host_icon(&app, stage.path()).as_deref(),
+                retained_host_icon(&app, stage.path())
+                    .map(|(bytes, _)| bytes)
+                    .as_deref(),
                 Some(icon)
             );
             assert_eq!(signature(), before);

@@ -581,18 +581,20 @@ fn run_highlight(req: &DriveRequest, action_name: &str) -> DriveResult {
         }
     };
 
-    DriveResult {
-        ok: hl.ok,
-        action: action_name.into(),
-        detail: None,
-        capture: None,
-        result: serde_json::to_value(&hl).ok(),
-        error: hl.error,
-        error_code: if hl.ok {
-            None
-        } else {
-            Some("highlight_failed".into())
-        },
+    hl.into()
+}
+
+impl From<crate::highlight::HighlightResult> for DriveResult {
+    fn from(hl: crate::highlight::HighlightResult) -> Self {
+        Self {
+            ok: hl.ok,
+            action: "highlight".into(),
+            detail: None,
+            capture: None,
+            result: serde_json::to_value(&hl).ok(),
+            error: hl.error,
+            error_code: (!hl.ok).then(|| "highlight_failed".into()),
+        }
     }
 }
 
@@ -828,9 +830,13 @@ fn call_session_tool(
     if tool == "agent_display"
         || (tool == "end_session" && args["session"] != DEFAULT_DRIVE_SESSION)
     {
-        return crate::displays::call(manager.data_dir(), socket, tool, args, |tool, args| {
-            host::call_tool(engine, socket, tool, args)
-        });
+        return crate::displays::call(
+            manager.data_dir(),
+            socket,
+            tool,
+            args,
+            |endpoint, tool, args| host::call_tool(engine, endpoint, tool, args),
+        );
     }
     #[cfg(not(target_os = "macos"))]
     let _ = manager;

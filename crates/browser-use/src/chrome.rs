@@ -6,8 +6,12 @@
 use serde_json::{json, Value};
 
 use crate::types::BrowserAction;
-use desktop_use::control::{drive, CoordSpace, DriveAction, DriveRequest, HighlightMode};
-use desktop_use::highlight::bounds_for_window_id;
+use desktop_use::control::{
+    drive, CoordSpace, DriveAction, DriveRequest, DriveResult, HighlightMode,
+};
+use desktop_use::highlight::{
+    bounds_for_window_id, pid_for_window_id, show_window_highlight_styled, HighlightStyle,
+};
 use desktop_use::host;
 use desktop_use::manager::DesktopUseManager;
 
@@ -66,9 +70,9 @@ pub fn chrome_target_for_request(
     cursor: Option<(f64, f64)>,
 ) -> Option<BrowserChromeTarget> {
     let status = match action {
-        BrowserAction::Click => "Clicking page".to_string(),
-        BrowserAction::Type => "Typing in page".to_string(),
-        BrowserAction::Pointer => "Pointer on page".to_string(),
+        BrowserAction::Click | BrowserAction::Type | BrowserAction::Pointer => {
+            status_for_browser_action(action).to_string()
+        }
         BrowserAction::Navigate
         | BrowserAction::Prepare
         | BrowserAction::State
@@ -79,6 +83,7 @@ pub fn chrome_target_for_request(
         | BrowserAction::End
         | BrowserAction::Tabs => return None,
     };
+    let window_bounds = window_bounds.filter(valid_bounds);
     let cursor = cursor
         .or_else(|| window_bounds.map(|(x, y, w, h)| (x + w.max(1.0) / 2.0, y + h.max(1.0) / 2.0)));
     Some(BrowserChromeTarget {
@@ -95,62 +100,48 @@ pub fn chrome_target_for_request(
 /// Best-effort: never panics; returns a JSON report for tests/logs.
 pub fn show_browser_action_chrome(target: &BrowserChromeTarget) -> Value {
     let session = resolve_session(&target.session);
+    let mgr = DesktopUseManager::new();
+    let bounds = resolve_target_bounds(target, |pid| {
+        let engine = mgr.require_engine().ok()?;
+        host::call_tool(
+            &engine,
+            &mgr.socket_path(),
+            "list_windows",
+            &json!({"pid":pid,"on_screen_only":true}),
+        )
+        .ok()
+    });
+    let Some((x, y, w, h)) = bounds else {
+        return json!({"session": session, "status": target.status, "chrome": false});
+    };
+    let cursor = target.cursor.or_else(|| {
+        target
+            .window_bounds
+            .filter(valid_bounds)
+            .is_none()
+            .then_some((x + w / 2.0, y + h / 2.0))
+    });
     let mut report = json!({
         "session": session,
         "status": target.status,
         "chrome": true,
     });
-    let mgr = DesktopUseManager::new();
+    let hl = show_window_highlight_styled(
+        x,
+        y,
+        w,
+        h,
+        HighlightStyle {
+            above_window_id: target.window_id,
+            session_id: Some(session.clone()),
+            label: cursor.map(|_| target.status.clone()),
+            cursor,
+            ..HighlightStyle::default()
+        },
+    );
+    report["highlight"] = serde_json::to_value(DriveResult::from(hl)).unwrap_or(json!(null));
 
-    // 1) Operation border (Swift overlay — no system-pointer steal).
-    let hl = if let Some((x, y, w, h)) = target.window_bounds {
-        if w > 0.0 && h > 0.0 {
-            drive(
-                &mgr,
-                DriveRequest {
-                    action: DriveAction::Highlight,
-                    highlight: HighlightMode::Auto,
-                    x: Some(x.round() as i32),
-                    y: Some(y.round() as i32),
-                    width: Some(w.round() as i32),
-                    height: Some(h.round() as i32),
-                    window_id: target.window_id,
-                    status_label: Some(target.status.clone()),
-                    session: Some(session.clone()),
-                    coord_space: CoordSpace::Points,
-                    ..Default::default()
-                },
-            )
-        } else {
-            drive(
-                &mgr,
-                DriveRequest {
-                    action: DriveAction::Highlight,
-                    highlight: HighlightMode::Desktop,
-                    status_label: Some(target.status.clone()),
-                    session: Some(session.clone()),
-                    ..Default::default()
-                },
-            )
-        }
-    } else {
-        drive(
-            &mgr,
-            DriveRequest {
-                action: DriveAction::Highlight,
-                highlight: HighlightMode::Desktop,
-                window_id: target.window_id,
-                pid: target.pid,
-                status_label: Some(target.status.clone()),
-                session: Some(session.clone()),
-                ..Default::default()
-            },
-        )
-    };
-    report["highlight"] = serde_json::to_value(&hl).unwrap_or(json!(null));
-
-    // 2) Agent session cursor via engine move_cursor (overlay, not OS arrow).
-    if let Some((cx, cy)) = target.cursor {
+    if let Some((cx, cy)) = cursor {
         let mv = drive(
             &mgr,
             DriveRequest {
@@ -169,26 +160,35 @@ pub fn show_browser_action_chrome(target: &BrowserChromeTarget) -> Value {
     report
 }
 
-/// Resolve window bounds from the live control engine when available.
-pub fn resolve_window_bounds(window_id: i64) -> Option<(f64, f64, f64, f64)> {
-    let mgr = DesktopUseManager::new();
-    let engine = mgr.require_engine().ok()?;
-    let socket = mgr.socket_path();
-    let host_app = mgr.host_app_path();
-    host::ensure_daemon(&engine, &socket, host_app.as_deref()).ok()?;
-    let list = host::call_tool(&engine, &socket, "list_windows", &json!({})).ok()?;
-    bounds_for_window_id(&list, window_id)
+fn valid_bounds((x, y, w, h): &(f64, f64, f64, f64)) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0
+}
+
+fn resolve_target_bounds(
+    target: &BrowserChromeTarget,
+    list_windows: impl FnOnce(i32) -> Option<Value>,
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some(bounds) = target.window_bounds.filter(valid_bounds) {
+        return Some(bounds);
+    }
+    let pid = target.pid.filter(|pid| *pid > 0)?;
+    let id = target.window_id.filter(|id| *id > 0)?;
+    let list = list_windows(pid)?;
+    if pid_for_window_id(&list, id) != Some(pid) {
+        return None;
+    }
+    bounds_for_window_id(&list, id).filter(valid_bounds)
 }
 
 /// Status label for browser chrome.
 pub fn status_for_browser_action(action: BrowserAction) -> &'static str {
     match action {
-        BrowserAction::Click => "Clicking page",
-        BrowserAction::Type => "Typing in page",
+        BrowserAction::Click => "Click sent",
+        BrowserAction::Type => "Text input sent",
         BrowserAction::Navigate => "Navigating",
         BrowserAction::Prepare => "Preparing browser",
         BrowserAction::State => "Reading page state",
-        BrowserAction::Pointer => "Pointer on page",
+        BrowserAction::Pointer => "Pointer action completed",
         BrowserAction::Dialog => "Page dialog",
         BrowserAction::Download => "Downloading file",
         BrowserAction::PressKey => "Pressing key",
@@ -242,11 +242,46 @@ mod tests {
     }
 
     #[test]
+    fn completed_chrome_uses_only_the_matching_live_windows_bounds() {
+        let mut target =
+            chrome_target_for_request(BrowserAction::Click, None, Some(12), Some(41), None, None)
+                .unwrap();
+        assert_eq!(target.status, "Click sent");
+        assert_eq!(
+            status_for_browser_action(BrowserAction::Type),
+            "Text input sent"
+        );
+        assert_eq!(
+            status_for_browser_action(BrowserAction::Pointer),
+            "Pointer action completed"
+        );
+        let list = |pid| {
+            assert_eq!(pid, 41);
+            Some(json!({"windows":[
+                {"pid":41,"window_id":17,"bounds":{"x":0,"y":0,"width":100,"height":100}},
+                {"pid":41,"window_id":12,"bounds":{"x":-60,"y":8,"width":250,"height":120}},
+                {"pid":55,"window_id":13,"bounds":{"x":0,"y":0,"width":900,"height":600}}
+            ]}))
+        };
+        assert_eq!(
+            resolve_target_bounds(&target, list),
+            Some((-60.0, 8.0, 250.0, 120.0))
+        );
+        target.window_id = Some(13);
+        assert!(resolve_target_bounds(&target, list).is_none());
+        target.window_id = Some(14);
+        assert!(resolve_target_bounds(&target, list).is_none());
+        target.window_id = None;
+        assert!(resolve_target_bounds(&target, |_| panic!("no unscoped lookup")).is_none());
+        assert_eq!(show_browser_action_chrome(&target)["chrome"], false);
+    }
+
+    #[test]
     fn show_chrome_returns_report_without_panicking() {
         // Best-effort: even without engine/helper this must not panic.
         let report = show_browser_action_chrome(&BrowserChromeTarget {
             session: Some("test-session".into()),
-            status: "Clicking page".into(),
+            status: "Click sent".into(),
             cursor: Some((100.0, 200.0)),
             window_bounds: Some((50.0, 50.0, 200.0, 100.0)),
             window_id: None,
@@ -254,7 +289,7 @@ mod tests {
         });
         assert_eq!(report["chrome"], true);
         assert_eq!(report["session"], "test-session");
-        assert_eq!(report["status"], "Clicking page");
+        assert_eq!(report["status"], "Click sent");
         assert!(report.get("highlight").is_some());
     }
 }

@@ -629,14 +629,16 @@ impl BrowserBackend for ExternalBackend {
                     return map_engine_failure(action, backend, &v, &fail_msg);
                 }
                 if crate::chrome::wants_action_chrome(req.action, req.element_ref.as_deref()) {
-                    let bounds = req.window_id.and_then(crate::chrome::resolve_window_bounds);
-                    if let Some(target) = bounds.and_then(|bounds| {
+                    if let Some(target) = crate::binding::window_for_external_action(
+                        &req, &session, &v,
+                    )
+                    .and_then(|window| {
                         crate::chrome::chrome_target_for_request(
                             req.action,
                             Some(session.clone()),
-                            req.window_id,
-                            req.pid,
-                            Some(bounds),
+                            Some(window.window_id),
+                            Some(window.pid),
+                            None,
                             None,
                         )
                     }) {

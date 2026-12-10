@@ -240,6 +240,16 @@ Desktop lifecycle IPC invokes the canonical local CLI with the package manifest 
 
 ## Implementation delta · 2026-12-10
 
+### Superseded design · driver 0.19.2
+
+| Decision in the original design                                                                                                                              | Reason for the change                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The release manifest pinned `cua-driver-rs-v0.19.2`.                                                                                                         | Version 0.73.7 ships the window revision, batch and virtual-display tools used by the upgraded CLI.                                                                                                                                         |
+| LaunchServices started the branded macOS application with `open -n -g -a … --args serve --socket …` to establish its TCC identity.                           | The new standalone host establishes its own process identity. Atmos checks the version and bundle ID on the live endpoint and loads the AppShot listener into the serving process.                                                          |
+| Screenshot capture passed `--screenshot-out-file` and `screenshot_out_file`. The adapter read the file, a `screenshot_file_path`, or an image content block. | The adapter now also accepts the native `screenshot_png_b64` field and verifies the image before publishing it. The [0.19.2 wire fixtures](../../../crates/desktop-use/tests/fixtures/engine_0_19_2/) preserve the earlier response shapes. |
+
+### Driver 0.73.7
+
 The engine moved from 0.19.2 to 0.73.7. Desktop and the standalone CLI pin release archives for macOS arm64 and x86_64, Linux arm64 and x86_64, and Windows x86_64. Desktop requires Atmos CLI `2026.12.10` for this protocol. `driver ensure` checks the archive digest, stages the host branding and signature on macOS, and publishes the installed files and receipt together with rollback on failure.
 
 `drive run-steps` carries ordered actions and reports the failed step and earlier results. `drive window-state --since` accepts a prior snapshot ID. Input commands accept `--ui-tree-revision` so a stale observation can be refused before input reaches a window. On macOS, `drive display create`, `list` and `remove` use the named drive session. Ending it reclaims its virtual displays.

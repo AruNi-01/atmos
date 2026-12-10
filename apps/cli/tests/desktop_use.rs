@@ -42,6 +42,30 @@ fn pin(data: &Path) {
 }
 
 #[test]
+fn embedded_browser_chrome_arguments_are_accepted_by_clap() {
+    let args: Vec<Vec<String>> = serde_json::from_str(include_str!(
+        "../../desktop-electron/src/browser/fixtures/chrome-cli-args.json"
+    ))
+    .unwrap();
+    for args in args {
+        let output = Command::new(env!("CARGO_BIN_EXE_atmos"))
+            .args(&args)
+            .arg("--help")
+            .env("ATMOS_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("Usage: atmos desktop-use drive {}", args[2])));
+    }
+}
+
+#[test]
 fn desktop_manifest_owns_local_status_and_explicit_server_owns_its_install() {
     let dir = tempdir().unwrap();
     pin(dir.path());

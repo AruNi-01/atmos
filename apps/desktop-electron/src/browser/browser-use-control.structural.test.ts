@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import chromeArgs from "./fixtures/chrome-cli-args.json";
 
 const root = join(import.meta.dir, "..");
 
@@ -89,8 +91,6 @@ describe("browser-use-control structural", () => {
     expect(src).toContain("showEmbeddedBrowserChrome");
     expect(src).toContain("mapGuestRectToScreen");
     expect(control).toContain("showChromeForRef");
-    expect(chrome).toContain("spawnDetachedQuiet");
-    expect(src).toContain('child.on("error"');
     expect(src).toContain("desktop-use");
     expect(src).toContain("drive");
     expect(src).toContain("highlight");
@@ -132,36 +132,95 @@ describe("mapGuestRectToScreen", () => {
   });
 });
 
-describe("showEmbeddedBrowserChrome spawn safety", () => {
-  it("does not throw or raise uncaughtException when atmos CLI is missing", async () => {
-    const { showEmbeddedBrowserChrome } = await import("./browser-use-control.ts");
-    const prev = process.env.ATMOS_CLI;
-    // Path that cannot exist as an executable on this machine.
-    process.env.ATMOS_CLI = join(
-      homedir(),
-      ".atmos-nonexistent-bin-for-chrome-test",
-      "no-such-atmos",
+describe("embedded browser chrome CLI", () => {
+  function showChrome(home: string, version?: string, session?: string) {
+    const resources = join(home, "Resources", "desktop-use");
+    mkdirSync(resources, { recursive: true });
+    writeFileSync(
+      join(resources, "cli-requirement.json"),
+      JSON.stringify({ min_cli_version: "2026.12.10" }),
     );
-    let uncaught: Error | null = null;
-    const onUncaught = (err: Error) => {
-      uncaught = err;
-    };
-    process.on("uncaughtException", onUncaught);
-    try {
-      expect(() =>
-        showEmbeddedBrowserChrome({
-          status: "Clicking page",
-          cursor: { x: 10, y: 20 },
-          bounds: { x: 0, y: 0, width: 40, height: 30 },
+    writeFileSync(join(resources, "engine-manifest.json"), "{}");
+    return spawnSync(
+      process.execPath,
+      [
+        "-e",
+        'import { showEmbeddedBrowserChrome } from "./browser-use-chrome.ts"; Object.defineProperty(process, "resourcesPath", {value:process.argv[2]}); await showEmbeddedBrowserChrome(JSON.parse(process.argv[1]));',
+        JSON.stringify({
+          status: "Typing in page",
+          cursor: { x: -3.7, y: 38.6 },
+          bounds: { x: -14.6, y: 30, width: 50, height: 40.9 },
+          session,
         }),
-      ).not.toThrow();
-      // Allow ChildProcess 'error' (ENOENT) to fire and be handled.
-      await new Promise((r) => setTimeout(r, 150));
-      expect(uncaught).toBeNull();
+        join(home, "Resources"),
+      ],
+      {
+        cwd: import.meta.dir,
+        env: { ...process.env, HOME: home, USERPROFILE: home, ATMOS_TEST_CLI_VERSION: version },
+        encoding: "utf8",
+      },
+    );
+  }
+
+  it("skips feedback when the canonical CLI is missing", () => {
+    const home = mkdtempSync(join(tmpdir(), "atmos-chrome-missing-"));
+    try {
+      const child = showChrome(home);
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stderr).toContain("cli_not_installed");
     } finally {
-      process.off("uncaughtException", onUncaught);
-      if (prev === undefined) delete process.env.ATMOS_CLI;
-      else process.env.ATMOS_CLI = prev;
+      rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "checks the package floor once before sending either visual command",
+    () => {
+      const home = mkdtempSync(join(tmpdir(), "atmos-chrome-args-"));
+      try {
+        const bin = join(home, ".atmos", "bin");
+        mkdirSync(bin, { recursive: true });
+        const cli = join(bin, "atmos");
+        const calls = cli + ".args";
+        writeFileSync(
+          cli,
+          [
+            "#!/usr/bin/env node",
+            'const fs = require("node:fs");',
+            "const args = process.argv.slice(2);",
+            'fs.appendFileSync(process.argv[1] + ".args", JSON.stringify(args) + "\\n");',
+            'if (args[0] === "--version") console.log("atmos " + process.env.ATMOS_TEST_CLI_VERSION);',
+            'else console.log(JSON.stringify({ok:true,command:"atmos desktop-use",result:{}}));',
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+        const recorded = () =>
+          readFileSync(calls, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line));
+        const old = showChrome(home, "2026.11.1");
+        expect(old.status, old.stderr).toBe(0);
+        expect(old.stderr).toContain("cli_update_required");
+        expect(recorded()).toEqual([["--version"]]);
+
+        for (const session of ["embedded-example", undefined]) {
+          writeFileSync(calls, "");
+          const usable = showChrome(home, "2026.12.10", session);
+          expect(usable.status, usable.stderr).toBe(0);
+          expect(usable.stderr).toBe("");
+          const [probe, ...commands] = recorded();
+          expect(probe).toEqual(["--version"]);
+          const expected = chromeArgs.map((args) =>
+            args.map((arg) =>
+              arg === "embedded-example" ? (session ?? "atmos-browser-use") : arg,
+            ),
+          );
+          expect(commands.sort()).toEqual(expected);
+        }
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
 });

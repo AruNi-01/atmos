@@ -4,9 +4,17 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::types::{BrowserBackendKind, BrowserResult, ResolvedFrom};
+use crate::types::{
+    BrowserAction, BrowserBackendKind, BrowserRequest, BrowserResult, ResolvedFrom,
+};
 
 const BINDING_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeWindow {
+    pub pid: i32,
+    pub window_id: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserBinding {
@@ -19,6 +27,8 @@ pub struct BrowserBinding {
     pub tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_window: Option<NativeWindow>,
     pub updated_at_ms: u64,
 }
 
@@ -37,6 +47,7 @@ impl BrowserBinding {
             target_id,
             tab_id,
             session_id,
+            native_window: None,
             updated_at_ms: now_ms(),
         }
     }
@@ -213,6 +224,28 @@ pub fn apply_result_to_binding(
     tab_action: Option<&str>,
     result: &BrowserResult,
 ) {
+    update_binding(binding_id, backend, action, tab_action, result, None);
+}
+
+pub(crate) fn record_request_binding(req: &BrowserRequest, result: &BrowserResult) {
+    update_binding(
+        req.binding_id.as_deref(),
+        req.backend,
+        req.action,
+        req.tab_action.as_deref(),
+        result,
+        Some(req),
+    );
+}
+
+fn update_binding(
+    binding_id: Option<&str>,
+    backend: BrowserBackendKind,
+    action: BrowserAction,
+    tab_action: Option<&str>,
+    result: &BrowserResult,
+    request: Option<&BrowserRequest>,
+) {
     let Some(binding_id) = resolve_binding_id(binding_id) else {
         return;
     };
@@ -241,12 +274,36 @@ pub fn apply_result_to_binding(
             return;
         }
     }
-    let (target_id, tab_id, session_id) = extract_ids(result);
+    let (mut target_id, mut tab_id, mut session_id) = extract_ids(result);
+    let reply_has_ids = target_id.is_some() || tab_id.is_some() || session_id.is_some();
+    let mut native_window = None;
+    if let Some(req) = request
+        .filter(|_| backend == BrowserBackendKind::External && action != BrowserAction::Prepare)
+    {
+        if action == BrowserAction::State
+            && req.target_id.is_none()
+            && req.tab_id.is_none()
+            && target_id.is_some()
+            && tab_id.is_some()
+        {
+            native_window = req
+                .pid
+                .zip(req.window_id)
+                .filter(|(pid, window)| *pid > 0 && *window > 0)
+                .map(|(pid, window_id)| NativeWindow { pid, window_id });
+        }
+        // The native action record can acknowledge delivery without repeating the route.
+        target_id = target_id.or_else(|| req.target_id.clone());
+        tab_id = tab_id.or_else(|| req.tab_id.clone());
+        if target_id.is_some() && tab_id.is_some() {
+            session_id = Some(engine_session_id(Some(&binding_id), req.session.as_deref()));
+        }
+    }
     if target_id.is_none() && tab_id.is_none() && session_id.is_none() {
         return;
     }
     let stored = load_binding(&binding_id);
-    let binding = BrowserBinding::new(
+    let mut binding = BrowserBinding::new(
         binding_id,
         backend,
         first_nonempty(target_id, stored.as_ref().and_then(|b| b.target_id.clone())),
@@ -256,7 +313,55 @@ pub fn apply_result_to_binding(
             stored.as_ref().and_then(|b| b.session_id.clone()),
         ),
     );
+    let same_route = stored.as_ref().filter(|previous| {
+        binding.backend == previous.backend
+            && binding.session_id == previous.session_id
+            && binding.target_id == previous.target_id
+            && binding.tab_id == previous.tab_id
+    });
+    if !reply_has_ids && same_route.is_some() {
+        return;
+    }
+    binding.native_window =
+        native_window.or_else(|| same_route.and_then(|previous| previous.native_window));
     let _ = save_binding(&binding);
+}
+
+/// Only a successful native bind can associate opaque CDP IDs with a window.
+pub(crate) fn window_for_external_action(
+    req: &BrowserRequest,
+    session: &str,
+    reply: &Value,
+) -> Option<NativeWindow> {
+    let scope = resolve_binding_id(req.binding_id.as_deref())?;
+    let stored = load_binding(&scope)?;
+    let target = req.target_id.as_deref()?;
+    let tab = req.tab_id.as_deref()?;
+    let bound_route = (
+        stored.target_id.as_deref()?,
+        stored.tab_id.as_deref()?,
+        stored.session_id.as_deref()?,
+    );
+    if req.backend != BrowserBackendKind::External
+        || stored.backend != req.backend
+        || stored.binding_id != scope
+        || bound_route != (target, tab, session)
+    {
+        return None;
+    }
+    let window = stored.native_window?;
+    let matches_reply = |key: &str, expected: &str| {
+        reply
+            .get(key)
+            .is_none_or(|value| value.as_str() == Some(expected))
+    };
+    (matches_reply("target_id", target)
+        && matches_reply("tab_id", tab)
+        && matches_reply("session", session)
+        && matches_reply("session_id", session)
+        && req.pid.is_none_or(|pid| pid == window.pid)
+        && req.window_id.is_none_or(|id| id == window.window_id))
+    .then_some(window)
 }
 
 fn should_clear_dead_binding(result: &BrowserResult) -> bool {

@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,34 @@ fn socket_generation(socket: &Path) -> Result<(u64, u64, u128), String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?;
     Ok((metadata.dev(), metadata.ino(), created.as_nanos()))
+}
+
+// On macOS, a hard link to a Unix socket connects to the same listening vnode
+// even if the daemon's public path is unlinked and rebound between CLI calls.
+fn pin_socket(
+    socket: &Path,
+    generation: (u64, u64, u128),
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let source = socket.canonicalize().map_err(|e| e.to_string())?;
+    let temp = Path::new("/tmp");
+    let parent = if fs::metadata(temp).is_ok_and(|metadata| metadata.dev() == generation.0) {
+        temp
+    } else {
+        source.parent().ok_or("Missing display socket directory.")?
+    };
+    let directory = tempfile::Builder::new()
+        .prefix("")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let endpoint = directory.path().join("s");
+    SocketAddr::from_pathname(&endpoint).map_err(|e| e.to_string())?;
+    fs::hard_link(&source, &endpoint).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(&endpoint).map_err(|e| e.to_string())?;
+    if !metadata.file_type().is_socket() || socket_generation(&endpoint)? != generation {
+        return Err("The display socket changed before dispatch.".into());
+    }
+    Ok((directory, endpoint))
 }
 
 fn display_id(value: &Value) -> Option<u32> {
@@ -96,7 +125,7 @@ pub(crate) fn call(
     socket: &Path,
     tool: &str,
     args: &Value,
-    invoke: impl Fn(&str, &Value) -> Result<Value, String>,
+    invoke: impl Fn(&Path, &str, &Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
     // The driver assigns a new serial to every virtual display it creates.
     // CoreGraphics returns 0 for an unknown display and needs no TCC grant.
@@ -116,7 +145,7 @@ fn call_with_serial(
     tool: &str,
     args: &Value,
     serial_for: impl Fn(u32) -> u32,
-    invoke: impl Fn(&str, &Value) -> Result<Value, String>,
+    dispatch: impl Fn(&Path, &str, &Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let session = args["session"].as_str().ok_or("missing display session")?;
     let lock = File::options()
@@ -155,6 +184,15 @@ fn call_with_serial(
             json!({ "code": "display_not_owned", "message": "This session does not own that display." }),
         );
     }
+    let (_directory, endpoint) = pin_socket(socket, generation).map_err(|error| {
+        format!("Cannot bind the display operation to the current daemon: {error}")
+    })?;
+    let invoke = |tool: &str, args: &Value| {
+        if socket_generation(socket).ok() != Some(generation) {
+            return Err("Display daemon changed before dispatch.".into());
+        }
+        dispatch(&endpoint, tool, args)
+    };
     let mut result = match invoke(tool, args) {
         Ok(result) => result,
         Err(error) if op == "create" => {
@@ -285,7 +323,7 @@ mod tests {
                 "agent_display",
                 &json!({"action":"create","session":owner}),
                 serial,
-                |_, _| Ok(json!({"display_id":id})),
+                |_, _, _| Ok(json!({"display_id":id})),
             )
             .unwrap();
         };
@@ -296,7 +334,7 @@ mod tests {
                 "agent_display",
                 &json!({"action":"list","session":owner}),
                 serial,
-                |_, _| Ok(json!({"displays":[{"display_id":42},{"display_id":51}]})),
+                |_, _, _| Ok(json!({"displays":[{"display_id":42},{"display_id":51}]})),
             )
             .unwrap()
         };
@@ -307,7 +345,7 @@ mod tests {
                 "agent_display",
                 &json!({"action":"remove","session":owner,"display_id":id}),
                 serial,
-                |_, _| panic!("must never send remove for another owner's display"),
+                |_, _, _| panic!("must never send remove for another owner's display"),
             )
             .unwrap()
         };
@@ -322,7 +360,7 @@ mod tests {
             "end_session",
             &json!({"session":"first"}),
             serial,
-            |_, _| Ok(json!({"active":false,"session":"first"})),
+            |_, _, _| Ok(json!({"active":false,"session":"first"})),
         )
         .unwrap();
         assert!(list("first")["displays"].as_array().unwrap().is_empty());
@@ -345,7 +383,7 @@ mod tests {
             "agent_display",
             &json!({"action":"remove","session":"fourth","display_id":51}),
             serial,
-            |_, _| Ok(json!({"removed":true})),
+            |_, _, _| Ok(json!({"removed":true})),
         )
         .unwrap();
         assert_eq!(removed["removed"], true);
@@ -364,7 +402,7 @@ mod tests {
             "agent_display",
             &json!({"action":"create","session":"work"}),
             |_| 7001,
-            |tool, args| {
+            |_, tool, args| {
                 assert_eq!(tool, "agent_display");
                 if args["action"] == "create" {
                     fs::create_dir(dir.path().join("display-owners.json")).unwrap();
@@ -396,7 +434,7 @@ mod tests {
             "agent_display",
             &json!({"action":"create","session":"work"}),
             |_| serial.replace(7002),
-            |_, args| {
+            |_, _, args| {
                 assert_eq!(
                     args["action"], "create",
                     "reused display must remain intact"
@@ -421,7 +459,7 @@ mod tests {
             "agent_display",
             &json!({"action":"create","session":"work"}),
             |_| serial.replace(73),
-            |tool, _| {
+            |_, tool, _| {
                 assert_eq!(tool, "agent_display");
                 Ok(json!({"display_id":15}))
             },
@@ -452,7 +490,7 @@ mod tests {
                     "agent_display",
                     &json!({"action":"create","session":session}),
                     |_| 61,
-                    |_, _| Ok(json!({"display_id":id})),
+                    |_, _, _| Ok(json!({"display_id":id})),
                 )
                 .unwrap();
             }
@@ -463,7 +501,7 @@ mod tests {
                 "agent_display",
                 &json!({"action":"create","session":"owner"}),
                 |_| 0,
-                |tool, args| match tool {
+                |_, tool, args| match tool {
                     "agent_display" => {
                         assert_eq!(args["action"], "create");
                         Ok(create.clone())
@@ -500,7 +538,7 @@ mod tests {
             "agent_display",
             &args,
             |_| 0,
-            |tool, _| {
+            |_, tool, _| {
                 assert_eq!(tool, "agent_display");
                 Ok(json!({"code":"invalid_size"}))
             },
@@ -515,7 +553,7 @@ mod tests {
             "agent_display",
             &args,
             |_| 0,
-            |tool, _| {
+            |_, tool, _| {
                 assert_eq!(tool, "agent_display");
                 assert!(!sent.replace(true));
                 fs::remove_file(&socket).unwrap();
@@ -540,7 +578,7 @@ mod tests {
                 "agent_display",
                 &json!({"action":"create","session":session}),
                 |_| 81,
-                |_, _| Ok(json!({"display_id":id})),
+                |_, _, _| Ok(json!({"display_id":id})),
             )
             .unwrap();
         }
@@ -553,7 +591,7 @@ mod tests {
             "agent_display",
             &json!({"action":"create","session":"work","width":1}),
             |_| 81,
-            |tool, args| {
+            |_, tool, args| {
                 assert_eq!(tool, "agent_display");
                 assert_eq!(args["action"], "create");
                 assert!(!called.replace(true));
@@ -567,5 +605,101 @@ mod tests {
             Some(native)
         );
         assert_eq!(fs::read(owners).unwrap(), before);
+    }
+
+    #[test]
+    fn cleanup_connects_to_the_original_listener_when_the_public_socket_is_rebound() {
+        use std::cell::RefCell;
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::unix::{fs::symlink, net::UnixStream};
+
+        for symlinked in [false, true] {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let actual = dir.path().join("driver.sock");
+            let original = UnixListener::bind(&actual).unwrap();
+            original.set_nonblocking(true).unwrap();
+            let public = if symlinked {
+                let public = dir.path().join("engine.sock");
+                symlink(&actual, &public).unwrap();
+                public
+            } else {
+                actual.clone()
+            };
+            let replacement = RefCell::new(None);
+            let pinned = RefCell::new(PathBuf::new());
+            let error = call_with_serial(
+                dir.path(),
+                &public,
+                "agent_display",
+                &json!({"action":"create","session":"shared-label"}),
+                |_| 0,
+                |endpoint, tool, args| {
+                    assert_ne!(endpoint, public);
+                    assert!(fs::symlink_metadata(endpoint)
+                        .unwrap()
+                        .file_type()
+                        .is_socket());
+                    assert_eq!(
+                        fs::metadata(endpoint.parent().unwrap()).unwrap().mode() & 0o077,
+                        0
+                    );
+                    if tool == "agent_display" {
+                        pinned.replace(endpoint.to_owned());
+                    } else {
+                        assert_eq!(tool, "end_session");
+                        assert_eq!(endpoint, pinned.borrow().as_path());
+                        // Replace the public listener *after* the last generation check.
+                        fs::remove_file(&actual).unwrap();
+                        let new = UnixListener::bind(&actual).unwrap();
+                        new.set_nonblocking(true).unwrap();
+                        replacement.replace(Some(new));
+                    }
+                    let mut client = UnixStream::connect(endpoint).unwrap();
+                    serde_json::to_writer(&mut client, args).unwrap();
+                    client.flush().unwrap();
+                    drop(client);
+                    let (mut received, _) = original
+                        .accept()
+                        .expect("original daemon receives the call");
+                    let mut text = String::new();
+                    received.read_to_string(&mut text).unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), *args);
+                    Ok(if tool == "end_session" {
+                        json!({"active":false,"session":"shared-label"})
+                    } else {
+                        json!({})
+                    })
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("daemon changed during cleanup"), "{error}");
+            assert_eq!(
+                replacement
+                    .into_inner()
+                    .unwrap()
+                    .accept()
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::WouldBlock
+            );
+            assert!(!pinned.into_inner().exists());
+        }
+    }
+
+    #[test]
+    fn unpinnable_endpoint_cannot_allocate_a_display() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("not-a-socket");
+        fs::write(&socket, []).unwrap();
+        let error = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &json!({"action":"create","session":"work"}),
+            |_| 0,
+            |_, _, _| panic!("allocation must wait for a verified socket"),
+        )
+        .unwrap_err();
+        assert!(error.contains("Cannot bind the display operation"));
     }
 }

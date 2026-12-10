@@ -7458,7 +7458,7 @@
         },
         "visibility": {
           "title": "Visual feedback",
-          "description": "The session pointer shows where Desktop Use is working. The border marks the target after an action succeeds."
+          "description": "The session pointer shows where the agent is working. The border marks the area an action targets."
         }
       },
       "engine": {
@@ -7522,7 +7522,7 @@
       },
       "uninstallConfirm": {
         "title": "Uninstall Desktop Use engine?",
-        "description": "This stops the engine and deletes the local host app under ~/.atmos/desktop-use.",
+        "description": "Uninstalling stops the engine and removes its executable. The macOS host app stays installed.",
         "consequencesTitle": "After uninstall, these will be unavailable until you install again:",
         "consequences": {
           "appshotHost": "AppShot dual-shift capture via the dedicated Desktop Use host identity",
@@ -7535,7 +7535,7 @@
       },
       "border": {
         "title": "Operation border",
-        "description": "Outline the window or desktop where Desktop Use just completed an action."
+        "description": "Outline the window, desktop, or browser element targeted by an action."
       },
       "permissions": {
         "title": "Permissions",

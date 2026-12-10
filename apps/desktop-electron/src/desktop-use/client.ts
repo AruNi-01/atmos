@@ -368,16 +368,15 @@ function cliNotInstalledError(): DesktopCommandError {
   );
 }
 
-function defaultDataDir(): string {
-  return join(atmosHomeDir(), "desktop-use");
-}
-
 /** Soft status when CLI is missing or below package min — no ENOENT red text. */
-function statusWhenCliUnavailable(cli: DesktopUseCliStatus): DesktopUseStatusJson {
+function statusWhenCliUnavailable(
+  cli: DesktopUseCliStatus,
+  opts?: DesktopUsePaths,
+): DesktopUseStatusJson {
   const reason = cli.update_required ? CLI_UPDATE_REQUIRED_CODE : CLI_NOT_INSTALLED_CODE;
   return {
     product: "Desktop Use",
-    data_dir: defaultDataDir(),
+    data_dir: process.env.ATMOS_DESKTOP_USE_HOME || join(atmosHomeDir(opts), "data", "desktop-use"),
     capture: {
       available: false,
       platform: process.platform,
@@ -421,7 +420,7 @@ function readCliResponse(stdout: string, error?: ExecFileException): unknown {
 }
 
 /** All Desktop actions address the local host selected by this package. */
-async function runPinnedDesktopUseCli(
+export async function runPinnedDesktopUseCli(
   args: string[],
   timeoutMs: number,
   cli: DesktopUseCliStatus,
@@ -467,7 +466,7 @@ export async function runDesktopUseJson(
 export async function desktopUseStatus(opts?: DesktopUsePaths): Promise<DesktopUseStatusJson> {
   const cli = await probeAtmosCliWithRequirement(opts);
   if (!cli.installed || cli.update_required) {
-    return statusWhenCliUnavailable(cli);
+    return statusWhenCliUnavailable(cli, opts);
   }
   const status = (await runPinnedDesktopUseCli(
     ["status"],
@@ -521,15 +520,18 @@ export async function desktopUseDriverRestart(): Promise<unknown> {
 }
 
 type DesktopUseDriverCheck = {
+  ok: true;
+  action: "check";
   healthy: boolean;
   check: {
     installed: boolean;
     phase: string;
     daemon_running: boolean;
     daemon_responding: boolean;
-    accessibility: boolean | null;
-    screen_recording: boolean | null;
-    engine_version: string | null;
+    healthy: boolean;
+    accessibility?: boolean;
+    screen_recording?: boolean;
+    engine_version?: string;
   };
 };
 

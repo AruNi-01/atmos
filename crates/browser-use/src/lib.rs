@@ -74,7 +74,6 @@ fn apply_scoped_binding(req: &mut BrowserRequest) -> Option<types::ResolvedFrom>
 
 /// Dispatch a browser-use request to the selected backend.
 pub fn execute(mut req: BrowserRequest) -> BrowserResult {
-    let binding_id = req.binding_id.clone();
     let resolved_from = apply_scoped_binding(&mut req);
     if req.action == BrowserAction::Download {
         match download::resolve_download_dir(req.download_dir.as_deref()) {
@@ -104,13 +103,7 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
     };
     result.resolved_from = resolved_from.or(result.resolved_from);
     binding::fill_result_ids(&mut result);
-    binding::apply_result_to_binding(
-        binding_id.as_deref(),
-        req.backend,
-        req.action,
-        req.tab_action.as_deref(),
-        &result,
-    );
+    binding::record_request_binding(&req, &result);
     surface::attach_surface(&mut result, req.backend);
     envelope::fill_result_envelope(&mut result, req.backend);
     surface::attach_success_recovery(&mut result);
@@ -153,6 +146,94 @@ mod tests {
         assert_eq!(args["pid"], 21);
         assert_eq!(args["window_id"], 9);
         assert!(args.get("tab_id").is_none());
+    }
+
+    #[test]
+    fn external_followup_recovers_only_its_bound_windows_chrome() {
+        use binding::{record_request_binding, window_for_external_action, NativeWindow};
+        let _guard = binding::TEST_HOME_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ATMOS_BROWSER_USE_HOME");
+        std::env::set_var("ATMOS_BROWSER_USE_HOME", dir.path());
+        let bind = BrowserRequest {
+            action: BrowserAction::State,
+            backend_explicit: true,
+            binding_id: Some("pane".into()),
+            pid: Some(41),
+            window_id: Some(72),
+            ..Default::default()
+        };
+        let result = BrowserResult {
+            ok: true,
+            target_id: Some("target-1".into()),
+            tab_id: Some("tab-1".into()),
+            ..Default::default()
+        };
+        record_request_binding(&bind, &result);
+        let mut click = BrowserRequest {
+            action: BrowserAction::Click,
+            backend_explicit: true,
+            binding_id: bind.binding_id.clone(),
+            element_ref: Some("p2:0".into()),
+            ..Default::default()
+        };
+        apply_scoped_binding(&mut click).unwrap();
+        let (_, args) = build_external_tool_call(&click).unwrap();
+        assert_eq!(args["target_id"], "target-1");
+        assert_eq!(args["tab_id"], "tab-1");
+        assert!(args.get("window_id").is_none());
+        let session = args["session"].as_str().unwrap();
+        let reply = json!({"effect":"confirmed","delivery":{"mode":"background"}});
+        assert_eq!(
+            window_for_external_action(&click, session, &reply),
+            Some(NativeWindow {
+                pid: 41,
+                window_id: 72
+            })
+        );
+        assert!(window_for_external_action(&click, "other-session", &reply).is_none());
+        assert!(
+            window_for_external_action(&click, session, &json!({"tab_id":"unrelated"})).is_none()
+        );
+        for other in [
+            BrowserRequest {
+                target_id: Some("unrelated".into()),
+                ..click.clone()
+            },
+            BrowserRequest {
+                tab_id: Some("other-tab".into()),
+                ..click.clone()
+            },
+            BrowserRequest {
+                window_id: Some(100),
+                ..click.clone()
+            },
+        ] {
+            assert!(window_for_external_action(&other, session, &reply).is_none());
+        }
+        // A later successful action may acknowledge a different route without echoing its IDs.
+        let other = BrowserRequest {
+            target_id: Some("target-2".into()),
+            tab_id: Some("tab-2".into()),
+            ..click.clone()
+        };
+        record_request_binding(
+            &other,
+            &BrowserResult {
+                ok: true,
+                result: Some(reply.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(window_for_external_action(&click, session, &reply).is_none());
+        let latest = load_binding("pane").unwrap();
+        assert_eq!(latest.target_id, other.target_id);
+        assert_eq!(latest.tab_id, other.tab_id);
+        assert!(latest.native_window.is_none());
+        match previous_home {
+            Some(value) => std::env::set_var("ATMOS_BROWSER_USE_HOME", value),
+            None => std::env::remove_var("ATMOS_BROWSER_USE_HOME"),
+        }
     }
 
     #[test]

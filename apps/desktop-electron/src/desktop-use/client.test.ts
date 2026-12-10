@@ -141,9 +141,13 @@ describe("Desktop Use command transport", () => {
     writeFileSync(manifest, JSON.stringify({ engine_version: "desktop-pin" }));
     writeFileSync(join(resources, "cli-requirement.json"), '{"min_cli_version":"2026.12.10"}');
     previousEnv = Object.fromEntries(
-      ["ATMOS_PORT", "ATMOS_API_URL", DESKTOP_USE_MANIFEST_ENV, "ATMOS_DESKTOP_USE_HOST_ICON"].map(
-        (key) => [key, process.env[key]],
-      ),
+      [
+        "ATMOS_PORT",
+        "ATMOS_API_URL",
+        DESKTOP_USE_MANIFEST_ENV,
+        "ATMOS_DESKTOP_USE_HOST_ICON",
+        "ATMOS_DESKTOP_USE_HOME",
+      ].map((key) => [key, process.env[key]]),
     );
     requests = [];
     respond = () => new Response(null, { status: 404 });
@@ -238,7 +242,9 @@ describe("Desktop Use command transport", () => {
     "requires the canonical CLI and its package minimum before installation",
     async () => {
       respond = () => Response.json({ success: true, data: { driver: { installed: true } } });
+      delete process.env.ATMOS_DESKTOP_USE_HOME;
       const missing = await desktopUseStatus(paths);
+      expect(missing.data_dir).toBe(join(home, ".atmos", "data", "desktop-use"));
       expect(missing.cli?.code).toBe(CLI_NOT_INSTALLED_CODE);
       expect(missing.driver.installed).toBe(false);
       await expect(desktopUseDriverEnsure(false, paths)).rejects.toMatchObject({
@@ -246,7 +252,10 @@ describe("Desktop Use command transport", () => {
       });
 
       const cli = installFixtureCli(success({}), 0, "2026.12.9");
+      const dataDir = join(home, "custom-engine");
+      process.env.ATMOS_DESKTOP_USE_HOME = dataDir;
       const outdated = await desktopUseStatus(paths);
+      expect(outdated.data_dir).toBe(dataDir);
       expect(outdated.cli?.code).toBe(CLI_UPDATE_REQUIRED_CODE);
       await expect(desktopUseDriverEnsure(false, paths)).rejects.toMatchObject({
         code: CLI_UPDATE_REQUIRED_CODE,
