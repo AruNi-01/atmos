@@ -1,0 +1,29 @@
+crates/desktop-use/src/engine_protocol.rs
+  s_3c22004f018a29::t_db36336911c9bd 112-114,120-121,123,355-356,364-369
+  s_3c22004f018a29::t_e3deda099dd3c4 115-119
+  s_3c22004f018a29::t_c4c623a9a77205 106-111,122,124-125,352-354,357-363,370-374
+  s_3c22004f018a29::t_3578e37ee0088b 375
+crates/desktop-use/src/displays.rs
+  s_3c22004f018a29::t_c4c623a9a77205 529-537,543,546-550,556-561,564,569-570
+  s_3c22004f018a29::t_2476862dce00f7 538-542,544-545,551-555,562-563,565-568
+specs/APP/APP-052_desktop-use/TEST.md
+  s_3c22004f018a29::t_503b7c6fe8aef1 98-107
+crates/desktop-use/src/host.rs
+  s_3c22004f018a29::t_c4c623a9a77205 277-279
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d5ab8fbbadf343a60761942a22ce4899c7dfaec1",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
