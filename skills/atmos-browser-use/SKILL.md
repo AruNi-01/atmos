@@ -1,17 +1,17 @@
 ---
 name: atmos-browser-use
-version: "3.2.0"
+version: "3.3.0"
 description: >
   Control web pages via Browser Use (`atmos browser-use`), separate from Desktop Use.
   Prefer for Chrome/Chromium page DOM or Atmos in-app browser (embedded). Do not use for
   OS window chrome or non-browser apps (Slack/VS Code). No MCP. External path requires
-  Desktop Use control engine 0.19.2+ (extension-free browser tools).
+  the managed Desktop Use engine for extension-free browser tools.
 ---
 
 # Atmos Browser Use
 
 **Page / tab control** — not Desktop Use. **No MCP.**
-External engine pin: **0.19.2**. Embedded snapshot: **`embedded_dom_v1`**.
+System browsers use the engine pinned by `atmos desktop-use status`. The embedded browser returns `embedded_dom_v1`.
 
 `atmos browser-use` always prints JSON. Do **not** pass `--json`.
 
@@ -55,34 +55,42 @@ Read `capability_flags` on the last success. These say what the backend _can_ do
 | `press_key`      | `press-key --key Enter` (embedded only)                      |
 | `ensure_surface` | empty Desktop `state` / `tabs open` _may_ create chrome      |
 
-`snapshot_format` is `embedded_dom_v1` or `semantic_v2`. Never invent the other.
+`snapshot_format` reports `embedded_dom_v1` for the in-app browser. External
+snapshots default to `semantic_v2` and also accept `--snapshot-format dom_refs_v1`.
 
 ## Binding
 
-After the first successful `state`, later **act** calls in the same scope may omit
-`--backend`, `--target-id`, and `--tab-id`. A later `state` without `--target-id`
-follows the last-active tab (including a user highlight). Several surfaces →
-`browser_ambiguous_target` — pass the ids from `state`. **Never persist refs.**
+After the first successful `state`, actions in the same binding scope may omit
+`--target-id` and `--tab-id`. In-app `state` without an explicit target follows
+the last-active tab, including a user highlight. External `state` reuses the
+bound tab. To choose among multiple tabs, pass both `--target-id` and
+`--tab-id`. Read a fresh snapshot before using its refs.
 
 `end` clears the scoped binding.
 
 ## External (system Chrome)
 
-Only when Atmos Desktop is **not** the host — `capability_flags.ensure_surface`
-is false, or the user passed `--backend external` (Desktop Use operating a
-system browser). Inside Atmos, omitted `--backend` is the in-app Browser.
+When Atmos Desktop is open, use `--backend external` on every system-browser
+command, including actions, follow-up reads and `end`. Omitting it selects the
+in-app browser.
 
-If `state` has no `elements` and asks for setup, prepare **once**, then `state`
-again. That second `state` must return `elements[]` (bind-only is not a page):
+When `state` requests setup, prepare an isolated browser once. Find its window
+by the returned `prepared_pid`, then bind and read the page.
 
 ```bash
 atmos desktop-use status
-atmos browser-use prepare --pid <chrome_pid>
-atmos browser-use state --pid <prepared_pid> --window-id <prepared_window_id>
+atmos browser-use prepare --backend external
+atmos desktop-use drive verify
+atmos browser-use state --backend external --pid <prepared_pid> --window-id <window_id>
+atmos browser-use click --backend external --ref <ref>
+atmos browser-use state --backend external
+atmos browser-use end --backend external
 ```
 
-Default prepare is `isolated_new`. Do not use `existing_profile` unless the user
-enabled that grant.
+Default prepare uses an isolated browser profile. The managed host requires this isolation for Chrome.
+A semantic snapshot returns actionable `elements[]`, a readable `outline`, and `content_refs[]`
+for scoped reads. An empty action list can be a valid page or query. For a paginated
+snapshot, pass `snapshot.continuation` to the next `state --continuation` command.
 
 ## Do not
 
@@ -95,10 +103,10 @@ enabled that grant.
 
 ## Errors
 
-| Code                                                     | Meaning                                       |
-| -------------------------------------------------------- | --------------------------------------------- |
-| `embedded_browser_host_unavailable`                      | Desktop host not running                      |
-| `browser_ambiguous_target`                               | Several tabs; pass `--target-id`              |
-| `browser_ref_stale`                                      | Re-`state`, then use a ref from that snapshot |
-| `browser_unsupported`                                    | Flag is false for this backend                |
-| `control_engine_not_installed` / `browser_engine_failed` | Desktop Use engine 0.19.2+                    |
+| Code                                                     | Meaning                                         |
+| -------------------------------------------------------- | ----------------------------------------------- |
+| `embedded_browser_host_unavailable`                      | Desktop host not running                        |
+| `browser_ambiguous_target`                               | Several tabs; pass `--target-id` and `--tab-id` |
+| `browser_ref_stale`                                      | Re-`state`, then use a ref from that snapshot   |
+| `browser_unsupported`                                    | Flag is false for this backend                  |
+| `control_engine_not_installed` / `browser_engine_failed` | Run `atmos desktop-use driver ensure`           |

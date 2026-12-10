@@ -14,109 +14,161 @@ use desktop_use::{
 };
 use serde_json::{json, Value};
 
-fn unwrap_api(value: Value) -> Value {
-    if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-        value.get("data").cloned().unwrap_or(Value::Null)
-    } else {
-        value.get("data").cloned().unwrap_or(value)
+fn explicit_api(api: &ApiClientArgs) -> bool {
+    api.api_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+        || std::env::var("ATMOS_API_URL").is_ok_and(|url| !url.trim().is_empty())
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// `None` allows the caller to operate on the same local installation.
+async fn runtime_request(
+    api: &ApiClientArgs,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Option<Value>, String> {
+    let explicit = explicit_api(api);
+    if !explicit && std::env::var_os(desktop_use::MANIFEST_ENV).is_some_and(|path| !path.is_empty())
+    {
+        // Desktop's host, permissions and preferences belong to this machine and
+        // package version. A saved remote client session must not redirect them.
+        return Ok(None);
+    }
+    let base = match crate::api_client::resolve_base_url(api) {
+        Ok(base) => base,
+        Err(_)
+            if !explicit
+                && runtime_manager::read_client_session()
+                    .ok()
+                    .flatten()
+                    .is_none() =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let url = reqwest::Url::parse(&base).map_err(|e| format!("invalid Atmos Server URL: {e}"))?;
+    let local_fallback = !explicit && is_loopback(&url);
+    let target = ApiClientArgs {
+        api_url: Some(base),
+        no_ensure: api.no_ensure || !local_fallback,
+        ..api.clone()
+    };
+    match server_invoke::request_json_ensured(&target, method, path, body).await {
+        Ok(value) => Ok(Some(value)),
+        Err(InvokeError::Unreachable(_)) if local_fallback => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
 }
 
-async fn runtime_get(api: &ApiClientArgs, path: &str) -> Option<Value> {
-    match server_invoke::get_json(api, path).await {
-        Ok(v) => Some(unwrap_api(v)),
-        Err(InvokeError::Unreachable(_)) => None,
-        Err(_) => None,
-    }
+async fn runtime_get(api: &ApiClientArgs, path: &str) -> Result<Option<Value>, String> {
+    runtime_request(api, reqwest::Method::GET, path, None).await
 }
 
-async fn runtime_post(api: &ApiClientArgs, path: &str) -> Option<Value> {
-    match server_invoke::request_json_ensured(api, reqwest::Method::POST, path, None).await {
-        Ok(v) => Some(unwrap_api(v)),
-        Err(InvokeError::Unreachable(_)) => None,
-        Err(_) => None,
-    }
+async fn runtime_post(api: &ApiClientArgs, path: &str) -> Result<Option<Value>, String> {
+    runtime_request(api, reqwest::Method::POST, path, None).await
 }
 
 pub async fn execute(api: ApiClientArgs, command: DesktopUseCommand) -> Result<Value, String> {
     match command {
         DesktopUseCommand::Status => {
-            if let Some(v) = runtime_get(&api, "/api/desktop-use/status").await {
+            if let Some(v) = runtime_get(&api, "/api/desktop-use/status").await? {
                 return Ok(v);
             }
             status()
         }
         DesktopUseCommand::Doctor => {
-            if let Some(v) = runtime_get(&api, "/api/desktop-use/doctor").await {
+            if let Some(v) = runtime_get(&api, "/api/desktop-use/doctor").await? {
                 return Ok(v);
             }
             doctor()
         }
         DesktopUseCommand::Driver { command } => match command {
             DriverCommand::Ensure(args) => {
+                // Engine archives can take longer than the ordinary API request deadline.
+                let api = ApiClientArgs {
+                    timeout_ms: Some(api.timeout_ms.unwrap_or(2 * 60 * 60 * 1_000)),
+                    ..api
+                };
                 let q = if args.force {
                     "/api/desktop-use/driver/ensure?force=true"
                 } else {
                     "/api/desktop-use/driver/ensure"
                 };
-                if let Some(v) = runtime_post(&api, q).await {
-                    return Ok(v);
+                if let Some(value) = runtime_post(&api, q).await? {
+                    if let Some(error) = value
+                        .pointer("/outcome/failed/error")
+                        .and_then(Value::as_str)
+                    {
+                        return Err(error.to_owned());
+                    }
+                    return Ok(value);
                 }
                 driver_ensure(args)
             }
             DriverCommand::Status => {
-                if let Some(v) = runtime_get(&api, "/api/desktop-use/status").await {
+                if let Some(v) = runtime_get(&api, "/api/desktop-use/status").await? {
                     return Ok(v.get("driver").cloned().unwrap_or(v));
                 }
                 driver_status()
             }
             DriverCommand::Stop => {
-                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/stop").await {
-                    return Ok(v);
+                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/stop").await? {
+                    return check_runtime_driver_status(v);
                 }
                 driver_stop()
             }
             DriverCommand::Restart => {
-                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/restart").await {
+                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/restart").await? {
                     return Ok(v);
                 }
                 driver_restart()
             }
             DriverCommand::Check => {
-                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/check").await {
+                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/check").await? {
                     return Ok(v);
                 }
                 driver_check()
             }
             DriverCommand::Uninstall => {
-                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/uninstall").await {
-                    return Ok(v);
+                if let Some(v) = runtime_post(&api, "/api/desktop-use/driver/uninstall").await? {
+                    return check_runtime_driver_status(v);
                 }
                 driver_uninstall()
             }
             DriverCommand::GrantPermissions(args) => driver_grant(args),
         },
         DesktopUseCommand::Capture(args) => capture_cmd(args),
-        DesktopUseCommand::Drive { command } => drive::drive_cmd(*command),
+        DesktopUseCommand::Drive { command, session } => drive::drive_cmd(*command, session),
         DesktopUseCommand::Prefs { command } => match command {
             PrefsCommand::Get => {
-                if let Some(v) = runtime_get(&api, "/api/desktop-use/prefs").await {
+                if let Some(v) = runtime_get(&api, "/api/desktop-use/prefs").await? {
                     return Ok(json!({ "ok": true, "prefs": v }));
                 }
                 prefs_cmd(PrefsCommand::Get)
             }
             PrefsCommand::Set(a) => {
-                if let Ok(payload) = prefs_payload_from_set(&a) {
-                    if let Ok(v) = server_invoke::request_json_ensured(
-                        &api,
-                        reqwest::Method::PUT,
-                        "/api/desktop-use/prefs",
-                        Some(payload),
-                    )
-                    .await
-                    {
-                        return Ok(json!({ "ok": true, "prefs": unwrap_api(v), "action": "set" }));
-                    }
+                let payload = prefs_payload_from_set(&a)?;
+                if let Some(v) = runtime_request(
+                    &api,
+                    reqwest::Method::PUT,
+                    "/api/desktop-use/prefs",
+                    Some(payload),
+                )
+                .await?
+                {
+                    return Ok(json!({ "ok": true, "prefs": v, "action": "set" }));
                 }
                 prefs_cmd(PrefsCommand::Set(a))
             }
@@ -173,8 +225,20 @@ fn driver_ensure(args: EnsureArgs) -> Result<Value, String> {
 
 fn driver_stop() -> Result<Value, String> {
     let mgr = DesktopUseManager::new();
-    let driver = mgr.stop_driver();
+    let driver = mgr.stop_driver().into_result()?;
     Ok(json!({ "ok": true, "action": "stopped", "status": driver }))
+}
+
+// Older Runtimes return HTTP 200 and a flat DriverStatus for failed mutations.
+fn check_runtime_driver_status(value: Value) -> Result<Value, String> {
+    if value.get("phase").and_then(Value::as_str) == Some("failed") {
+        return Err(value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("The Desktop Use driver operation failed.")
+            .to_owned());
+    }
+    Ok(value)
 }
 
 fn driver_restart() -> Result<Value, String> {
@@ -203,7 +267,7 @@ fn driver_check() -> Result<Value, String> {
 
 fn driver_uninstall() -> Result<Value, String> {
     let mgr = DesktopUseManager::new();
-    let driver = mgr.uninstall_driver();
+    let driver = mgr.uninstall_driver().into_result()?;
     Ok(json!({ "ok": true, "action": "uninstalled", "status": driver }))
 }
 
@@ -337,15 +401,6 @@ mod tests {
         assert!(
             src.contains("runtime_post"),
             "driver commands must POST Runtime"
-        );
-    }
-
-    #[test]
-    fn unwrap_api_uses_server_data_envelope() {
-        let v = json!({"success": true, "data": {"product": "Desktop Use"}});
-        assert_eq!(
-            unwrap_api(v).get("product").and_then(|p| p.as_str()),
-            Some("Desktop Use")
         );
     }
 

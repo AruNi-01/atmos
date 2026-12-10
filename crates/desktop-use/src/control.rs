@@ -48,12 +48,16 @@ pub enum DriveAction {
     SetWindowFrame,
     Zoom,
     VerifyState,
+    RunSteps,
+    DisplayCreate,
+    DisplayList,
+    DisplayRemove,
 }
 
 /// Visual border chrome while Desktop Use is driving UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HighlightMode {
-    /// Window border when `window_id` is set; else full-desktop border.
+    /// Paint a border when the requested window or desktop is identified.
     #[default]
     Auto,
     /// Force primary-desktop border (green).
@@ -78,7 +82,7 @@ impl HighlightMode {
 
 /// Coordinate space for desktop-scope pixel actions (`scope=desktop`).
 ///
-/// Engine 0.17 maps desktop clicks from the **get_desktop_state PNG pixels**
+/// The driver maps desktop clicks from the **get_desktop_state PNG pixels**
 /// (often 2× logical points on Retina). Passing logical screen points without
 /// conversion lands at ~half the intended position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,13 +135,22 @@ pub struct DriveRequest {
     pub window_id: Option<i64>,
     /// Engine delivery ladder: `background` (default) or `foreground`.
     pub delivery_mode: Option<String>,
-    /// Desktop-scope coordinate space. Ignored for window-local (`window_id`) clicks.
+    /// PNG coordinates are local to the capture. Points use logical screen coordinates.
     pub coord_space: CoordSpace,
     /// Agent session id for the engine cursor overlay. Default: `atmos-desktop-use`.
     pub session: Option<String>,
     pub element_token: Option<String>,
     pub element_index: Option<i32>,
     pub snapshot_id: Option<String>,
+    /// Baseline snapshot (or "latest") for an incremental window read.
+    pub since: Option<String>,
+    /// Refuse input when this observed window revision is stale.
+    pub ui_tree_revision: Option<u64>,
+    /// Ordered native batch steps and optional final window observation.
+    pub steps: Vec<serde_json::Value>,
+    pub observe: Option<serde_json::Value>,
+    pub display_name: Option<String>,
+    pub display_id: Option<u32>,
     pub include_screenshot: bool,
     /// Cap AX walk size for heavy Electron trees (engine `max_elements`).
     pub max_elements: Option<i32>,
@@ -195,26 +208,14 @@ impl DriveResult {
         }
     }
 
-    /// Successful engine/tool payload (detail mirrors JSON string for agents).
+    /// Return one copy of the structured observation or action report.
     fn ok_result(action: &str, result: serde_json::Value) -> Self {
         Self {
             ok: true,
             action: action.into(),
-            detail: Some(result.to_string()),
+            detail: None,
             capture: None,
             result: Some(result),
-            error: None,
-            error_code: None,
-        }
-    }
-
-    fn ok_detail(action: &str, detail: Option<String>, result: Option<serde_json::Value>) -> Self {
-        Self {
-            ok: true,
-            action: action.into(),
-            detail,
-            capture: None,
-            result,
             error: None,
             error_code: None,
         }
@@ -285,73 +286,90 @@ fn action_name(action: &DriveAction) -> &'static str {
         DriveAction::SetWindowFrame => "window_frame",
         DriveAction::Zoom => "zoom",
         DriveAction::VerifyState => "verify_state",
+        DriveAction::RunSteps => "run_steps",
+        DriveAction::DisplayCreate => "display_create",
+        DriveAction::DisplayList => "display_list",
+        DriveAction::DisplayRemove => "display_remove",
     }
 }
 
 pub fn drive(manager: &DesktopUseManager, req: DriveRequest) -> DriveResult {
     let action_name = action_name(&req.action);
 
-    match req.action {
-        DriveAction::Screenshot => {
-            if manager.require_engine().is_ok() {
-                if let Some(denied) = permissions_block_for_capture(manager, action_name) {
-                    return denied;
-                }
-                return screenshot_via_engine(manager, &req, action_name);
+    #[cfg(not(target_os = "macos"))]
+    if matches!(
+        req.action,
+        DriveAction::DisplayCreate | DriveAction::DisplayList | DriveAction::DisplayRemove
+    ) {
+        return DriveResult::err_code(
+            action_name,
+            "unsupported_platform",
+            "Virtual displays require macOS.",
+        );
+    }
+
+    if req.action == DriveAction::Highlight {
+        return run_highlight(&req, action_name);
+    }
+    let engine = match manager.require_engine() {
+        Ok(engine) => engine,
+        Err(message) if message == ERR_ENGINE_NOT_INSTALLED => {
+            if req.action == DriveAction::Screenshot {
+                return screenshot_without_engine(&req, action_name);
             }
-            let cap = capture(CaptureRequest {
-                out_path: req.out_path.clone(),
-                include_base64: req.out_path.is_none(),
-            });
-            DriveResult {
-                ok: cap.ok,
-                action: action_name.into(),
-                detail: None,
-                result: None,
-                error: cap.error.clone().map(|e| {
-                    if e.contains("screencapture") || e.contains("could not create image") {
-                        format!(
-                            "{e}. Grant Screen Recording to Atmos Desktop Use (Settings → Desktop Use → Grant permissions), then retry."
-                        )
-                    } else {
-                        e
-                    }
-                }),
-                error_code: if cap.ok {
-                    None
-                } else {
-                    Some("capture_failed".into())
-                },
-                capture: Some(cap),
-            }
+            return DriveResult::err(action_name, DriveError::EngineNotInstalled);
         }
-        DriveAction::Highlight => run_highlight(&req, action_name),
-        DriveAction::SessionEnd => run_session_end(manager, &req, action_name),
-        _ => match manager.require_engine() {
-            Err(_msg) => DriveResult::err(action_name, DriveError::EngineNotInstalled),
-            Ok(engine) => {
-                if action_needs_screen_recording(&req.action) && req.element_token.is_none() {
-                    if let Some(denied) = permissions_block_for_capture(manager, action_name) {
-                        return denied;
-                    }
-                }
-                run_engine(manager, &engine, &req, action_name)
+        Err(message) => return DriveResult::err(action_name, DriveError::EngineFailed(message)),
+    };
+    if action_needs_screen_recording(&req) {
+        if let Some(denied) = permissions_block_for_capture(manager, action_name) {
+            return denied;
+        }
+    }
+    match req.action {
+        DriveAction::Screenshot => screenshot_via_engine(manager, &engine, &req, action_name),
+        DriveAction::SessionEnd => run_session_end(manager, &engine, &req, action_name),
+        _ => run_engine(manager, &engine, &req, action_name),
+    }
+}
+
+fn screenshot_without_engine(req: &DriveRequest, action_name: &str) -> DriveResult {
+    let cap = capture(CaptureRequest {
+        out_path: req.out_path.clone(),
+        include_base64: req.out_path.is_none(),
+    });
+    DriveResult {
+        ok: cap.ok,
+        action: action_name.into(),
+        detail: None,
+        result: None,
+        error: cap.error.clone().map(|e| {
+            if e.contains("screencapture") || e.contains("could not create image") {
+                format!(
+                    "{e}. Grant Screen Recording to Atmos Desktop Use (Settings → Desktop Use → Grant permissions), then retry."
+                )
+            } else {
+                e
             }
-        },
+        }),
+        error_code: (!cap.ok).then(|| "capture_failed".into()),
+        capture: Some(cap),
     }
 }
 
 /// Pixel / desktop-state actions that require Screen Recording on the host identity.
-fn action_needs_screen_recording(action: &DriveAction) -> bool {
-    matches!(
-        action,
-        DriveAction::Click
-            | DriveAction::DoubleClick
-            | DriveAction::RightClick
-            | DriveAction::Drag
-            | DriveAction::Screenshot
-            | DriveAction::MoveCursor
-    )
+fn action_needs_screen_recording(req: &DriveRequest) -> bool {
+    req.element_token.is_none()
+        && req.element_index.is_none()
+        && matches!(
+            req.action,
+            DriveAction::Click
+                | DriveAction::DoubleClick
+                | DriveAction::RightClick
+                | DriveAction::Drag
+                | DriveAction::Screenshot
+                | DriveAction::MoveCursor
+        )
 }
 
 /// Fail fast with a structured grant hint when the host lacks Screen Recording.
@@ -393,34 +411,37 @@ atmos desktop-use driver grant-permissions --target all",
 
 fn run_session_end(
     manager: &DesktopUseManager,
+    engine: &Path,
     req: &DriveRequest,
     action_name: &str,
 ) -> DriveResult {
-    use crate::highlight::clear_highlight;
-
-    let hl = clear_highlight();
-    let mut engine_ended = false;
-    let mut engine_error: Option<String> = None;
-
-    // Use the caller's manager (paths/data dir) — do not construct a fresh global one.
-    if let Ok(engine) = manager.require_engine() {
-        let socket = manager.socket_path();
-        let host_app = manager.host_app_path();
-        if host::ensure_daemon(&engine, &socket, host_app.as_deref()).is_ok() {
-            let sid = session_id(req).unwrap_or_else(|| DEFAULT_DRIVE_SESSION.to_string());
-            match host::call_tool(&engine, &socket, "end_session", &json!({ "session": sid })) {
-                Ok(_) => engine_ended = true,
-                Err(e) => engine_error = Some(scrub_vendor(&e)),
+    let Some(sid) = session_id(req) else {
+        return DriveResult::err(
+            action_name,
+            DriveError::InvalidArgs("session-end requires a session name".into()),
+        );
+    };
+    let socket = manager.socket_path();
+    let args = json!({ "session": sid });
+    let end = host::ensure_daemon(engine, &socket, manager.host_app_path().as_deref())
+        .and_then(|()| call_session_tool(manager, engine, &socket, "end_session", &args));
+    match end {
+        Ok(payload) => {
+            if let Some(failed) = drive_failure(action_name, &payload) {
+                return failed;
             }
+            // Named sessions own separate driver cursors. The Atmos border is
+            // shared across clients and expires with the operation's idle timer.
+            let cleared = sid == DEFAULT_DRIVE_SESSION && crate::highlight::clear_highlight().ok;
+            DriveResult::ok_result(
+                action_name,
+                json!({
+                    "session_ended": true, "highlight_cleared": cleared, "session": sid,
+                }),
+            )
         }
+        Err(error) => DriveResult::err(action_name, DriveError::EngineFailed(error)),
     }
-
-    let result = json!({
-        "highlight_cleared": hl.ok,
-        "session_ended": engine_ended,
-        "session_error": engine_error,
-    });
-    DriveResult::ok_detail(action_name, None, Some(result))
 }
 
 fn status_for_request(req: &DriveRequest, target_app: Option<&str>, action_name: &str) -> String {
@@ -616,172 +637,114 @@ fn apply_action_highlight(
         return None;
     }
 
-    // True desktop-scope actions (no window_id): border on the active display.
-    // Still only attach a caption when we know a cursor point.
-    if matches!(
-        req.action,
-        DriveAction::Click
-            | DriveAction::DoubleClick
-            | DriveAction::RightClick
-            | DriveAction::MoveCursor
-            | DriveAction::Drag
-            | DriveAction::Scroll
-            | DriveAction::Type
-    ) {
-        let hl = show_desktop_highlight_styled(style);
-        return serde_json::to_value(hl).ok();
-    }
-
-    None
+    // Auto reaches here only for the action's explicit desktop target.
+    serde_json::to_value(show_desktop_highlight_styled(style)).ok()
 }
 
 fn screenshot_via_engine(
     manager: &DesktopUseManager,
+    engine: &Path,
     req: &DriveRequest,
     action_name: &str,
 ) -> DriveResult {
-    let Ok(engine) = manager.require_engine() else {
-        return DriveResult::err(action_name, DriveError::EngineNotInstalled);
-    };
     let socket = manager.socket_path();
-    let host_app = manager.host_app_path();
-    if let Err(e) = host::ensure_daemon(&engine, &socket, host_app.as_deref()) {
+    if let Err(e) = host::ensure_daemon(engine, &socket, manager.host_app_path().as_deref()) {
         return DriveResult::err(action_name, DriveError::EngineFailed(e));
     }
+    let mut args = json!({});
+    inject_session(&mut args, session_id(req).as_deref());
+    capture_engine_screenshot(action_name, req.out_path.as_deref(), |path| {
+        host::call_tool_with_screenshot_out(engine, &socket, "get_desktop_state", &args, path)
+    })
+}
 
-    // Materialize PNG via engine contract: --screenshot-out-file + tool arg.
-    let tmp_guard = if req.out_path.is_none() {
-        match tempfile::Builder::new()
-            .prefix("atmos-du-shot-")
-            .suffix(".png")
-            .tempfile()
-        {
-            Ok(f) => Some(f),
-            Err(e) => {
-                return DriveResult::err(
-                    action_name,
-                    DriveError::EngineFailed(format!("temp screenshot path failed: {e}")),
-                );
-            }
-        }
-    } else {
-        None
+fn capture_engine_screenshot(
+    action_name: &str,
+    user_path: Option<&Path>,
+    request: impl FnOnce(&Path) -> Result<serde_json::Value, String>,
+) -> DriveResult {
+    // The engine writes only to a fresh file. A refusal or a missing image must
+    // leave an earlier screenshot at the user's destination untouched.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("atmos-du-shot-").suffix(".png");
+    let tmp = match user_path.and_then(Path::parent) {
+        Some(dir) => builder.tempfile_in(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        }),
+        None => builder.tempfile(),
     };
-    let out_path: std::path::PathBuf = req
-        .out_path
-        .clone()
-        .or_else(|| tmp_guard.as_ref().map(|t| t.path().to_path_buf()))
-        .expect("out path set");
-
-    let args = json!({});
-    match host::call_tool_with_screenshot_out(
-        &engine,
-        &socket,
-        "get_desktop_state",
-        &args,
-        &out_path,
-    ) {
-        Ok(v) => match crate::engine_protocol::extract_screenshot_png(&v, Some(&out_path)) {
-            Ok(bytes) => {
-                // Ensure user-requested path has the bytes; surface write failures.
-                if let Some(user_out) = req.out_path.as_ref() {
-                    if user_out != &out_path {
-                        if let Err(e) = std::fs::write(user_out, &bytes) {
-                            drop(tmp_guard);
-                            let mut r = DriveResult::err_code(
-                                action_name,
-                                "screenshot_write_failed",
-                                scrub_vendor(&format!(
-                                    "failed to write screenshot to {}: {e}",
-                                    user_out.display()
-                                )),
-                            );
-                            r.result = Some(v);
-                            return r;
-                        }
-                    }
-                } else if !out_path.exists() {
-                    if let Err(e) = std::fs::write(&out_path, &bytes) {
-                        drop(tmp_guard);
-                        let mut r = DriveResult::err_code(
-                            action_name,
-                            "screenshot_write_failed",
-                            scrub_vendor(&format!(
-                                "failed to write screenshot to {}: {e}",
-                                out_path.display()
-                            )),
-                        );
-                        r.result = Some(v);
-                        return r;
-                    }
-                }
-                let b64 = crate::engine_protocol::encode_png_base64(&bytes);
-                let normalized = match v {
-                    serde_json::Value::Object(mut obj) => {
-                        obj.insert("png_base64".into(), json!(b64.clone()));
-                        obj.insert("png_path".into(), json!(out_path.display().to_string()));
-                        // Tell agents which coordinate space drive click expects.
-                        obj.insert("click_coord_space".into(), json!("png"));
-                        obj.insert(
-                            "click_coord_hint".into(),
-                            json!(
-                                "drive click --x/--y default is PNG pixels from this image (often 2× logical points on Retina). Use --coord-space points only for list_windows/AX logical coordinates."
-                            ),
-                        );
-                        serde_json::Value::Object(obj)
-                    }
-                    other => json!({
-                        "engine": other,
-                        "png_base64": b64.clone(),
-                        "png_path": out_path.display().to_string(),
-                        "click_coord_space": "png",
-                    }),
-                };
-                let capture = CaptureResult {
-                    ok: true,
-                    app_name: None,
-                    window_title: None,
-                    bundle_id: None,
-                    process_id: None,
-                    bounds: None,
-                    png_base64: Some(b64),
-                    png_path: Some(out_path.display().to_string()),
-                    context_markdown: "capture_via: Atmos Desktop Use host engine".into(),
-                    quality: "screenshot_only".into(),
-                    warnings: vec!["capture_via: Atmos Desktop Use host engine".into()],
-                    error: None,
-                };
-                // Keep temp file alive until after read; drop now that bytes are in memory.
-                drop(tmp_guard);
-                DriveResult {
-                    ok: true,
-                    action: action_name.into(),
-                    detail: Some("via host engine".into()),
-                    result: Some(normalized),
-                    capture: Some(capture),
-                    error: None,
-                    error_code: None,
-                }
-            }
-            Err(e) => {
-                drop(tmp_guard);
-                let mut r = DriveResult::err_code(
-                    action_name,
-                    "screenshot_missing",
-                    scrub_vendor(&format!("{}: {e}", strings::ERR_ENGINE_FAILED)),
-                );
-                r.result = Some(v);
-                r
-            }
-        },
-        Err(e) => {
-            drop(tmp_guard);
-            DriveResult::err(
-                action_name,
-                DriveError::EngineFailed(format!("{}: {e}", strings::ERR_ENGINE_FAILED)),
-            )
+    let write_error = |e: std::io::Error| {
+        DriveResult::err_code(
+            action_name,
+            "screenshot_write_failed",
+            scrub_vendor(&e.to_string()),
+        )
+    };
+    let tmp = match tmp {
+        Ok(file) => file,
+        Err(e) => return write_error(e),
+    };
+    let mut result = match request(tmp.path()) {
+        Ok(result) => result,
+        Err(e) => return DriveResult::err(action_name, DriveError::EngineFailed(e)),
+    };
+    if let Some(failure) = drive_failure(action_name, &result) {
+        return failure;
+    }
+    let bytes = match crate::engine_protocol::extract_screenshot_png(&result, Some(tmp.path())) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            let mut failure = DriveResult::err_code(action_name, "screenshot_missing", message);
+            failure.result = Some(result);
+            return failure;
+        }
+    };
+    if let Some(path) = user_path {
+        // The engine may have supplied inline image data instead of the file.
+        if let Err(e) = std::fs::write(tmp.path(), &bytes) {
+            return write_error(e);
+        }
+        if let Err(e) = tmp.persist(path) {
+            return write_error(e.error);
         }
     }
+    let png_path = user_path.map(|path| path.display().to_string());
+    let b64 = crate::engine_protocol::encode_png_base64(&bytes);
+    if !result.is_object() {
+        result = json!({"engine": result});
+    }
+    if let Some(obj) = result.as_object_mut() {
+        // The native file and any inline data are normalized below.
+        obj.remove("screenshot_file_path");
+        obj.remove("screenshot_path");
+        obj.remove("screenshot_png_b64");
+    }
+    result["png_base64"] = json!(b64);
+    if let Some(path) = &png_path {
+        result["png_path"] = json!(path);
+    }
+    result["click_coord_space"] = json!("png");
+    result["click_coord_hint"] = json!("Use PNG pixels from this image for desktop input. --coord-space points accepts logical screen coordinates.");
+    let capture = CaptureResult {
+        ok: true,
+        app_name: None,
+        window_title: None,
+        bundle_id: None,
+        process_id: None,
+        bounds: None,
+        png_base64: Some(b64),
+        png_path,
+        context_markdown: "capture_via: Atmos Desktop Use host engine".into(),
+        quality: "screenshot_only".into(),
+        warnings: vec!["capture_via: Atmos Desktop Use host engine".into()],
+        error: None,
+    };
+    let mut drive = DriveResult::ok_result(action_name, result);
+    drive.capture = Some(capture);
+    drive.detail = Some("via host engine".into());
+    drive
 }
 
 /// Default session id so agent cursor chrome stays visible across drive actions.
@@ -795,241 +758,146 @@ fn session_id(req: &DriveRequest) -> Option<String> {
     }
 }
 
-fn ensure_drive_session(engine: &Path, socket: &Path, session: &str) {
-    // `auto` keeps window-scoped tools (double_click/right_click with pid) available.
-    // Desktop-scope pixel clicks escalate when needed (see run_engine).
-    let _ = host::call_tool(
+/// Declare the named lifetime (including reviving a previously ended label).
+/// Window vs desktop modality belongs to each action, independently of this cursor.
+fn ensure_drive_session(engine: &Path, socket: &Path, session: &str) -> Result<(), String> {
+    let state = host::call_tool(
         engine,
         socket,
         "start_session",
         &json!({
-            "session": session,
-            "capture_scope": "auto",
+            "session": session, "cursor_motion": { "idle_hide_ms": 0 },
         }),
-    );
-    // Keep the agent cursor visible for long runs (default engine idle hide ~20s).
-    // Note: the engine cursor is a session HUD; our border/caption stay window-scoped
-    // and hide when the target is covered so they do not paint over the user's work.
-    let _ = host::call_tool(
-        engine,
-        socket,
-        "set_agent_cursor_enabled",
-        &json!({ "session": session, "enabled": true }),
-    );
-    let _ = host::call_tool(
-        engine,
-        socket,
-        "set_agent_cursor_motion",
-        &json!({
-            "session": session,
-            "idle_hide_ms": 3_600_000.0,
-        }),
-    );
-}
-
-/// Engine 0.17: `escalate_session` is one-way. After a desktop-scope click the
-/// live session is locked to desktop and window-scoped tools return
-/// `window_scope_disabled`. End + restart so the next window action works.
-fn reset_drive_session(engine: &Path, socket: &Path, session: &str) {
-    let _ = host::call_tool(
-        engine,
-        socket,
-        "end_session",
-        &json!({ "session": session }),
-    );
-    ensure_drive_session(engine, socket, session);
-}
-
-fn session_effective_scope(engine: &Path, socket: &Path, session: &str) -> Option<String> {
-    let v = host::call_tool(
-        engine,
-        socket,
-        "get_session_state",
-        &json!({ "session": session }),
-    )
-    .ok()?;
-    v.get("effective_scope")
-        .or_else(|| v.get("capture_scope"))
-        .or_else(|| v.pointer("/session/effective_scope"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_ascii_lowercase())
-}
-
-fn needs_window_scope(req: &DriveRequest, args: &serde_json::Value) -> bool {
-    if req.element_token.is_some() || req.element_index.is_some() {
-        return true;
+    )?;
+    if let Some(failure) = crate::engine_protocol::engine_payload_is_failure(&state) {
+        return Err(failure);
     }
-    if req.window_id.is_some() {
-        return true;
-    }
-    // Engine args may carry window_id even when request was filled via auto-pid.
-    if args.get("window_id").is_some()
-        && args.get("scope").and_then(|s| s.as_str()) != Some("desktop")
-    {
-        return true;
-    }
-    matches!(
-        req.action,
-        DriveAction::WindowState
-            | DriveAction::BringToFront
-            | DriveAction::SetWindowFrame
-            | DriveAction::InvokeMenu
-            | DriveAction::VerifyState
-    )
+    Ok(())
 }
 
-fn is_window_scope_disabled(fail: &str) -> bool {
-    let f = fail.to_ascii_lowercase();
-    f.contains("window_scope_disabled") || f.contains("window scope disabled")
-}
-
-/// Desktop-scope scale: PNG pixels / logical screen points (often 2.0 on Retina).
-/// Source of truth is get_desktop_state metadata, not get_screen_size.scale_factor
-/// (which can report 1.0 while the PNG is still 2×).
-fn desktop_png_scale(
+fn call_session_tool(
+    manager: &DesktopUseManager,
     engine: &Path,
     socket: &Path,
-) -> Result<(f64, f64, serde_json::Value), String> {
-    let tmp = tempfile::Builder::new()
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    if tool == "agent_display"
+        || (tool == "end_session" && args["session"] != DEFAULT_DRIVE_SESSION)
+    {
+        return crate::displays::call(manager.data_dir(), socket, tool, args, |tool, args| {
+            host::call_tool(engine, socket, tool, args)
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = manager;
+    host::call_tool(engine, socket, tool, args)
+}
+
+/// Convert the logical screen point using the *target capture*. A virtual
+/// display may be 1:1 while the main display is Retina. A window capture may
+/// also be resized independently of either display.
+fn point_in_capture(
+    capture: &serde_json::Value,
+    window: bool,
+    x: i32,
+    y: i32,
+) -> Result<(i32, i32, serde_json::Value), String> {
+    if let Some(error) = crate::engine_protocol::engine_payload_is_failure(capture) {
+        return Err(error);
+    }
+    if capture["screenshot_frame_valid"] == false {
+        return Err("The window capture has no valid coordinate frame.".into());
+    }
+    let number = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .ok_or("Missing screenshot geometry; use coordinates from a fresh PNG.")
+    };
+    let (left, top, width, height) = if window {
+        let bounds = &capture["window_bounds"];
+        (
+            number(&bounds["x"])?,
+            number(&bounds["y"])?,
+            number(&bounds["width"])?,
+            number(&bounds["height"])?,
+        )
+    } else {
+        (
+            0.,
+            0.,
+            number(&capture["screen_width"])?,
+            number(&capture["screen_height"])?,
+        )
+    };
+    let pixels_w = number(&capture["screenshot_width"])?;
+    let pixels_h = number(&capture["screenshot_height"])?;
+    if width <= 0. || height <= 0. || pixels_w <= 0. || pixels_h <= 0. {
+        return Err("The capture has invalid dimensions.".into());
+    }
+    let local_x = f64::from(x) - left;
+    let local_y = f64::from(y) - top;
+    if !(0.0..width).contains(&local_x) || !(0.0..height).contains(&local_y) {
+        return Err("The logical screen point lies outside the requested capture.".into());
+    }
+    let sx = pixels_w / width;
+    let sy = pixels_h / height;
+    Ok((
+        (local_x * sx).floor() as i32,
+        (local_y * sy).floor() as i32,
+        json!({
+            "scale_x": sx, "scale_y": sy, "input_kind": "screen_points",
+            "output_space": if window { "window_png" } else { "desktop_png" },
+        }),
+    ))
+}
+
+fn convert_points(
+    engine: &Path,
+    socket: &Path,
+    req: &DriveRequest,
+    args: &mut serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    if req.coord_space != CoordSpace::Points
+        || args.get("element_token").is_some()
+        || !matches!(
+            req.action,
+            DriveAction::Click
+                | DriveAction::DoubleClick
+                | DriveAction::RightClick
+                | DriveAction::MoveCursor
+                | DriveAction::Type
+                | DriveAction::Scroll
+        )
+    {
+        return Ok(None);
+    }
+    let (Some(x), Some(y)) = (req.x, req.y) else {
+        return Ok(None);
+    };
+    let (tool, mut capture_args) = match (req.pid, req.window_id) {
+        (Some(pid), Some(wid)) => (
+            "get_window_state",
+            json!({
+                "pid": pid, "window_id": wid, "include_screenshot": true, "include_accessibility_tree": false,
+            }),
+        ),
+        (None, None) => ("get_desktop_state", json!({})),
+        _ => return Err("Logical window coordinates need an exact window.".into()),
+    };
+    inject_session(&mut capture_args, session_id(req).as_deref());
+    let out = tempfile::Builder::new()
         .prefix("atmos-du-scale-")
         .suffix(".png")
         .tempfile()
-        .map_err(|e| format!("scale probe tempfile failed: {e}"))?;
-    let path = tmp.path().to_path_buf();
-    let v = host::call_tool_with_screenshot_out(
-        engine,
-        socket,
-        "get_desktop_state",
-        &json!({}),
-        &path,
-    )?;
-    let screen_w = v
-        .get("screen_width")
-        .and_then(|x| x.as_f64())
-        .or_else(|| {
-            v.get("screen_width")
-                .and_then(|x| x.as_i64())
-                .map(|n| n as f64)
-        })
-        .unwrap_or(0.0);
-    let screen_h = v
-        .get("screen_height")
-        .and_then(|x| x.as_f64())
-        .or_else(|| {
-            v.get("screen_height")
-                .and_then(|x| x.as_i64())
-                .map(|n| n as f64)
-        })
-        .unwrap_or(0.0);
-    let shot_w = v
-        .get("screenshot_width")
-        .and_then(|x| x.as_f64())
-        .or_else(|| {
-            v.get("screenshot_width")
-                .and_then(|x| x.as_i64())
-                .map(|n| n as f64)
-        })
-        .unwrap_or(0.0);
-    let shot_h = v
-        .get("screenshot_height")
-        .and_then(|x| x.as_f64())
-        .or_else(|| {
-            v.get("screenshot_height")
-                .and_then(|x| x.as_i64())
-                .map(|n| n as f64)
-        })
-        .unwrap_or(0.0);
-    let sx = if screen_w > 0.0 && shot_w > 0.0 {
-        shot_w / screen_w
-    } else {
-        1.0
-    };
-    let sy = if screen_h > 0.0 && shot_h > 0.0 {
-        shot_h / screen_h
-    } else {
-        1.0
-    };
-    let meta = json!({
-        "screen_width": screen_w,
-        "screen_height": screen_h,
-        "screenshot_width": shot_w,
-        "screenshot_height": shot_h,
-        "scale_x": sx,
-        "scale_y": sy,
-        "coord_space_engine": "png",
-    });
-    // Keep tempfile until drop after read; engine already wrote PNG.
-    drop(tmp);
-    Ok((sx, sy, meta))
-}
-
-fn to_engine_desktop_xy(
-    engine: &Path,
-    socket: &Path,
-    x: i32,
-    y: i32,
-    space: CoordSpace,
-) -> Result<(i32, i32, Option<serde_json::Value>), String> {
-    match space {
-        CoordSpace::Png => Ok((x, y, None)),
-        CoordSpace::Points => {
-            let (sx, sy, meta) = desktop_png_scale(engine, socket)?;
-            let px = (x as f64 * sx).round() as i32;
-            let py = (y as f64 * sy).round() as i32;
-            Ok((px, py, Some(meta)))
-        }
-    }
-}
-
-/// Convert logical points → window-local PNG pixels for engine 0.17.
-///
-/// Screen-absolute points that fall inside the window bounds are converted to
-/// window-local; otherwise the values are treated as already window-local points.
-fn to_engine_window_xy(
-    engine: &Path,
-    socket: &Path,
-    window_id: i64,
-    x: i32,
-    y: i32,
-) -> Result<(i32, i32, Option<serde_json::Value>), String> {
-    let list = host::call_tool(engine, socket, "list_windows", &json!({}))
-        .map_err(|e| format!("list_windows for window coord conversion failed: {e}"))?;
-    let (bx, by, bw, bh) = crate::highlight::bounds_for_window_id(&list, window_id)
-        .ok_or_else(|| format!("window_id {window_id} not found in list_windows"))?;
-
-    let xf = x as f64;
-    let yf = y as f64;
-    let (local_x, local_y, input_kind) = if xf >= bx && xf <= bx + bw && yf >= by && yf <= by + bh {
-        (xf - bx, yf - by, "screen_points")
-    } else {
-        (xf, yf, "window_local_points")
-    };
-
-    let (sx, sy, mut meta) = desktop_png_scale(engine, socket)?;
-    let px = (local_x * sx).round() as i32;
-    let py = (local_y * sy).round() as i32;
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert("window_id".into(), json!(window_id));
-        obj.insert(
-            "window_local_points".into(),
-            json!({ "x": local_x, "y": local_y }),
-        );
-        obj.insert(
-            "window_bounds_points".into(),
-            json!({ "x": bx, "y": by, "width": bw, "height": bh }),
-        );
-        obj.insert("input_kind".into(), json!(input_kind));
-        obj.insert("output_space".into(), json!("window_png"));
-    } else {
-        meta = json!({
-            "window_id": window_id,
-            "window_local_points": { "x": local_x, "y": local_y },
-            "input_kind": input_kind,
-            "scale_x": sx,
-            "scale_y": sy,
-        });
-    }
-    Ok((px, py, Some(meta)))
+        .map_err(|e| e.to_string())?;
+    let capture =
+        host::call_tool_with_screenshot_out(engine, socket, tool, &capture_args, out.path())?;
+    let (px, py, meta) = point_in_capture(&capture, req.window_id.is_some(), x, y)?;
+    args["x"] = json!(px);
+    args["y"] = json!(py);
+    Ok(Some(meta))
 }
 
 fn inject_session(args: &mut serde_json::Value, session: Option<&str>) {
@@ -1074,19 +942,27 @@ fn enrich_drive_success(
             result = json!({ "engine": result, "highlight": hl });
         }
     }
-    // Annotate delivery so agents can see background was used.
-    if let Some(obj) = result.as_object_mut() {
-        obj.entry("delivery_mode_requested")
-            .or_insert_with(|| json!(delivery));
-        obj.entry("background_note").or_insert_with(|| {
-            json!(
-                "Default is background (no persistent fronting). AX element_token works off-focus; pixel path needs on-screen window. Use --delivery-mode foreground only if background fails (brief front→act→restore)."
-            )
-        });
+    if req.action == DriveAction::RunSteps {
+        return result;
+    }
+    // Read-only observations already identify the window and revision.
+    if !matches!(
+        req.action,
+        DriveAction::WindowState
+            | DriveAction::DisplayCreate
+            | DriveAction::DisplayList
+            | DriveAction::DisplayRemove
+    ) {
+        if let Some(obj) = result.as_object_mut() {
+            obj.entry("delivery_mode_requested")
+                .or_insert_with(|| json!(delivery));
+        }
     }
 
     // Window AX surface classification (Electron empty trees, heavy trees, …).
-    if matches!(req.action, DriveAction::WindowState) {
+    if matches!(req.action, DriveAction::WindowState)
+        && !crate::window_surface::is_incremental(&result)
+    {
         let app_name = resolve_app_name_for_window(engine, socket, req);
         crate::window_surface::enrich_window_state(&mut result, app_name.as_deref());
     }
@@ -1115,18 +991,25 @@ fn enrich_drive_success(
         if let Some(obj) = result.as_object_mut() {
             obj.entry("atmos_type_hint").or_insert_with(|| {
                 json!({
-                    "note": "type without --element-token or --x/--y uses AX focus in the target pid (or frontmost). Empty-AX / custom UI apps often drop text.",
+                    "note": "Observe the target window to confirm that the focused field received the text.",
                     "next_steps": [
-                        "Prefer: window-state → type --element-token … (true background when AX exists)",
-                        "Empty AX: click the field (PNG or points), then type --text … --x --y (same coords) --pid --window-id",
-                        "If still no input: --delivery-mode foreground once (brief front→type→restore)",
-                        "Do not drive front every turn"
+                        "Address a field using its window-state element token.",
+                        "For custom controls, use the exact PID, window ID, and a position from that window image.",
+                        "Use foreground delivery only when explicitly requested."
                     ]
                 })
             });
         }
     }
     result
+}
+
+fn drive_failure(action: &str, value: &serde_json::Value) -> Option<DriveResult> {
+    let failure = crate::engine_protocol::engine_payload_is_failure(value)?;
+    let code = crate::engine_protocol::engine_failure_code(value)?;
+    let mut result = DriveResult::err_code(action, &code, scrub_vendor(&failure));
+    result.result = Some(value.clone());
+    Some(result)
 }
 
 fn run_engine(
@@ -1143,86 +1026,13 @@ fn run_engine(
 
     let delivery = req.delivery_mode.as_deref().unwrap_or("background");
     let session = session_id(req);
-    if let Some(ref s) = session {
-        ensure_drive_session(engine, &socket, s);
-    }
-
-    // Scale desktop pixel coords for points→png before building the engine call.
-    // Also fill missing pid from window_id (engine 0.17 requires pid for window-scoped click).
+    // Resolve missing ownership from the requested window handle, never from focus.
     let mut req_for_call = req.clone();
     if req_for_call.pid.is_none() {
         if let Some(wid) = req_for_call.window_id {
             if let Ok(list) = host::call_tool(engine, &socket, "list_windows", &json!({})) {
                 if let Some(pid) = crate::highlight::pid_for_window_id(&list, wid) {
                     req_for_call.pid = Some(pid);
-                }
-            }
-        }
-    }
-
-    let mut scale_meta: Option<serde_json::Value> = None;
-    let highlight_meta = if crate::drive_tools::wants_action_highlight(&req_for_call) {
-        apply_action_highlight(engine, &socket, &req_for_call, action_name)
-    } else {
-        None
-    };
-
-    // Convert coordinates for the engine when agents pass logical points:
-    // - desktop-scope + points → desktop PNG pixels
-    // - window-scope + points → window-local PNG pixels
-    //   (screen-absolute points inside the window are auto-normalized — common
-    //   agent mistake when combining --window-id with list_windows / AX coords)
-    if req_for_call.element_token.is_none()
-        && req_for_call.element_index.is_none()
-        && req_for_call.x.is_some()
-        && req_for_call.y.is_some()
-        && matches!(req_for_call.coord_space, CoordSpace::Points)
-        && matches!(
-            req_for_call.action,
-            DriveAction::Click
-                | DriveAction::DoubleClick
-                | DriveAction::RightClick
-                | DriveAction::MoveCursor
-                | DriveAction::Type
-                | DriveAction::Scroll
-        )
-    {
-        if let (Some(x), Some(y)) = (req_for_call.x, req_for_call.y) {
-            if let Some(wid) = req_for_call.window_id {
-                match to_engine_window_xy(engine, &socket, wid, x, y) {
-                    Ok((ex, ey, meta)) => {
-                        req_for_call.x = Some(ex);
-                        req_for_call.y = Some(ey);
-                        req_for_call.coord_space = CoordSpace::Png;
-                        scale_meta = meta;
-                    }
-                    Err(e) => {
-                        return DriveResult::err(
-                            action_name,
-                            DriveError::EngineFailed(format!(
-                                "{}: {e}",
-                                strings::ERR_ENGINE_FAILED
-                            )),
-                        );
-                    }
-                }
-            } else if req_for_call.pid.is_none() {
-                match to_engine_desktop_xy(engine, &socket, x, y, CoordSpace::Points) {
-                    Ok((ex, ey, meta)) => {
-                        req_for_call.x = Some(ex);
-                        req_for_call.y = Some(ey);
-                        req_for_call.coord_space = CoordSpace::Png;
-                        scale_meta = meta;
-                    }
-                    Err(e) => {
-                        return DriveResult::err(
-                            action_name,
-                            DriveError::EngineFailed(format!(
-                                "{}: {e}",
-                                strings::ERR_ENGINE_FAILED
-                            )),
-                        );
-                    }
                 }
             }
         }
@@ -1235,117 +1045,29 @@ fn run_engine(
         }
     };
 
-    // Window-scoped engine tools expect pid; we auto-fill above — surface a clear
-    // error if list_windows could not resolve it.
-    if args.get("window_id").is_some()
-        && args.get("pid").is_none()
-        && matches!(
-            req_for_call.action,
-            DriveAction::Click
-                | DriveAction::DoubleClick
-                | DriveAction::RightClick
-                | DriveAction::Type
-                | DriveAction::WindowState
-        )
-        && req_for_call.element_token.is_none()
-    {
-        return DriveResult {
-            ok: false,
-            action: action_name.into(),
-            detail: None,
-            capture: None,
-            result: None,
-            error: Some(
-                "window-scoped action needs --pid (could not resolve from --window-id; pass --pid explicitly)"
-                    .into(),
-            ),
-            error_code: Some("invalid_args".into()),
-        };
-    }
-
-    if crate::drive_tools::wants_pre_move_cursor(&req_for_call) {
-        if let (Some(x), Some(y)) = (req_for_call.x, req_for_call.y) {
-            let mut move_args = json!({ "x": x, "y": y, "scope": "desktop" });
-            inject_session(&mut move_args, session.as_deref());
-            let _ = host::call_tool(engine, &socket, "move_cursor", &move_args);
-        }
-    }
-
     inject_session(&mut args, session.as_deref());
-
-    // If a prior desktop escalate locked this session, restore window capability
-    // before the next window-scoped tool (engine escalate is one-way).
-    let window_scoped = needs_window_scope(&req_for_call, &args);
-    if window_scoped {
-        if let Some(ref s) = session {
-            if session_effective_scope(engine, &socket, s)
-                .as_deref()
-                .is_some_and(|sc| sc.contains("desktop"))
-            {
-                reset_drive_session(engine, &socket, s);
-                inject_session(&mut args, Some(s));
-            }
+    if let Some(sid) = &session {
+        if let Err(error) = ensure_drive_session(engine, &socket, sid) {
+            return DriveResult::err(action_name, DriveError::EngineFailed(error));
         }
     }
-
-    // Desktop-scope actions need an escalated auto session (engine 0.17).
-    if args.get("scope").and_then(|s| s.as_str()) == Some("desktop") {
-        if let Some(ref s) = session {
-            let _ = host::call_tool(
-                engine,
-                &socket,
-                "escalate_session",
-                &json!({
-                    "session": s,
-                    "reason": "no_window_target",
-                    "detail": "desktop_scope_drive",
-                }),
-            );
-        }
-    }
-
-    let mut engine_result = host::call_tool(engine, &socket, tool, &args);
-    // One automatic recovery if escalate left us desktop-locked mid-run.
-    if window_scoped {
-        if let (Some(s), Ok(ref v)) = (session.as_ref(), &engine_result) {
-            if let Some(fail) = crate::engine_protocol::engine_payload_is_failure(v) {
-                if is_window_scope_disabled(&fail) {
-                    reset_drive_session(engine, &socket, s);
-                    inject_session(&mut args, Some(s));
-                    engine_result = host::call_tool(engine, &socket, tool, &args);
-                }
-            }
-        }
-    }
-
-    match engine_result {
+    let scale_meta = match convert_points(engine, &socket, &req_for_call, &mut args) {
+        Ok(meta) => meta,
+        Err(error) => return DriveResult::err(action_name, DriveError::EngineFailed(error)),
+    };
+    // A mutation is sent exactly once. Refusals and partial batches are
+    // reported to the caller, who can observe the window before deciding again.
+    match call_session_tool(manager, engine, &socket, tool, &args) {
         Ok(v) => {
-            if let Some(fail) = crate::engine_protocol::engine_payload_is_failure(&v) {
-                let fail_l = fail.to_ascii_lowercase();
-                let capture_related = fail_l.contains("screencapture")
-                    || fail_l.contains("px_capture")
-                    || fail_l.contains("could not create image")
-                    || fail_l.contains("capture_unavailable");
-                let mut r = if capture_related {
-                    DriveResult::err_code(
-                        action_name,
-                        "permissions_required",
-                        scrub_vendor(&format!(
-                            "{fail}. Grant Screen Recording to Atmos Desktop Use \
-(System Settings → Privacy & Security → Screen Recording), then: \
-atmos desktop-use driver grant-permissions --target screen_recording"
-                        )),
-                    )
-                } else {
-                    DriveResult::err(
-                        action_name,
-                        DriveError::EngineFailed(format!("{}: {fail}", strings::ERR_ENGINE_FAILED)),
-                    )
-                };
-                r.detail = Some(v.to_string());
-                r.result = Some(v);
-                return r;
+            if let Some(failed) = drive_failure(action_name, &v) {
+                return failed;
             }
+            let highlight_meta = if crate::drive_tools::wants_action_highlight(&req_for_call, &args)
+            {
+                apply_action_highlight(engine, &socket, &req_for_call, action_name)
+            } else {
+                None
+            };
             let result = enrich_drive_success(
                 engine,
                 &socket,
@@ -1394,6 +1116,93 @@ mod tests {
         assert!(err.contains("desktop-use"));
     }
 
+    #[test]
+    fn drive_reports_an_outdated_engine_for_control_and_screenshot() {
+        let dir = tempdir().unwrap();
+        let engine = dir.path().join("old-engine");
+        std::fs::write(&engine, []).unwrap();
+        let mgr = DesktopUseManager::with_paths(dir.path(), engine);
+        for action in [
+            DriveAction::Verify,
+            DriveAction::Screenshot,
+            DriveAction::SessionEnd,
+        ] {
+            let res = drive(
+                &mgr,
+                DriveRequest {
+                    action,
+                    ..Default::default()
+                },
+            );
+            assert!(!res.ok);
+            assert!(res.error.unwrap().contains("driver ensure"));
+            assert!(res.capture.is_none());
+        }
+    }
+
+    #[test]
+    fn screenshot_replaces_the_old_image_only_after_a_successful_fresh_capture() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out.png");
+        let old = include_bytes!("../tests/fixtures/engine_0_19_2/tiny.png");
+        std::fs::write(&path, old).unwrap();
+        for (payload, code) in [
+            (
+                json!({"status":"refused","refusal":{"code":"capture_denied"}}),
+                "capture_denied",
+            ),
+            (json!({"screen_width":100}), "screenshot_missing"),
+        ] {
+            let res = capture_engine_screenshot("screenshot", Some(&path), |tmp| {
+                assert_ne!(tmp, path);
+                assert_eq!(std::fs::metadata(tmp).unwrap().len(), 0);
+                Ok(payload)
+            });
+            assert_eq!(res.error_code.as_deref(), Some(code));
+            assert_eq!(std::fs::read(&path).unwrap(), old);
+        }
+        let res = capture_engine_screenshot("screenshot", Some(&path), |_| {
+            Ok(json!({"screenshot_png_b64":crate::engine_protocol::encode_png_base64(old)}))
+        });
+        assert!(res.ok);
+        assert_eq!(res.result.unwrap()["png_path"], path.display().to_string());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn a_virtual_window_uses_its_own_capture_geometry() {
+        let frame = json!({"window_bounds":{"x":-1280,"y":80,"width":1280,"height":720},
+            "screenshot_frame_valid":true, "screenshot_width":1280,"screenshot_height":720});
+        let (x, y, _) = point_in_capture(&frame, true, -1180, 100).unwrap();
+        assert_eq!((x, y), (100, 20));
+        assert!(point_in_capture(&frame, true, 100, 100).is_err());
+        let retina = json!({"screen_width":1512,"screen_height":982,"screenshot_width":3024,"screenshot_height":1964});
+        let (x, y, _) = point_in_capture(&retina, false, 200, 150).unwrap();
+        assert_eq!((x, y), (400, 300));
+        assert!(point_in_capture(&json!({}), false, 20, 25).is_err());
+    }
+
+    #[test]
+    fn native_refusals_and_completed_batch_steps_survive_cli_exit_one() {
+        for (expected, native) in [
+            (
+                "stale_revision",
+                json!({"refusal":{"code":"stale_revision","reason":"changed","expected":2,"current":3}}),
+            ),
+            (
+                "expect_failed",
+                json!({"ok":false,"executed":2,"failed_step":1,"steps":[{"ok":true},{"ok":false,"code":"expect_failed","phase":"expect","message":"Save failed"}]}),
+            ),
+        ] {
+            let value =
+                crate::engine_protocol::parse_call_tool_output(false, &native.to_string(), "")
+                    .unwrap();
+            let failed = drive_failure("action", &value).unwrap();
+            assert!(!failed.ok);
+            assert_eq!(failed.error_code.as_deref(), Some(expected));
+            assert_eq!(failed.result, Some(native));
+        }
+    }
     #[test]
     fn coord_space_parse_aliases() {
         assert_eq!(CoordSpace::parse("png"), Some(CoordSpace::Png));

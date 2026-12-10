@@ -159,9 +159,9 @@ tokscale-core
 
 Source:     https://github.com/trycua/cua
 Component:  cua-driver / cua-driver-rs (pinned official release artifacts)
-Pin:        crates/desktop-use/manifest/default.json (e.g. cua-driver-rs-v0.17.0)
+Pin:        crates/desktop-use/manifest/default.json (cua-driver-rs-v0.73.7)
 Usage:      Optional Atmos Desktop Use runtime. Downloaded on demand into
-            user-managed storage (~/.atmos/desktop-use/), installed as the
+            user-managed storage (~/.atmos/data/desktop-use/), installed as the
             managed binary atmos-desktop-control and host app
             "Atmos Desktop Use" (com.atmos.desktop.use). Not vendored as full
             monorepo source in this repository.
@@ -189,6 +189,17 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+The versioned runtime retains the notices distributed in the release archives.
+Each pinned archive includes THIRD_PARTY_NOTICES.md for MIT-licensed code:
+
+  trope-cua — Copyright (c) 2026 Victor Vannara
+  Interface-Agent — Copyright (c) 2024 Francesco Bonacci
+  yabai — Copyright (c) 2019 Åsmund Vikane
+  QuickJS-ng — Copyright (c) 2017–2026 Fabrice Bellard, 2017–2024 Charlie Gordon,
+    2023–2026 Ben Noordhuis, 2023–2026 Saúl Ibarra Corretgé
+  rquickjs — Copyright (c) 2020 Mees Delzenne, 2025 Rquickjs Contributors
+  T3 Code — Copyright (c) 2026 T3 Tools Inc.
 
 Optional bundled file in upstream release packages:
   cua_driver_node_runtime.node

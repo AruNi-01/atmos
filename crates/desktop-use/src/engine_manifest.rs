@@ -59,19 +59,15 @@ impl EngineManifest {
 
     /// Product authority: env path first, else embedded pin.
     pub fn load() -> Result<Self, String> {
-        if let Ok(raw) = std::env::var(MANIFEST_ENV) {
-            let p = raw.trim();
-            if !p.is_empty() {
-                let path = Path::new(p);
-                if path.is_file() {
-                    return Self::from_path(path);
-                }
-                // Explicit env set but missing file: fail closed so we never
-                // silently fall back to a stale embedded pin in Desktop.
-                return Err(format!("{MANIFEST_ENV} points to missing file: {p}"));
-            }
+        let path = std::env::var_os(MANIFEST_ENV);
+        Self::load_path(path.as_deref().map(Path::new))
+    }
+
+    fn load_path(path: Option<&Path>) -> Result<Self, String> {
+        match path.filter(|p| !p.as_os_str().is_empty()) {
+            Some(path) => Self::from_path(path),
+            None => Self::embedded(),
         }
-        Self::embedded()
     }
 
     pub fn find_for_platform(&self, platform: &str) -> Option<&BinaryEntry> {
@@ -106,8 +102,8 @@ mod tests {
     fn embedded_manifest_parses_and_has_pin() {
         let m = EngineManifest::embedded().expect("embedded");
         assert_eq!(m.schema_version, 1);
-        assert_eq!(m.engine_version, "0.19.2");
-        assert!(m.upstream_tag.contains("0.19.2"));
+        assert_eq!(m.engine_version, "0.73.7");
+        assert!(m.upstream_tag.contains("0.73.7"));
         assert_eq!(m.host_app_name, "Atmos Desktop Use");
         assert_eq!(m.host_bundle_id, "com.atmos.desktop.use");
         assert!(!m.binaries.is_empty());
@@ -133,23 +129,13 @@ mod tests {
         m.upstream_tag = "test-v9.9.9".into();
         let json = serde_json::to_string_pretty(&m).unwrap();
         f.write_all(json.as_bytes()).unwrap();
-        // SAFETY: test isolation
-        unsafe {
-            std::env::set_var(MANIFEST_ENV, f.path());
-        }
-        let loaded = EngineManifest::load().expect("load env");
+        let loaded = EngineManifest::load_path(Some(f.path())).expect("load path");
         assert_eq!(loaded.engine_version, "9.9.9-test");
-        unsafe {
-            std::env::remove_var(MANIFEST_ENV);
-        }
     }
 
     #[test]
     fn load_without_env_uses_embedded() {
-        unsafe {
-            std::env::remove_var(MANIFEST_ENV);
-        }
-        let m = EngineManifest::load().unwrap();
-        assert_eq!(m.engine_version, "0.19.2");
+        let m = EngineManifest::load_path(None).unwrap();
+        assert_eq!(m.engine_version, "0.73.7");
     }
 }

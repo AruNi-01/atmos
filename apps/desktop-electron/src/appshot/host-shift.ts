@@ -12,12 +12,13 @@
  *   is stale — restart Desktop Use, do not recapture from Electron.
  */
 
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { app } from "electron";
+import { replaceInjectIfChanged } from "../desktop-use/host-branding.js";
 import { mainLog } from "../main-log.js";
 import {
   parseHostShiftLine,
@@ -158,19 +159,9 @@ export function ensureHostShiftInjectInstalled(): {
   }
   try {
     mkdirSync(dirname(dest), { recursive: true });
-    let needCopy = !existsSync(dest);
-    if (!needCopy) {
-      try {
-        needCopy = statSync(src).size !== statSync(dest).size;
-      } catch {
-        needCopy = true;
-      }
-    }
-    if (needCopy) {
-      copyFileSync(src, dest);
-      mainLog(`[appshot-host-shift] installed inject → ${dest}`);
-    }
-    return { installed: existsSync(dest), replaced: needCopy && existsSync(dest) };
+    const replaced = replaceInjectIfChanged(src, dest);
+    if (replaced) mainLog(`[appshot-host-shift] installed inject → ${dest}`);
+    return { installed: true, replaced };
   } catch (e) {
     mainLog(
       `[appshot-host-shift] install inject failed: ${e instanceof Error ? e.message : String(e)}`,

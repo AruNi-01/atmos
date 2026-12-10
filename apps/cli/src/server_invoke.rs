@@ -20,6 +20,18 @@ pub enum InvokeError {
     Other(String),
 }
 
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(message) | Self::Unauthorized(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
+            Self::Http { status, body } => write!(f, "HTTP {status}: {body}"),
+            Self::Action { code, message } => write!(f, "{code}: {message}"),
+        }
+    }
+}
+
 impl InvokeError {
     pub fn to_envelope(&self, command: &str) -> CliEnvelope {
         match self {
@@ -162,9 +174,8 @@ pub async fn request_json_ensured(
 ) -> Result<Value, InvokeError> {
     let endpoint = build_url(api, path).map_err(InvokeError::Other)?;
     let client = http_client(api).map_err(InvokeError::Other)?;
-    let mut last_unreachable = None;
-    let mut resp_ok = None;
-    for attempt in 0..2 {
+    let mut retried = false;
+    let resp = loop {
         let mut req = client.request(method.clone(), &endpoint);
         if let Some(token) = resolve_token(api) {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
@@ -173,22 +184,24 @@ pub async fn request_json_ensured(
             req = req.json(payload);
         }
         match req.send().await {
-            Ok(resp) => {
-                resp_ok = Some(resp);
-                break;
-            }
-            Err(e) => {
-                last_unreachable = Some(format!("request failed ({endpoint}): {e}"));
-                if attempt == 0 && try_lazy_ensure(api).await {
+            Ok(resp) => break resp,
+            Err(e) if e.is_connect() && !e.is_timeout() => {
+                // Only retry when no HTTP request reached the server. An accepted
+                // POST can keep installing even after its client times out.
+                if !retried && try_lazy_ensure(api).await {
+                    retried = true;
                     continue;
                 }
+                return Err(InvokeError::Unreachable(format!(
+                    "connect to {endpoint}: {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(InvokeError::Other(format!(
+                    "request to {endpoint} failed: {e}"
+                )))
             }
         }
-    }
-    let Some(resp) = resp_ok else {
-        return Err(InvokeError::Unreachable(
-            last_unreachable.unwrap_or_else(|| "request failed".into()),
-        ));
     };
     let status = resp.status();
     let body_text = resp
@@ -210,10 +223,7 @@ pub async fn request_json_ensured(
     }
     let value: Value = serde_json::from_str(&body_text)
         .map_err(|e| InvokeError::Other(format!("parse json: {e}")))?;
-    if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-        return Ok(value.get("data").cloned().unwrap_or(Value::Null));
-    }
-    Ok(value.get("data").cloned().unwrap_or(value))
+    crate::api_client::unwrap_api_envelope(value).map_err(InvokeError::Other)
 }
 
 pub async fn get_json(api: &ApiClientArgs, path: &str) -> Result<Value, InvokeError> {

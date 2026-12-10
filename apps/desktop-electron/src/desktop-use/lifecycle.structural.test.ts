@@ -5,16 +5,10 @@ import { join } from "node:path";
 const root = join(import.meta.dir, "..");
 
 describe("desktop-use quit lifecycle", () => {
-  it("applies host branding on boot before AppShot", () => {
+  it("starts AppShot without editing the signed Desktop Use host on boot", () => {
     const main = readFileSync(join(root, "main.ts"), "utf8");
-    expect(main).toContain("ensureDesktopUseHostBranding");
-    const brandingAt = main.indexOf("ensureDesktopUseHostBranding");
-    const appshotAt = main.indexOf("appshotStatus");
-    expect(brandingAt).toBeGreaterThan(-1);
-    expect(appshotAt).toBeGreaterThan(brandingAt);
-    const branding = readFileSync(join(root, "desktop-use/host-branding.ts"), "utf8");
-    expect(branding).toContain("AppIcon.icns");
-    expect(branding).toContain("applyHostAppIcon");
+    expect(main).toContain("appshotStatus");
+    expect(main).not.toContain("ensureDesktopUseHostBranding");
   });
 
   it("does not kill shared Runtime or host daemon on Desktop quit (APP-076)", () => {

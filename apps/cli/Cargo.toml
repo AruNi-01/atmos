@@ -1,6 +1,6 @@
 [package]
 name = "atmos"
-version = "2026.11.1"
+version = "2026.12.10"
 edition = "2021"
 
 [dependencies]
@@ -17,3 +17,6 @@ tokio = { workspace = true }
 runtime-manager = { path = "../../crates/runtime-manager", features = ["supervisor"] }
 desktop-use = { path = "../../crates/desktop-use" }
 browser-use = { path = "../../crates/browser-use" }
+
+[dev-dependencies]
+tempfile = "3"

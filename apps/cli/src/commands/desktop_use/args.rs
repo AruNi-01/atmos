@@ -15,8 +15,11 @@ pub enum DesktopUseCommand {
     },
     /// Capture the frontmost window (screenshot + identity).
     Capture(CaptureArgs),
-    /// Drive desktop actions (screenshot / click / type / verify).
+    /// Read windows, execute actions or checked batches, and manage session displays.
     Drive {
+        /// Reuse this session for snapshots, actions, and display ownership.
+        #[arg(long, global = true)]
+        session: Option<String>,
         #[command(subcommand)]
         command: Box<DriveCommand>,
     },
@@ -47,7 +50,7 @@ pub struct PrefsSetArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DriverCommand {
-    /// Install or refresh the desktop control engine (pinned package).
+    /// Install or refresh the pinned control engine. Downloads via the API default to a two-hour deadline.
     Ensure(EnsureArgs),
     /// Show control-engine status only.
     Status,
@@ -135,6 +138,13 @@ pub enum DriveCommand {
     Verify,
     /// Snapshot one window's AX elements (background-friendly; prefer for element clicks).
     WindowState(WindowStateArgs),
+    /// Run ordered steps with optional wait_for and expect checks. Stop at the first failure.
+    RunSteps(RunStepsArgs),
+    /// Manage a named session's virtual displays on macOS. Requires --session.
+    Display {
+        #[command(subcommand)]
+        command: DisplayCommand,
+    },
     /// Show/clear target window or desktop border highlight.
     Highlight(HighlightArgs),
     /// End drive session: clear operation border and agent cursor session.
@@ -154,6 +164,52 @@ pub enum DriveCommand {
     VerifyState(VerifyStateArgs),
 }
 
+#[derive(Debug, Args)]
+pub struct RunStepsArgs {
+    /// JSON array of 1 to 64 steps, e.g. '[{"click":{"role":"button","name":"Save"}}]'.
+    #[arg(long, value_name = "JSON")]
+    pub steps: String,
+    /// Window observation after the batch. Pass '{}' for changes in the last window.
+    #[arg(long, value_name = "JSON")]
+    pub observe: Option<String>,
+    /// Default process for steps without their own target.
+    #[arg(long, requires = "window_id")]
+    pub pid: Option<i32>,
+    /// Default window for steps without their own target.
+    #[arg(long, requires = "pid")]
+    pub window_id: Option<i64>,
+    /// Input delivery for batch actions.
+    #[arg(long, default_value = "background", value_parser = ["background", "foreground"])]
+    pub delivery_mode: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DisplayCommand {
+    /// Create a virtual display and return its ID and desktop bounds.
+    Create {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        width: Option<i32>,
+        #[arg(long)]
+        height: Option<i32>,
+    },
+    /// List displays owned by this session.
+    List,
+    /// Remove a display created by this session.
+    Remove {
+        #[arg(long)]
+        display_id: u32,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RevisionGuard {
+    /// Refuse input if a subsequent window read has superseded this UI tree revision.
+    #[arg(long, value_name = "REVISION")]
+    pub ui_tree_revision: Option<u64>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ClipboardCommand {
     Get(ClipboardGetArgs),
@@ -171,6 +227,8 @@ pub struct ClipboardSetArgs {
 
 #[derive(Debug, Args)]
 pub struct DragArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     #[arg(long)]
     pub from_x: i32,
     #[arg(long)]
@@ -189,15 +247,17 @@ pub struct DragArgs {
 
 #[derive(Debug, Args)]
 pub struct ScrollArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     #[arg(long)]
     pub direction: String,
     #[arg(long)]
     pub amount: Option<i32>,
     #[arg(long)]
     pub by: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub x: Option<i32>,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
     #[arg(long)]
     pub pid: Option<i32>,
@@ -207,10 +267,15 @@ pub struct ScrollArgs {
     pub element_token: Option<String>,
     #[arg(long, default_value = "background")]
     pub delivery_mode: String,
+    /// PNG pixels or absolute logical screen points for the scroll position.
+    #[arg(long, default_value = "png")]
+    pub coord_space: String,
 }
 
 #[derive(Debug, Args)]
 pub struct HotkeyArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     /// Comma-separated keys, e.g. cmd,c or ctrl,shift,t
     #[arg(long)]
     pub keys: String,
@@ -224,6 +289,8 @@ pub struct HotkeyArgs {
 
 #[derive(Debug, Args)]
 pub struct KeyArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     #[arg(long)]
     pub key: String,
     #[arg(long)]
@@ -236,14 +303,18 @@ pub struct KeyArgs {
 
 #[derive(Debug, Args)]
 pub struct MoveArgs {
+    #[arg(long, requires = "window_id")]
+    pub pid: Option<i32>,
     #[arg(long)]
+    pub window_id: Option<i64>,
+    #[arg(long, default_value = "background", value_parser = ["background", "foreground"])]
+    pub delivery_mode: String,
+    #[arg(long, allow_negative_numbers = true)]
     pub x: i32,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: i32,
     #[arg(long, default_value = "png")]
     pub coord_space: String,
-    #[arg(long)]
-    pub session: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -281,6 +352,8 @@ pub struct FrontArgs {
 
 #[derive(Debug, Args)]
 pub struct SetValueArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     #[arg(long)]
     pub text: String,
     #[arg(long)]
@@ -301,9 +374,9 @@ pub struct WindowFrameArgs {
     pub pid: i32,
     #[arg(long)]
     pub window_id: i64,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub x: i32,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: i32,
     #[arg(long)]
     pub width: i32,
@@ -346,13 +419,15 @@ pub struct ScreenshotArgs {
 
 #[derive(Debug, Args)]
 pub struct ClickArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     /// X coordinate (top-left origin). Default: PNG pixels from `drive screenshot`. With --window-id: window-local image pixels. Not required with --element-token.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub x: Option<i32>,
     /// Y coordinate (top-left origin). Default: PNG pixels from `drive screenshot`. With --window-id: window-local image pixels. Not required with --element-token.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
-    /// Optional process id. Prefer omitting for screen-absolute pixel clicks. Required for element clicks when token alone is insufficient.
+    /// Process that owns the target window. Omit for desktop coordinates.
     #[arg(long)]
     pub pid: Option<i32>,
     /// Optional window id for window-local coordinates / foreground delivery / window border highlight.
@@ -364,9 +439,6 @@ pub struct ClickArgs {
     /// Desktop-scope coord space: `png` (default, screenshot pixels, often 2× on Retina) or `points` (logical screen / AX / list_windows bounds).
     #[arg(long, default_value = "png")]
     pub coord_space: String,
-    /// Agent cursor session id (default atmos-desktop-use). Pass empty string to disable cursor chrome.
-    #[arg(long)]
-    pub session: Option<String>,
     /// AX element token from `drive window-state` (true background path; preferred).
     #[arg(long)]
     pub element_token: Option<String>,
@@ -389,13 +461,14 @@ pub struct ClickArgs {
 
 #[derive(Debug, Args)]
 pub struct TypeArgs {
+    #[command(flatten)]
+    pub guard: RevisionGuard,
     #[arg(long)]
     pub text: String,
-    /// Optional pixel focus before type (engine 0.17). Use after a click fails to keep focus,
-    /// or for empty-AX apps: same coordinate rules as `drive click`.
-    #[arg(long)]
+    /// Optional pixel focus before typing, using the same coordinates as `drive click`.
+    #[arg(long, allow_negative_numbers = true)]
     pub x: Option<i32>,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
     #[arg(long)]
     pub pid: Option<i32>,
@@ -433,15 +506,18 @@ pub struct WindowStateArgs {
     /// Include window screenshot (heavier; default false). Use when AX is empty (pixel path).
     #[arg(long, default_value_t = false)]
     pub screenshot: bool,
-    /// Cap AX nodes walked (engine default ~2000). Lower for heavy Electron trees.
+    /// Limit the number of accessibility nodes read.
     #[arg(long)]
     pub max_elements: Option<i32>,
-    /// Cap AX walk depth (engine default ~25). Lower for deep Electron menus.
+    /// Limit the depth of the accessibility tree.
     #[arg(long)]
     pub max_depth: Option<i32>,
     /// Case-insensitive substring filter over role / name / text (engine `query`).
     #[arg(long)]
     pub query: Option<String>,
+    /// Return changes since this snapshot ID (or latest) for the same window and query.
+    #[arg(long)]
+    pub since: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -449,9 +525,9 @@ pub struct HighlightArgs {
     /// auto | desktop | clear | window (window needs --x --y --width --height)
     #[arg(long, default_value = "desktop")]
     pub mode: String,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub x: Option<i32>,
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
     #[arg(long)]
     pub width: Option<i32>,

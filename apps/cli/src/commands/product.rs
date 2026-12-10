@@ -1168,7 +1168,7 @@ pub fn discovery_tree(health: Option<Value>) -> CliEnvelope {
         json!({"name": "computer", "description": "Relay computer registration", "usage": "atmos computer start|status"}),
         json!({"name": "review", "description": "Code review sessions", "usage": "atmos review …"}),
         json!({"name": "canvas", "description": "Canvas agent control", "usage": "atmos canvas …"}),
-        json!({"name": "desktop-use", "description": "Local desktop capture/control", "usage": "atmos desktop-use …"}),
+        json!({"name": "desktop-use", "description": "Capture windows, run checked desktop actions, and manage macOS session displays", "usage": "atmos desktop-use drive <window-state|click|run-steps|display|…> --help"}),
         json!({"name": "browser-use", "description": "Browser page control", "usage": "atmos browser-use …"}),
         json!({"name": "simulator", "description": "Device Preview simulator control", "usage": "atmos simulator probe|start|stop|status|list|…"}),
         json!({"name": "update", "description": "CLI self-update", "usage": "atmos update"}),

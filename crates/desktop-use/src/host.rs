@@ -1,6 +1,6 @@
 //! Control-engine host: managed socket daemon + tool calls (Atmos wrap).
 //!
-//! On macOS, the daemon is launched via **Atmos Desktop Use.app** (LaunchServices)
+//! On macOS, the daemon runs as **Atmos Desktop Use.app**
 //! so TCC grants and the live process share `com.atmos.desktop.use`.
 
 use std::fs;
@@ -13,25 +13,74 @@ use serde_json::Value;
 
 use crate::strings::scrub_vendor;
 
-/// `pgrep`/`pkill -f` pattern for host `serve` (product or leftover vendor filename).
-#[cfg(any(test, target_os = "macos"))]
-const HOST_SERVE_PKILL_PATTERN: &str = "Atmos Desktop Use.app/Contents/MacOS/.*serve";
-
-/// Default socket under the Desktop Use data dir.
+/// Scope the endpoint to this Desktop Use installation on every platform.
 pub fn default_socket_path(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use sha2::{Digest, Sha256};
+        let id = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
+        PathBuf::from(format!(
+            r"\\.\pipe\atmos-desktop-use-{}",
+            hex::encode(&id[..16])
+        ))
+    }
+    #[cfg(not(windows))]
     data_dir.join("engine.sock")
 }
 
 pub fn is_daemon_alive(socket: &Path) -> bool {
-    socket.exists()
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        match fs::OpenOptions::new().read(true).write(true).open(socket) {
+            Ok(_) => true,
+            Err(error) => error.raw_os_error() == Some(231), // ERROR_PIPE_BUSY
+        }
+    }
 }
 
-/// Start managed control engine daemon if needed.
-///
-/// macOS: prefer LaunchServices `open -a "Atmos Desktop Use.app" --args serve …`
-/// so the running process is the rebranded host (unified TCC identity).
-/// Other platforms: spawn the managed binary with a permissions gate skip
-/// (Settings owns grant UX).
+pub(crate) fn daemon_responds(engine: &Path, socket: &Path) -> bool {
+    let Ok(pin) = crate::engine_manifest::EngineManifest::load() else {
+        return false;
+    };
+    let probes: &[&str] = if cfg!(target_os = "macos") {
+        &["binary_version", "bundle_identity"]
+    } else {
+        &["binary_version"]
+    };
+    call_tool(
+        engine,
+        socket,
+        "health_report",
+        &serde_json::json!({"include": probes}),
+    )
+    .is_ok_and(|v| health_matches_manifest(&v, &pin))
+}
+
+fn health_matches_manifest(
+    report: &Value,
+    manifest: &crate::engine_manifest::EngineManifest,
+) -> bool {
+    if crate::engine_protocol::engine_payload_is_failure(report).is_some()
+        || report.get("driver_version").and_then(Value::as_str) != Some(&manifest.engine_version)
+    {
+        return false;
+    }
+    // Upstream marks any white-label identity degraded. Its observed identity is authoritative.
+    !cfg!(target_os = "macos")
+        || report["checks"].as_array().is_some_and(|checks| {
+            checks.iter().any(|check| {
+                check["name"] == "bundle_identity"
+                    && check["data"]["identity_source"] == "current_process"
+                    && check["data"]["bundle_identifier"].as_str() == Some(&manifest.host_bundle_id)
+            })
+        })
+}
+
+/// Start the control daemon on the installation's private endpoint.
 pub fn ensure_daemon(
     engine_bin: &Path,
     socket: &Path,
@@ -42,109 +91,73 @@ pub fn ensure_daemon(
             "Control engine is not installed. Run: atmos desktop-use driver ensure",
         ));
     }
-    if let Some(app) = host_app {
-        let _ = crate::install::ensure_host_serve_alias(app);
-    }
     if is_daemon_alive(socket) {
-        if call_tool(engine_bin, socket, "get_config", &serde_json::json!({})).is_ok()
-            && !vendor_named_host_serve_running(host_app)
-        {
+        if daemon_responds(engine_bin, socket) {
             return Ok(());
         }
-        // Socket is healthy but Activity Monitor still shows the vendor
-        // filename — stop and respawn via the product-named alias.
-        let _ = stop_daemon(engine_bin, socket);
+        stop_daemon(engine_bin, socket)?;
     }
-
+    #[cfg(unix)]
     if let Some(parent) = socket.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let _ = fs::remove_file(socket);
 
     spawn_daemon(engine_bin, socket, host_app)?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
-        if is_daemon_alive(socket)
-            && call_tool(engine_bin, socket, "get_config", &serde_json::json!({})).is_ok()
-        {
+        if is_daemon_alive(socket) && daemon_responds(engine_bin, socket) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(150));
     }
     Err(scrub_vendor(
-        "Control engine did not become ready. Open Settings → Desktop Use and grant Accessibility and Screen Recording for Atmos Desktop Use, then retry.",
+        "The installed Desktop Use host did not respond with the required version. Restart or reinstall the control engine under Settings → Desktop Use.",
     ))
 }
 
 fn spawn_daemon(
-    engine_bin: &Path,
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] engine_bin: &Path,
     socket: &Path,
-    // LaunchServices host app is macOS-only; keep param for API symmetry on all targets.
+    // The branded host app is macOS-only.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] host_app: Option<&Path>,
 ) -> Result<(), String> {
-    let socket_str = socket.display().to_string();
-
     #[cfg(target_os = "macos")]
-    {
-        // Prefer direct spawn of the host app's main binary so we can
-        // DYLD_INSERT AppShot dual-shift into the same process as serve
-        // (unified com.atmos.desktop.use Accessibility TCC). `open -a` strips
-        // DYLD_* and cannot load the inject dylib.
-        if let Some(app) = host_app {
-            if app.is_dir() {
-                let driver_in_app = crate::install::resolve_host_serve_bin(app);
-                let bin = driver_in_app.as_deref().unwrap_or(engine_bin);
-                match spawn_host_serve(bin, &socket_str, Some(app)) {
-                    Ok(child) => {
-                        let _ = child.id();
-                        std::mem::forget(child);
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        // Fall through to open -a if direct spawn failed.
-                        let status = Command::new("open")
-                            .args(["-n", "-g", "-a"])
-                            .arg(app)
-                            .args([
-                                "--args",
-                                "serve",
-                                "--socket",
-                                &socket_str,
-                                "--no-permissions-gate",
-                            ])
-                            .status()
-                            .map_err(|e| {
-                                scrub_vendor(&format!("failed to launch host app: {e}"))
-                            })?;
-                        if status.success() {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+    let mut cmd = {
+        // The branded standalone daemon becomes its own TCC-responsible process.
+        // Embedded mode would instead attribute permission checks to Atmos Server.
+        let app = host_app.ok_or("Desktop Use host is missing. Reinstall the control engine.")?;
+        let executable = crate::install::resolve_host_serve_bin(app)
+            .ok_or("Desktop Use host executable is missing. Reinstall the control engine.")?;
+        let mut cmd = Command::new(executable);
+        cmd.env_remove("CUA_DRIVER_EMBEDDED");
+        let pid_file = socket.with_extension("pid");
+        cmd.arg("serve")
+            .arg("--pid-file")
+            .arg(&pid_file)
+            .arg("--no-automation-prompts");
+        if let Some(inject) = appshot_shift_inject_path(Some(app)) {
+            cmd.env("DYLD_INSERT_LIBRARIES", inject)
+                .env("ATMOS_APPSHOT_HOST_PID_FILE", pid_file);
         }
-
-        let child = spawn_host_serve(engine_bin, &socket_str, host_app)?;
-        let _ = child.id();
-        std::mem::forget(child);
-        Ok(())
-    }
-
+        cmd
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let child = Command::new(engine_bin)
-            .args(["serve", "--socket", &socket_str, "--no-permissions-gate"])
-            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| scrub_vendor(&format!("failed to start control engine: {e}")))?;
-        let _ = child.id();
-        std::mem::forget(child);
-        Ok(())
-    }
+    let mut cmd = {
+        let mut cmd = Command::new(engine_bin);
+        cmd.arg("serve");
+        cmd
+    };
+    cmd.arg("--socket")
+        .arg(socket)
+        .arg("--no-permissions-gate")
+        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| scrub_vendor(&format!("failed to start control engine: {e}")))?;
+    Ok(())
 }
 
 /// Resolve AppShot dual-shift inject dylib for DYLD_INSERT into host serve.
@@ -182,72 +195,23 @@ pub fn appshot_shift_inject_path(host_app: Option<&Path>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_host_serve(
-    engine_bin: &Path,
-    socket_str: &str,
-    host_app: Option<&Path>,
-) -> Result<std::process::Child, String> {
-    let mut cmd = Command::new(engine_bin);
-    cmd.args(["serve", "--socket", socket_str, "--no-permissions-gate"])
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        // Force inject ctor even if argv probe is odd under some launchers.
-        .env("ATMOS_APPSHOT_SHIFT_INJECT", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(inject) = appshot_shift_inject_path(host_app) {
-        // Load dual-shift into the serve process so AppShot shares host Accessibility.
-        cmd.env("DYLD_INSERT_LIBRARIES", &inject);
-    }
-    cmd.spawn()
-        .map_err(|e| scrub_vendor(&format!("failed to start control engine: {e}")))
-}
-
-/// Live `serve` still exec'd as the upstream filename (Activity Monitor parent name).
-fn vendor_named_host_serve_running(host_app: Option<&Path>) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let Some(app) = host_app else {
-            return false;
-        };
-        let Some(bin) = crate::install::resolve_host_serve_bin(app) else {
-            return false;
-        };
-        if bin.file_name().and_then(|s| s.to_str()) == Some(crate::install::VENDOR_HOST_EXECUTABLE)
-        {
-            return false;
-        }
-        let needle = crate::install::vendor_host_serve_pgrep_pattern(app);
-        Command::new("pgrep")
-            .args(["-f", &needle])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = host_app;
-        false
-    }
-}
-
 pub fn stop_daemon(engine_bin: &Path, socket: &Path) -> Result<(), String> {
-    if engine_bin.is_file() && socket.exists() {
-        let _ = Command::new(engine_bin)
-            .args(["stop", "--socket", &socket.display().to_string()])
-            .output();
+    if !is_daemon_alive(socket) {
+        return Ok(());
     }
-    // Also try pkill host serve if socket leftover
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("pkill")
-            .args(["-f", HOST_SERVE_PKILL_PATTERN])
-            .status();
+    let output = Command::new(engine_bin)
+        .arg("stop")
+        .arg("--socket")
+        .arg(socket)
+        .output()
+        .map_err(|e| scrub_vendor(&format!("failed to stop control engine: {e}")))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while is_daemon_alive(socket) {
+        if !output.status.success() || Instant::now() >= deadline {
+            return Err("Desktop Use host did not release its endpoint.".into());
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    let _ = fs::remove_file(socket);
     Ok(())
 }
 
@@ -457,7 +421,7 @@ pub fn open_host_permission_grant(
     }
 }
 
-/// Parse live TCC booleans from `health_report` / `check_permissions` for the host identity.
+/// Read TCC grants from the responsible host process.
 pub fn permissions_status_json(
     engine_bin: &Path,
     socket: &Path,
@@ -472,79 +436,40 @@ pub fn permissions_status_json(
             "host_bundle_id": "com.atmos.desktop.use",
         }));
     }
-    let _ = ensure_daemon(engine_bin, socket, host_app);
+    ensure_daemon(engine_bin, socket, host_app)?;
 
-    // Prefer health_report — reports tcc_* against the live process bundle id.
-    if let Ok(report) = call_tool(engine_bin, socket, "health_report", &serde_json::json!({})) {
-        if let Some(parsed) = parse_health_report_tcc(&report) {
-            return Ok(parsed);
-        }
-    }
-    if let Ok(v) = call_tool(
+    live_permissions_status(engine_bin, socket)
+}
+
+/// Inspect a running daemon without starting it or opening system permission dialogs.
+pub(crate) fn live_permissions_status(engine_bin: &Path, socket: &Path) -> Result<Value, String> {
+    let result = call_tool(
         engine_bin,
         socket,
         "check_permissions",
-        &serde_json::json!({}),
-    ) {
-        let accessibility = v.get("accessibility").and_then(|x| x.as_bool());
-        let screen_recording = v.get("screen_recording").and_then(|x| x.as_bool());
-        let bundle = v
-            .pointer("/source/executable")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        return Ok(serde_json::json!({
-            "installed": true,
-            "accessibility": accessibility,
-            "screen_recording": screen_recording,
-            "host": "Atmos Desktop Use",
-            "host_bundle_id": "com.atmos.desktop.use",
-            "executable": bundle,
-            "daemon_running": true,
-        }));
+        &serde_json::json!({"prompt": false}),
+    )?;
+    if let Some(error) = crate::engine_protocol::engine_payload_is_failure(&result) {
+        return Err(scrub_vendor(&error));
     }
-
-    Ok(serde_json::json!({
-        "installed": true,
-        "accessibility": null,
-        "screen_recording": null,
-        "host": "Atmos Desktop Use",
-        "host_bundle_id": "com.atmos.desktop.use",
-        "daemon_running": is_daemon_alive(socket),
-    }))
+    parse_permissions(&result)
 }
 
-fn parse_health_report_tcc(report: &Value) -> Option<Value> {
-    let checks = report.get("checks")?.as_array()?;
-    let mut accessibility: Option<bool> = None;
-    let mut screen_recording: Option<bool> = None;
-    let mut bundle_id: Option<String> = None;
-
-    for c in checks {
-        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
-        let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("");
-        match name {
-            "tcc_accessibility" => accessibility = Some(status == "pass"),
-            "tcc_screen_recording" => screen_recording = Some(status == "pass"),
-            "bundle_identity" => {
-                bundle_id = c
-                    .pointer("/data/bundle_identifier")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
-            }
-            _ => {}
-        }
+fn parse_permissions(result: &Value) -> Result<Value, String> {
+    let responsible_id = result
+        .pointer("/source/responsible_bundle_id")
+        .and_then(Value::as_str);
+    // The executable path alone cannot establish which process owns the macOS grant.
+    if cfg!(target_os = "macos") && responsible_id != Some("com.atmos.desktop.use") {
+        return Err("macOS could not verify the permission owner as Atmos Desktop Use. Restart the control engine.".into());
     }
-
-    if accessibility.is_none() && screen_recording.is_none() {
-        return None;
-    }
-
-    Some(serde_json::json!({
+    Ok(serde_json::json!({
         "installed": true,
-        "accessibility": accessibility,
-        "screen_recording": screen_recording,
+        "accessibility": result.get("accessibility").and_then(Value::as_bool),
+        "screen_recording": result.get("screen_recording").and_then(Value::as_bool),
         "host": "Atmos Desktop Use",
-        "host_bundle_id": bundle_id.unwrap_or_else(|| "com.atmos.desktop.use".into()),
+        "host_bundle_id": responsible_id,
+        "executable": result.pointer("/source/executable"),
         "daemon_running": true,
     }))
 }
@@ -555,41 +480,55 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn host_serve_pkill_pattern_is_product_path() {
-        assert!(HOST_SERVE_PKILL_PATTERN.contains("Atmos Desktop Use.app/Contents/MacOS/"));
-        assert!(HOST_SERVE_PKILL_PATTERN.contains("serve"));
-        assert!(!crate::strings::contains_vendor_brand(
-            HOST_SERVE_PKILL_PATTERN
-        ));
-    }
-
-    #[test]
     fn socket_path_under_data_dir() {
         let dir = tempdir().unwrap();
         let sock = default_socket_path(dir.path());
+        #[cfg(not(windows))]
         assert!(sock.ends_with("engine.sock"));
+        #[cfg(windows)]
+        assert!(sock
+            .to_string_lossy()
+            .starts_with(r"\\.\pipe\atmos-desktop-use-"));
     }
 
     #[test]
-    fn parse_health_report_tcc_values() {
-        let report = serde_json::json!({
-            "checks": [
-                {
-                    "name": "bundle_identity",
-                    "status": "fail",
-                    "data": { "bundle_identifier": "com.atmos.desktop.use" }
-                },
-                { "name": "tcc_accessibility", "status": "pass" },
-                { "name": "tcc_screen_recording", "status": "fail" }
-            ]
+    fn readiness_checks_live_version_and_branded_host_identity() {
+        let manifest = crate::engine_manifest::EngineManifest::embedded().unwrap();
+        let mut report = serde_json::json!({
+            "driver_version": manifest.engine_version, "overall": "degraded",
+            "checks": [{"name": "bundle_identity", "status": "fail",
+                "data": {"identity_source": "current_process", "bundle_identifier": "com.atmos.desktop.use"}}],
         });
-        let v = parse_health_report_tcc(&report).expect("parsed");
+        assert!(health_matches_manifest(&report, &manifest));
+        report["driver_version"] = "0.19.2".into();
+        assert!(!health_matches_manifest(&report, &manifest));
+        report["driver_version"] = manifest.engine_version.clone().into();
+        report["ok"] = false.into();
+        assert!(!health_matches_manifest(&report, &manifest));
+        #[cfg(target_os = "macos")]
+        {
+            report["ok"] = true.into();
+            report["checks"][0]["data"]["bundle_identifier"] = "another.host".into();
+            assert!(!health_matches_manifest(&report, &manifest));
+        }
+    }
+
+    #[test]
+    fn permission_snapshot_reports_the_responsible_host() {
+        let source = serde_json::json!({
+            "accessibility": true, "screen_recording": false,
+            "source": {"bundle_id": null, "responsible_bundle_id": "com.atmos.desktop.use", "executable": "/host"}
+        });
+        let v = parse_permissions(&source).unwrap();
         assert_eq!(v["accessibility"], true);
         assert_eq!(v["screen_recording"], false);
         assert_eq!(v["host_bundle_id"], "com.atmos.desktop.use");
-        assert!(!crate::strings::contains_vendor_brand(
-            v["host"].as_str().unwrap()
-        ));
+        assert_eq!(v["executable"], "/host");
+        #[cfg(target_os = "macos")]
+        assert!(parse_permissions(&serde_json::json!({
+            "accessibility": true, "source": {"responsible_bundle_id": "another.host"}
+        }))
+        .is_err());
     }
 
     #[test]

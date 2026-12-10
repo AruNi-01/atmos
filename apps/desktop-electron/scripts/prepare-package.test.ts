@@ -15,6 +15,16 @@ const appRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = join(appRoot, "../..");
 
 describe("prepare-package CLI floor overlay", () => {
+  it("ships the same complete engine pin in Desktop and standalone CLI", () => {
+    const embedded = JSON.parse(
+      readFileSync(join(repoRoot, "crates/desktop-use/manifest/default.json"), "utf8"),
+    );
+    const packaged = JSON.parse(
+      readFileSync(join(appRoot, "resources/desktop-use/engine-manifest.json"), "utf8"),
+    );
+    expect(packaged).toEqual(embedded);
+  });
+
   it("keeps tracked and staged pins on distinct paths", () => {
     expect(TRACKED_CLI_REQUIREMENT_REL).toBe("resources/desktop-use/cli-requirement.json");
     expect(STAGED_CLI_REQUIREMENT_REL).toBe("resources/desktop-use-stage/cli-requirement.json");

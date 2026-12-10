@@ -1,9 +1,9 @@
 //! `atmos browser-use` — page CDP control (separate from Desktop Use).
-//! Engine pin: cua-driver-rs 0.19.2 (extension-free browser tools).
+//! External browser tools share the managed Desktop Use engine.
 
 use browser_use::{execute, BrowserAction, BrowserBackendKind, BrowserRequest, BrowserResult};
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub async fn execute_cmd(command: BrowserUseCommand) -> Result<Value, String> {
     let req = match build_request(command) {
@@ -33,7 +33,6 @@ fn build_request(command: BrowserUseCommand) -> Result<BrowserRequest, String> {
             session: a.route.session,
             profile_strategy: a.strategy,
             profile_name: a.profile_name,
-            approval_token: a.approval_token,
             binding_id: a.route.binding_id,
             target_id: a.route.target_id,
             tab_id: a.route.tab_id,
@@ -250,20 +249,18 @@ pub enum BrowserUseCommand {
 pub struct PrepareArgs {
     #[command(flatten)]
     pub route: RouteArgs,
+    /// Optional for isolated profiles. Omit to launch an installed system browser.
     #[arg(long)]
     pub pid: Option<i32>,
-    /// Required when --strategy existing_profile.
+    /// Native window ID in the browser being prepared.
     #[arg(long)]
     pub window_id: Option<i64>,
-    /// Default: isolated_new. Also: existing_profile | isolated_named.
+    /// Managed host requires an isolated profile: isolated_new (default) or isolated_named.
     #[arg(long)]
     pub strategy: Option<String>,
     /// Name for isolated_named profiles.
     #[arg(long)]
     pub profile_name: Option<String>,
-    /// Token from `atmos-desktop-control browser-approve` when required.
-    #[arg(long)]
-    pub approval_token: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -426,20 +423,4 @@ pub struct TabsArgs {
     /// Required for open (http / https / about:blank).
     #[arg(long)]
     pub url: Option<String>,
-}
-
-/// Helpful static note for agents (not a runtime command).
-#[allow(dead_code)]
-pub fn product_note() -> Value {
-    json!({
-        "product": "Browser Use",
-        "no_mcp": true,
-        "engine_pin": "0.19.2",
-        "desktop_use": "separate — OS windows / keys / AX",
-        "backends": ["external", "embedded"],
-        "loop": "state → act → state. Desktop defaults to embedded when control.json exists.",
-        "embedded": "Atmos Desktop in-app browser via host control plane",
-        "tabs": "embedded only — renderer owns tab CRUD; main process does not create webviews",
-        "json_flag": "browser-use always prints JSON; do not pass --json",
-    })
 }

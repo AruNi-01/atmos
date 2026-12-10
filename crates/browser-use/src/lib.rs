@@ -30,7 +30,6 @@ pub use envelope::{capability_flags, fill_result_envelope};
 pub use types::{
     action_name, BrowserAction, BrowserBackendKind, BrowserError, BrowserRequest, BrowserResult,
     DEFAULT_SNAPSHOT_FORMAT, EMBEDDED_SNAPSHOT_FORMAT, ERR_EMBEDDED_HOST_UNAVAILABLE, ERR_NO_MCP,
-    PINNED_ENGINE_VERSION,
 };
 
 use backends::BrowserBackend;
@@ -58,6 +57,16 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
         && !target_explicit
     {
         applied.target_id = None;
+    }
+    // An explicitly named native window starts a fresh external bind. Reusing
+    // a previous tab's opaque IDs here snapshots the previous window.
+    if req.action == BrowserAction::State
+        && applied.backend == BrowserBackendKind::External
+        && (req.pid.is_some() || req.window_id.is_some())
+    {
+        applied.target_id = req.target_id.clone();
+        applied.tab_id = req.tab_id.clone();
+        applied.resolved_from = None;
     }
     req.backend = applied.backend;
     req.target_id = applied.target_id;
@@ -256,7 +265,21 @@ mod tests {
             action: BrowserAction::Prepare,
             ..Default::default()
         };
-        assert!(build_external_tool_call(&req).is_err());
+        let (_, isolated) = build_external_tool_call(&req).unwrap();
+        assert_eq!(isolated["profile"]["mode"], "isolated_new");
+        assert_eq!(isolated["allow_launch"], true);
+        assert!(isolated.get("pid").is_none());
+        let named = BrowserRequest {
+            profile_strategy: Some("isolated_named".into()),
+            profile_name: Some("smoke".into()),
+            ..req
+        };
+        let (_, isolated) = build_external_tool_call(&named).unwrap();
+        assert_eq!(
+            isolated["profile"],
+            json!({"mode":"isolated_named","name":"smoke"})
+        );
+        assert!(isolated.get("pid").is_none());
 
         // Optimal default: isolated_new + allow_launch (never mutates user profile).
         let req = BrowserRequest {
@@ -375,7 +398,8 @@ mod tests {
     fn result_backend_is_external_or_embedded() {
         let res = execute(BrowserRequest {
             backend: BrowserBackendKind::External,
-            action: BrowserAction::Prepare,
+            backend_explicit: true,
+            action: BrowserAction::Click,
             ..Default::default()
         });
         assert_eq!(res.backend, "external");
@@ -438,6 +462,7 @@ mod tests {
     fn existing_profile_fails_closed_without_grant() {
         let res = execute(BrowserRequest {
             backend: BrowserBackendKind::External,
+            backend_explicit: true,
             action: BrowserAction::Prepare,
             pid: Some(1),
             window_id: Some(2),
@@ -465,7 +490,7 @@ mod tests {
         };
         let (tool, args) = build_external_tool_call(&req).unwrap();
         assert_eq!(tool, "browser_set_input_files");
-        assert_eq!(args["paths"][0], "/tmp/a.png");
+        assert_eq!(args["files"][0], "/tmp/a.png");
         assert_eq!(args["ref"], "e2");
     }
 

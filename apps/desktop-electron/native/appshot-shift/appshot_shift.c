@@ -565,8 +565,28 @@ static void shot_tap_stop(void) {
   atomic_store(&g_shot_thread_started, false);
 }
 
+/* The driver can re-exec serve to become the macOS TCC-responsible
+ * process. Only the process which actually bound the driver socket owns taps
+ * and the AppShot socket. Its launcher receives the same argv and dylib. */
+static bool host_shift_owns_daemon(void) {
+  const char *path = getenv("ATMOS_APPSHOT_HOST_PID_FILE");
+  if (!path || !*path) return false;
+  for (int i = 0; i < 240; ++i) {
+    FILE *file = fopen(path, "r");
+    if (file) {
+      long pid = 0;
+      int count = fscanf(file, "%ld", &pid);
+      fclose(file);
+      if (count == 1 && pid == (long)getpid()) return true;
+    }
+    usleep(50000);
+  }
+  return false;
+}
+
 static void *host_shift_broker_main(void *arg) {
   (void)arg;
+  if (!host_shift_owns_daemon()) return NULL;
 #if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
@@ -623,13 +643,6 @@ static void *host_shift_broker_main(void *arg) {
 }
 
 static bool host_shift_argv_is_serve(void) {
-  const char *force = getenv("ATMOS_APPSHOT_SHIFT_INJECT");
-  if (force && (strcmp(force, "1") == 0 || strcmp(force, "true") == 0)) {
-    return true;
-  }
-  if (force && (strcmp(force, "0") == 0 || strcmp(force, "false") == 0)) {
-    return false;
-  }
   int argc = *_NSGetArgc();
   char **argv = *_NSGetArgv();
   if (!argv || argc <= 0) return false;

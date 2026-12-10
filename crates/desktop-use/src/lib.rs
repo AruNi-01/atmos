@@ -6,6 +6,8 @@
 pub mod capture;
 pub mod config;
 pub mod control;
+#[cfg(target_os = "macos")]
+mod displays;
 pub mod doctor;
 pub mod drive_tools;
 pub mod engine_manifest;

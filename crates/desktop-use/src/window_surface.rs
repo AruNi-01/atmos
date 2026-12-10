@@ -1,6 +1,6 @@
 //! Classify window AX surfaces and attach agent guidance for Electron / empty trees.
 //!
-//! Pure JSON transforms — unit-tested without a daemon. Mirrors engine 0.17
+//! Pure JSON transforms — unit-tested without a daemon. Uses full
 //! `get_window_state` shapes (`elements`, `element_count`, `degraded_reason`).
 
 use serde_json::{json, Value};
@@ -125,36 +125,23 @@ fn preferred_path(kind: SurfaceKind) -> &'static str {
 
 fn next_steps(kind: SurfaceKind, electron: bool) -> Vec<&'static str> {
     match kind {
-        SurfaceKind::AxEmpty => {
-            if electron {
-                vec![
-                    "AX tree empty (common for Electron/Chromium shells) — do NOT retry element_token on this window.",
-                    "Take drive screenshot (or window-state --screenshot) and click PNG / window-local pixels.",
-                    "Keep the window on-screen; try --delivery-mode background first.",
-                    "If click ok but UI unchanged: --delivery-mode foreground --window-id <id> (brief front).",
-                    "Do not use atmos browser-use unless this is a real browser tab with a DevTools endpoint.",
-                ]
-            } else {
-                vec![
-                    "AX tree empty for this window_id — use pixel path from screenshot.",
-                    "Confirm window_id/pid match list_windows; retry window-state once if mis-bound.",
-                    "background pixel → re-screenshot → foreground only if needed.",
-                ]
-            }
-        }
+        SurfaceKind::AxEmpty => vec![
+            if electron { "This window exposed no AX controls. Electron apps can render controls inside a canvas." }
+            else { "This window exposed no AX controls." },
+            "Read window-state --screenshot for this PID and window ID.",
+            "Use pixels from that window image with the same PID and window ID. Read the window again to check the effect.",
+        ],
         SurfaceKind::AxSparse => vec![
-            "Very few AX nodes (likely window chrome only). Prefer element_token when a control exists.",
-            "Otherwise screenshot + pixel click for content regions.",
+            "Use an element token when the control appears in this window's AX tree.",
+            "For canvas content, use window-state --screenshot and window-local pixels.",
         ],
         SurfaceKind::AxHeavy => vec![
-            "Large AX tree — use --max-elements / --max-depth to bound window-state.",
-            "Pick element_token from elements[] (true background). Avoid dumping full tree_markdown into context.",
-            "Cross-check with screenshot; trees can lie on Electron-style UIs.",
+            "Limit the AX read with --query, --max-elements or --max-depth.",
+            "Use element_token from elements[] and ui_tree_revision from that window snapshot.",
         ],
         SurfaceKind::AxOk => vec![
-            "Prefer: drive click --element-token <token> [--pid] [--window-id] (true background).",
-            "Re-run window-state every turn before element actions (indices/tokens go stale).",
-            "Pixel path only for canvas / missing controls.",
+            "Use element_token and ui_tree_revision from the same window observation.",
+            "Read changes with window-state --since <snapshot_id>; after a stale refusal observe again before acting.",
         ],
     }
 }
@@ -175,8 +162,20 @@ pub fn first_element_token(payload: &Value) -> Option<String> {
     None
 }
 
+/// A delta contains only changed rows. An empty delta describes an unchanged
+/// view, not an inaccessible window; classify only full reads (including fallback).
+pub(crate) fn is_incremental(payload: &Value) -> bool {
+    matches!(
+        payload.get("since_status").and_then(Value::as_str),
+        Some("diff" | "no_change")
+    )
+}
+
 /// Attach `atmos_surface` guidance onto a window-state engine payload (mutates object).
 pub fn enrich_window_state(payload: &mut Value, app_name: Option<&str>) {
+    if is_incremental(payload) {
+        return;
+    }
     let kind = classify_surface(payload);
     let electron = electron_likely(payload, app_name);
     let count = element_count(payload);
@@ -200,19 +199,18 @@ pub fn enrich_window_state(payload: &mut Value, app_name: Option<&str>) {
             "background AX element_token (when elements non-empty)",
             "re-snapshot / re-screenshot",
             "background pixel (window on-screen)",
-            "delivery_mode foreground + window_id (last resort)"
+            "foreground for the exact window only when explicitly requested"
         ],
         "next_steps": steps,
         "cli_examples": match kind {
             SurfaceKind::AxEmpty => json!([
-                "atmos desktop-use --json drive screenshot --out /tmp/du.png",
-                "atmos desktop-use --json drive click --x <png_x> --y <png_y>",
-                "atmos desktop-use --json drive click --x <png_x> --y <png_y> --delivery-mode foreground --window-id <id>"
+                "atmos desktop-use drive window-state --pid <pid> --window-id <id> --screenshot",
+                "atmos desktop-use drive click --x <window_png_x> --y <window_png_y> --pid <pid> --window-id <id> --ui-tree-revision <revision>"
             ]),
             _ => json!([
-                "atmos desktop-use --json drive window-state --pid <pid> --window-id <id>",
-                "atmos desktop-use --json drive click --element-token '<token>' --pid <pid> --window-id <id>",
-                "atmos desktop-use --json drive type --text '…' --element-token '<token>' --pid <pid> --window-id <id>"
+                "atmos desktop-use drive window-state --pid <pid> --window-id <id>",
+                "atmos desktop-use drive click --element-token '<token>' --pid <pid> --window-id <id>",
+                "atmos desktop-use drive type --text '…' --element-token '<token>' --pid <pid> --window-id <id>"
             ]),
         },
     });
@@ -226,11 +224,11 @@ pub fn enrich_window_state(payload: &mut Value, app_name: Option<&str>) {
 pub fn pixel_path_note() -> Value {
     json!({
         "path": "pixel",
-        "note": "Pixel path used (no element_token). Window must be on-screen. Prefer window-state → element_token when AX is non-empty. If UI unchanged: retry --delivery-mode foreground --window-id.",
+        "note": "Observe the target again to confirm the effect. For a window, use an element token or coordinates from its own screenshot.",
         "action_ladder": [
             "background AX element_token",
             "background pixel",
-            "foreground + window_id"
+            "foreground for the exact window only when explicitly requested"
         ]
     })
 }
@@ -274,6 +272,20 @@ mod tests {
         assert_eq!(v["atmos_surface"]["sample_element_token"], "tok-abc");
         assert_eq!(v["atmos_surface"]["snapshot_id"], "snap-1");
         assert_eq!(v["atmos_surface"]["electron_likely"], false);
+    }
+
+    #[test]
+    fn classify_full_fallbacks_but_never_a_partial_tree() {
+        for status in ["diff", "no_change"] {
+            let mut delta = json!({"since_status":status,"tree_diff":"no change","elements":[],"ui_tree_revision":4});
+            let original = delta.clone();
+            enrich_window_state(&mut delta, None);
+            assert_eq!(delta, original);
+        }
+        let mut full =
+            json!({"since_status":"unknown_snapshot","elements":[{"element_token":"s00000012:7"}]});
+        enrich_window_state(&mut full, None);
+        assert_eq!(full["atmos_surface"]["sample_element_token"], "s00000012:7");
     }
 
     #[test]

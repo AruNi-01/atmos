@@ -236,13 +236,19 @@ fn wrap_legacy(command: &str, result: Result<serde_json::Value, String>) -> CliE
                     .and_then(|v| v.as_str())
                     .or_else(|| value.pointer("/error/message").and_then(|v| v.as_str()))
                     .unwrap_or("command failed");
-                return CliEnvelope::failure(
+                let mut envelope = CliEnvelope::failure(
                     command,
                     code,
                     message,
                     "Inspect the error and fix the invocation (see result fields in docs)",
                     vec![next("atmos status", "Check server health")],
                 );
+                if command == "atmos desktop-use" {
+                    if let Some(error) = &mut envelope.error {
+                        error.details = value.get("result").cloned();
+                    }
+                }
+                return envelope;
             }
             if value.get("success").and_then(|v| v.as_bool()) == Some(false) {
                 let message = value

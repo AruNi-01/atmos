@@ -1,4 +1,4 @@
-//! Pure parse/map units for the pinned control-engine wire protocol (0.19.2).
+//! Pure parse/map units for the pinned control-engine wire protocol.
 //!
 //! No process spawn here — unit tests lock real response shapes via fixtures.
 
@@ -9,104 +9,88 @@ use serde_json::Value;
 
 use crate::strings::scrub_vendor;
 
-/// Detect engine JSON that is a soft failure (exit 0 but refused / invalid).
-/// Used so drive/browser-use surfaces `ok: false` instead of trusting bare success.
-pub fn engine_payload_is_failure(v: &Value) -> Option<String> {
-    if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
-        let s = status.to_ascii_lowercase();
-        if s == "refused" || s == "error" || s == "failed" {
-            let detail = v
-                .get("message")
-                .or_else(|| v.get("detail"))
-                .or_else(|| v.pointer("/refusal/message"))
-                .and_then(|x| x.as_str())
-                .unwrap_or(status);
-            return Some(detail.to_string());
-        }
-    }
-    if v.get("refusal").is_some() {
-        let detail = v
-            .pointer("/refusal/message")
-            .or_else(|| v.pointer("/refusal/code"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("refused");
-        return Some(detail.to_string());
-    }
-    // Engine soft-fail payloads often use a top-level `code` string
-    // (invalid_arguments, window_scope_disabled, …) without non-zero exit.
-    if let Some(code) = v.get("code").and_then(|s| s.as_str()) {
-        let c = code.to_ascii_lowercase();
-        if c != "ok" && c != "success" {
-            let detail = v
-                .get("detail")
-                .or_else(|| v.get("message"))
-                .and_then(|x| x.as_str())
-                .unwrap_or(code);
-            return Some(format!("{code}: {detail}"));
-        }
-    }
-    None
+/// On batch failure the upstream tool still returns every completed step.
+fn failed_batch_step(v: &Value) -> Option<&Value> {
+    let index = usize::try_from(v.get("failed_step")?.as_u64()?).ok()?;
+    v.get("steps")?.get(index)
 }
 
-/// Extract a stable engine refusal / soft-fail code when present.
+pub fn engine_payload_is_failure(v: &Value) -> Option<String> {
+    let code = engine_failure_code(v)?;
+    let message = failed_batch_step(v)
+        .and_then(|step| step.get("message"))
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("detail"))
+        .or_else(|| v.pointer("/refusal/message"))
+        .or_else(|| v.pointer("/error/hint"))
+        .or_else(|| v.get("hint"))
+        .and_then(Value::as_str);
+    Some(match message {
+        Some(message) if v.get("code").is_some() => format!("{code}: {message}"),
+        Some(message) => message.to_owned(),
+        None => code,
+    })
+}
+
+/// A driver refusal, a failed batch or a status-only tool error. Results
+/// that explicitly describe a delivered but unverified effect are left intact.
 pub fn engine_failure_code(v: &Value) -> Option<String> {
     if let Some(code) = v
         .pointer("/refusal/code")
+        .or_else(|| v.pointer("/error/code"))
         .or_else(|| v.get("code"))
-        .and_then(|s| s.as_str())
+        .or_else(|| failed_batch_step(v).and_then(|step| step.get("code")))
+        .and_then(Value::as_str)
+        .filter(|code| {
+            !code.is_empty()
+                && !code.eq_ignore_ascii_case("ok")
+                && !code.eq_ignore_ascii_case("success")
+        })
     {
-        let c = code.trim();
-        if !c.is_empty() && !c.eq_ignore_ascii_case("ok") && !c.eq_ignore_ascii_case("success") {
-            return Some(c.to_string());
-        }
+        return Some(code.to_owned());
     }
-    if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
-        let s = status.to_ascii_lowercase();
-        if s == "refused" || s == "error" || s == "failed" {
-            return Some(status.to_string());
-        }
+    if v.get("ok") == Some(&Value::Bool(false)) {
+        return Some(
+            if v.get("failed_step").is_some() {
+                "batch_failed"
+            } else {
+                "control_engine_failed"
+            }
+            .to_owned(),
+        );
     }
-    None
+    if v.get("effect").and_then(Value::as_str) == Some("refused")
+        || v.get("refusal").is_some_and(Value::is_object)
+    {
+        return Some("refused".to_owned());
+    }
+    v.get("status")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .filter(|status| matches!(status.as_str(), "refused" | "error" | "failed"))
 }
 
-/// Parse `call` CLI stdout/stderr into JSON.
-///
-/// Rules (locked against 0.19.x live probe; shapes stable since 0.17 fixtures):
-/// - non-zero exit → Err
-/// - empty stdout on success → `{"ok": true}` (tools with no payload)
-/// - non-JSON stdout → **Err** (never wrap as `Ok({ok:true, raw})` — TCC/screencapture
-///   failures return exit 0 + plain text)
+/// The call client prints structured content before exiting on a refused
+/// operation. Keep that payload so the product can expose the exact refusal
+/// or the completed part of a batch. Process/transport errors remain errors.
 pub fn parse_call_tool_output(success: bool, stdout: &str, stderr: &str) -> Result<Value, String> {
     let stdout = stdout.trim();
     let stderr = stderr.trim();
-
-    if !success {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            "control engine call failed"
-        };
-        return Err(scrub_vendor(msg));
-    }
-
-    if stdout.is_empty() {
-        return Ok(serde_json::json!({ "ok": true }));
-    }
-
-    match serde_json::from_str::<Value>(stdout) {
-        Ok(v) => Ok(v),
-        Err(_) => {
-            // Exit 0 + plain text is a real engine failure mode (e.g. screencapture TCC).
-            let msg = if !stderr.is_empty() {
-                format!("{stdout} ({stderr})")
-            } else {
-                stdout.to_string()
-            };
-            Err(scrub_vendor(&msg))
+    if let Ok(v) = serde_json::from_str::<Value>(stdout) {
+        if success || engine_failure_code(&v).is_some() {
+            return Ok(v);
         }
     }
+    if success && stdout.is_empty() {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    let message = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout} ({stderr})"),
+        (false, true) => stdout.into(),
+        (true, false) => stderr.into(),
+        (true, true) => "control engine call failed".into(),
+    };
+    Err(scrub_vendor(&message))
 }
 
 /// Extract PNG bytes from a real engine payload and/or a file written by
@@ -144,7 +128,9 @@ pub fn extract_screenshot_png(
         )));
     }
 
-    if let Some(b64) = find_mcp_image_base64(value) {
+    if let Some(b64) =
+        find_string_field(value, &["screenshot_png_b64"]).or_else(|| find_mcp_image_base64(value))
+    {
         return decode_image_b64(&b64);
     }
 

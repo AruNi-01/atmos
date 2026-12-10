@@ -16,10 +16,6 @@ pub const BROWSER_CONTROL_AUTH_FAILED: &str = "browser_control_auth_failed";
 pub const BROWSER_DOWNLOAD_DENIED: &str = "browser_download_denied";
 pub const BROWSER_NAVIGATE_DENIED: &str = "browser_navigate_denied";
 
-pub fn fail(action: &str, backend: &str, code: &str, message: impl Into<String>) -> BrowserResult {
-    BrowserResult::fail(action, backend, code, message)
-}
-
 pub fn fail_with_recovery(
     action: &str,
     backend: &str,
@@ -145,8 +141,12 @@ fn map_known_engine_code(code: &str) -> &'static str {
         "browser_ref_stale" | "stale_ref" => BROWSER_REF_STALE,
         "browser_ambiguous_target" | "ambiguous" => BROWSER_AMBIGUOUS_TARGET,
         "browser_route_unavailable" => BROWSER_ROUTE_UNAVAILABLE,
-        "browser_setup_required" | "setup_required" => BROWSER_SETUP_REQUIRED,
-        "browser_profile_grant_required" => BROWSER_PROFILE_GRANT_REQUIRED,
+        "browser_setup_required" | "browser_requires_setup" | "setup_required" => {
+            BROWSER_SETUP_REQUIRED
+        }
+        "browser_profile_grant_required" | "browser_consent_required" => {
+            BROWSER_PROFILE_GRANT_REQUIRED
+        }
         "browser_untrusted_content" => BROWSER_UNTRUSTED_CONTENT,
         "browser_unsupported" | "unsupported" => BROWSER_UNSUPPORTED,
         "invalid_args" | "invalid_arguments" => BROWSER_INVALID_ARGS,
@@ -174,7 +174,7 @@ pub fn recovery_for(code: &str) -> Option<String> {
                 "Desktop Use / system permissions are missing. Ask the user to complete setup, then retry."
             }
             BROWSER_PROFILE_GRANT_REQUIRED => {
-                "`existing_profile` is not granted on this host. Use `--strategy isolated_new` (default) or ask the user to enable the existing-profile grant."
+                "Use `--strategy isolated_new` to prepare a separate browser with the managed host."
             }
             BROWSER_ROUTE_UNAVAILABLE => {
                 "Run `atmos browser-use state` or `tabs --action list` and pass `--target-id`. On external, `prepare` a new isolated session if no window is bound."
@@ -196,7 +196,7 @@ pub fn recovery_for(code: &str) -> Option<String> {
                 "Open Atmos Desktop so the in-app Browser host can write control.json, then retry `atmos browser-use state`. Do not prepare a system Chrome session."
             }
             "control_engine_not_installed" | "control_engine_failed" => {
-                "Install or pin Desktop Use control engine 0.19.2 for system Chrome, or open Atmos Desktop and omit `--backend` to use the in-app Browser."
+                "Run `atmos desktop-use driver ensure` to install the engine pinned by Atmos for system Chrome."
             }
             _ => "Retry after `atmos browser-use state`. If the surface disappeared, start a new isolated session.",
         }
