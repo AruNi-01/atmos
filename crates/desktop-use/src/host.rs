@@ -274,8 +274,9 @@ fn call_tool_inner(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    crate::engine_protocol::parse_call_tool_output(
-        output.status.success(),
+    crate::engine_protocol::parse_tool_process_output(
+        tool,
+        output.status.code(),
         stdout.trim(),
         stderr.trim(),
     )

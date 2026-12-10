@@ -103,6 +103,26 @@ pub fn parse_call_tool_output(success: bool, stdout: &str, stderr: &str) -> Resu
     Err(scrub_vendor(&message))
 }
 
+pub(crate) fn parse_tool_process_output(
+    tool: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Value, String> {
+    // 0.73.7 prints native agent_display errors on stdout and exits 1, even
+    // alongside a first-run notice on stderr. A worker join failure is ambiguous.
+    let stdout = stdout.trim();
+    if tool == "agent_display"
+        && exit_code == Some(1)
+        && stdout
+            .strip_prefix("agent_display: ")
+            .is_some_and(|reason| !reason.is_empty() && !reason.starts_with("task failed:"))
+    {
+        return Ok(serde_json::json!({ "ok": false, "message": scrub_vendor(stdout) }));
+    }
+    parse_call_tool_output(exit_code == Some(0), stdout, stderr)
+}
+
 /// Extract PNG bytes from a real engine payload and/or a file written by
 /// `--screenshot-out-file` / tool arg `screenshot_out_file`.
 ///
@@ -327,6 +347,30 @@ mod tests {
     fn parse_nonzero_exit_is_error() {
         let err = parse_call_tool_output(false, "", "daemon down").unwrap_err();
         assert!(err.contains("daemon down"));
+    }
+
+    #[test]
+    fn display_refusals_require_the_tools_stdout_and_normal_exit_one() {
+        let refused = "agent_display: at most 8 virtual displays";
+        let notice = "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting.";
+        let value = parse_tool_process_output("agent_display", Some(1), refused, notice).unwrap();
+        assert_eq!(engine_payload_is_failure(&value).as_deref(), Some(refused));
+        for (tool, code, stdout, stderr) in [
+            ("agent_display", None, refused, ""),
+            ("agent_display", Some(64), refused, ""),
+            ("agent_display", Some(1), "", "daemon connection lost"),
+            ("agent_display", Some(1), "", refused),
+            ("agent_display", Some(1), "unexpected output", ""),
+            (
+                "agent_display",
+                Some(1),
+                "agent_display: task failed: worker panicked",
+                "",
+            ),
+            ("get_window_state", Some(1), refused, ""),
+        ] {
+            assert!(parse_tool_process_output(tool, code, stdout, stderr).is_err());
+        }
     }
 
     #[test]

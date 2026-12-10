@@ -526,4 +526,46 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("daemon changed"));
     }
+
+    #[test]
+    fn rejected_display_size_preserves_existing_displays_without_cleanup_or_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let _daemon = UnixListener::bind(&socket).unwrap();
+        let owners = dir.path().join("display-owners.json");
+        for (session, id) in [("work", 17), ("peer", 18)] {
+            call_with_serial(
+                dir.path(),
+                &socket,
+                "agent_display",
+                &json!({"action":"create","session":session}),
+                |_| 81,
+                |_, _| Ok(json!({"display_id":id})),
+            )
+            .unwrap();
+        }
+        let before = fs::read(&owners).unwrap();
+        let called = Cell::new(false);
+        let native = "agent_display: width must be between 640 and 7680 pixels, got 1";
+        let result = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &json!({"action":"create","session":"work","width":1}),
+            |_| 81,
+            |tool, args| {
+                assert_eq!(tool, "agent_display");
+                assert_eq!(args["action"], "create");
+                assert!(!called.replace(true));
+                crate::engine_protocol::parse_tool_process_output(tool, Some(1), native, "")
+            },
+        )
+        .unwrap();
+        assert!(called.get());
+        assert_eq!(
+            crate::engine_protocol::engine_payload_is_failure(&result).as_deref(),
+            Some(native)
+        );
+        assert_eq!(fs::read(owners).unwrap(), before);
+    }
 }
