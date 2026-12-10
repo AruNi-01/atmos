@@ -185,8 +185,8 @@ fn received_request_lines(listener: TcpListener) -> Vec<String> {
             }
             Err(e) => panic!("read HTTP request line {line:?}: {e}"),
         }
-        if !line.is_empty() {
-            requests.push(line.trim_end().to_owned());
+        if let Some(request_line) = line.lines().next() {
+            requests.push(request_line.to_owned());
         }
     }
     requests
