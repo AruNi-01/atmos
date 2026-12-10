@@ -1,0 +1,82 @@
+crates/desktop-use/src/control.rs
+  s_3c22004f018a29::t_84af68d39d7ae3 584-597
+  s_3c22004f018a29::t_d8d73b85e49271 833-839
+crates/browser-use/src/lib.rs
+  s_3c22004f018a29::t_d8d73b85e49271 167-169,174-178,187-193,195-197,199-210,215-227
+  s_3c22004f018a29::t_7ffd85023491dd 152-166,170-173,179-186,194,198,211-213,228,233-238
+  s_3c22004f018a29::t_3b70f3abd00ec2 106
+  s_3c22004f018a29::t_6f8296ca2b8139 214,229-232
+  s_3c22004f018a29::t_cfc11ad9f45e13 151
+apps/desktop-electron/src/browser/fixtures/chrome-cli-args.json
+  s_3c22004f018a29::t_52e5bd5186c4cc 3-16,18,24-33
+  s_3c22004f018a29::t_cc98c7ff9be180 1-2,17,19-23,34-38
+apps/desktop-electron/src/appshot/host-lifecycle.fixture.mjs
+  s_3c22004f018a29::t_7bd415b3e3cd4b 24,26,29-46,100,102,109
+crates/desktop-use/src/displays.rs
+  s_3c22004f018a29::t_5db7f5c5d28b05 7-9,42-43,48-69,128,148,190-195
+  s_3c22004f018a29::t_d8d73b85e49271 44-47,187-189,631-635,638-645,661-663,672-674,676-684,695-702
+  s_3c22004f018a29::t_865c671174ee16 326,337,348,363,386,405,437,462,493,504,541,556,581,594
+  s_3c22004f018a29::t_34671c36178701 609-630,636-637,646-660,664-671,675,685-694,703-704
+apps/desktop-electron/src/browser/browser-use-control.structural.test.ts
+  s_3c22004f018a29::t_52e5bd5186c4cc 144-147,149-152,156-158,160-170,172,175-176,178-188,194,218,221-225
+  s_3c22004f018a29::t_02c8bef4f0af9a 2-4,6,135-141,143,148,153,155,159,177,189-193,195-217,219-220
+apps/desktop-electron/src/desktop-use/client.ts
+  s_3c22004f018a29::t_7bd415b3e3cd4b 523-524,531-534
+  s_3c22004f018a29::t_49d94a6ebc0b66 372-375,379,423,469
+specs/APP/APP-052_desktop-use/TECH.md
+  s_3c22004f018a29::t_a231e083d751e6 243-244,249-252
+  s_3c22004f018a29::t_4007dfeda2fbc1 245-248
+specs/APP/APP-052_desktop-use/TEST.md
+  s_3c22004f018a29::t_2d5646594b0477 105
+crates/browser-use/src/backends/external.rs
+  s_3c22004f018a29::t_d8d73b85e49271 632-635
+  s_3c22004f018a29::t_bd103a6fc2b298 639-641
+crates/desktop-use/src/install.rs
+  s_3c22004f018a29::t_d6d8e8440c44c5 674-676,682,684-731
+  s_3c22004f018a29::t_d46f8fcc3be259 107-108,321-324,328-331,333,471,473-476,481,792-794
+  s_3c22004f018a29::t_9c079371f838ca 677-681,683
+  s_3c22004f018a29::t_90118dc62802e2 332
+crates/browser-use/src/chrome.rs
+  s_3c22004f018a29::t_d8d73b85e49271 9-14,73-75,106-112,117-123,129-141,167-170,246-248,250-257,266-269
+  s_3c22004f018a29::t_7ffd85023491dd 245,249,258-265,270-278
+  s_3c22004f018a29::t_bd103a6fc2b298 103-105,113-116,172-179,186-187,191
+  s_3c22004f018a29::t_84af68d39d7ae3 86,142,144,163-164,171,180
+  s_3c22004f018a29::t_e2b2a66c6f545f 284,292
+  s_3c22004f018a29::t_772690a11d354c 165-166,244
+crates/browser-use/src/binding.rs
+  s_3c22004f018a29::t_3b70f3abd00ec2 13-18,30-31,50,226-230,239-247,277,279,292-300,306,330,352,362-363,365
+  s_3c22004f018a29::t_e2b2a66c6f545f 338-339,350-351
+  s_3c22004f018a29::t_d8d73b85e49271 7-9,231-238,280-291,316-321,325-326,331-335,364
+  s_3c22004f018a29::t_6f8296ca2b8139 278,301,322-324
+  s_3c22004f018a29::t_805e778b2203e5 340-349,353-361
+  s_3c22004f018a29::t_84af68d39d7ae3 336-337
+  s_3c22004f018a29::t_7fa3694d92b835 366
+apps/web/messages/en.json
+  s_3c22004f018a29::t_7bd415b3e3cd4b 7461,7525,7538
+apps/web/messages/zh.json
+  s_3c22004f018a29::t_7bd415b3e3cd4b 7461,7525,7538
+apps/cli/tests/desktop_use.rs
+  s_3c22004f018a29::t_809a0ac7778d23 44-67
+apps/desktop-electron/src/browser/browser-use-chrome.ts
+  s_3c22004f018a29::t_c6c74587525754 6,33-34,39-89
+apps/desktop-electron/src/browser/browser-use-control.ts
+  s_3c22004f018a29::t_e0b4f0bd375693 764
+apps/desktop-electron/src/desktop-use/client.test.ts
+  s_3c22004f018a29::t_56a54e4630e245 144-150,245,247,255-256,258
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "953d82693f0b8257bf774257b3801bcd5e6fb7e0",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
