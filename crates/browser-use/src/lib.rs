@@ -35,17 +35,20 @@ pub use types::{
 use backends::BrowserBackend;
 use errors::{fail_with_recovery, recovery_for, BROWSER_DOWNLOAD_DENIED};
 
-fn apply_scoped_binding(req: &mut BrowserRequest) -> Option<types::ResolvedFrom> {
+fn apply_scoped_binding(
+    req: &mut BrowserRequest,
+) -> (Option<types::ResolvedFrom>, binding::BindingSnapshot) {
     req.target_id.take_if(|id| id.trim().is_empty());
     req.tab_id.take_if(|id| id.trim().is_empty());
     let target_explicit = req.target_id.is_some();
-    let mut applied = binding::apply_binding_defaults(
+    let snapshot = binding::BindingSnapshot::capture(req.binding_id.as_deref());
+    let mut applied = binding::resolve_snapshot(
+        &snapshot,
         req.backend,
         req.backend_explicit,
         req.target_id.clone(),
         req.tab_id.clone(),
         req.session.clone(),
-        req.binding_id.as_deref(),
     );
     // Embedded `state` without an explicit target must hit last-active / ensure.
     // Injecting the stored id would pin the old tab and skip pick handoff.
@@ -66,15 +69,16 @@ fn apply_scoped_binding(req: &mut BrowserRequest) -> Option<types::ResolvedFrom>
         applied.resolved_from = None;
     }
     req.backend = applied.backend;
+    req.binding_id = Some(snapshot.scope.clone());
     req.target_id = applied.target_id;
     req.tab_id = applied.tab_id;
     req.session = applied.session_id;
-    applied.resolved_from
+    (applied.resolved_from, snapshot)
 }
 
 /// Dispatch a browser-use request to the selected backend.
 pub fn execute(mut req: BrowserRequest) -> BrowserResult {
-    let resolved_from = apply_scoped_binding(&mut req);
+    let (resolved_from, snapshot) = apply_scoped_binding(&mut req);
     if req.action == BrowserAction::Download {
         match download::resolve_download_dir(req.download_dir.as_deref()) {
             Ok(dir) => req.download_dir = Some(dir),
@@ -103,7 +107,7 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
     };
     result.resolved_from = resolved_from.or(result.resolved_from);
     binding::fill_result_ids(&mut result);
-    binding::record_request_binding(&req, &result);
+    binding::record_request_binding(&snapshot, &req, &result);
     surface::attach_surface(&mut result, req.backend);
     envelope::fill_result_envelope(&mut result, req.backend);
     surface::attach_success_recovery(&mut result);
@@ -140,7 +144,7 @@ mod tests {
             tab_id: Some(String::new()),
             ..Default::default()
         };
-        assert!(apply_scoped_binding(&mut req).is_none());
+        assert!(apply_scoped_binding(&mut req).0.is_none());
         assert!(req.target_id.is_none() && req.tab_id.is_none());
         let (_, args) = backends::external::build_tool_call(&req).unwrap();
         assert_eq!(args["pid"], 21);
@@ -169,7 +173,11 @@ mod tests {
             tab_id: Some("tab-1".into()),
             ..Default::default()
         };
-        record_request_binding(&bind, &result);
+        record_request_binding(
+            &binding::BindingSnapshot::capture(bind.binding_id.as_deref()),
+            &bind,
+            &result,
+        );
         let mut click = BrowserRequest {
             action: BrowserAction::Click,
             backend_explicit: true,
@@ -177,7 +185,7 @@ mod tests {
             element_ref: Some("p2:0".into()),
             ..Default::default()
         };
-        apply_scoped_binding(&mut click).unwrap();
+        apply_scoped_binding(&mut click).0.unwrap();
         let (_, args) = build_external_tool_call(&click).unwrap();
         assert_eq!(args["target_id"], "target-1");
         assert_eq!(args["tab_id"], "tab-1");
@@ -218,6 +226,7 @@ mod tests {
             ..click.clone()
         };
         record_request_binding(
+            &binding::BindingSnapshot::capture(other.binding_id.as_deref()),
             &other,
             &BrowserResult {
                 ok: true,
