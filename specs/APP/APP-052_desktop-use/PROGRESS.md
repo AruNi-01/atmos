@@ -15,4 +15,6 @@ Desktop actions with Accessibility and Screen Recording grants used the upstream
 
 Review regressions cover switching between raw and packaged installs at the same pin, retrying a failed AppShot listener restart, and retaining the selected browser tab when a native snapshot omits its IDs. CLI and display tests also cover ambiguous write responses, rejected input and cleanup of a partially created virtual display. See the [execution map and coverage results](TEST.md#coverage-status).
 
-Separate CLI processes confirmed that a late action reply, route error or session end preserves a newer browser binding. A read of the same tab also leaves a pending switch free to finish. Scopes that differ only by case or punctuation retain independent tabs. The new binding files start empty on upgrade. Run `atmos browser-use state` against the intended window to bind it again.
+Separate CLI processes confirmed that a late action reply, route error or session end preserves a newer browser binding. A read of the same tab also leaves a pending switch free to finish. Scopes that differ only by case or punctuation retain independent tabs.
+
+The new binding files start empty on upgrade. With Atmos Desktop open, run `atmos browser-use state` to bind its embedded browser. For external Chrome, find the intended window with `atmos desktop-use drive verify`, then run `atmos browser-use state --backend external --pid <chrome_pid> --window-id <window_id>` in the same binding scope.
