@@ -1,0 +1,19 @@
+apps/cli/tests/desktop_use.rs
+  s_3c22004f018a29::t_c3c87eea218e3b 3-4,7,158-194,200,231,239,248-251
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5a56780fd0c2dbcbc54445fb517463602e5cc91e",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
