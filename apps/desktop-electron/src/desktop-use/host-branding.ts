@@ -1,5 +1,13 @@
 /** Resolve packaged Desktop Use assets. The CLI seals the installed host bundle. */
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,13 +35,18 @@ export function resolveHostAppIconPath(opts?: { extraRoots?: string[] }): string
   return null;
 }
 
-/** Keep mapped code intact while replacing a same-size signed Mach-O. */
+export function injectRestartMarker(dest: string): string {
+  return dest + ".restart-pending";
+}
+
+/** Keep mapped code intact and remember the replacement across Desktop restarts. */
 export function replaceInjectIfChanged(src: string, dest: string): boolean {
   if (existsSync(dest) && readFileSync(src).equals(readFileSync(dest))) return false;
   const staging = mkdtempSync(join(dirname(dest), ".appshot-"));
   try {
     const next = join(staging, "inject.dylib");
     copyFileSync(src, next);
+    writeFileSync(injectRestartMarker(dest), "");
     renameSync(next, dest);
     return true;
   } finally {

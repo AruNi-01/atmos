@@ -15,6 +15,16 @@ fn failed_batch_step(v: &Value) -> Option<&Value> {
     v.get("steps")?.get(index)
 }
 
+pub(crate) fn confirm_session_end(value: &Value, session: &str) -> Result<(), String> {
+    if value["active"] == false && value["session"] == session {
+        Ok(())
+    } else {
+        Err(format!(
+            "The driver did not confirm teardown of session {session:?}."
+        ))
+    }
+}
+
 pub fn engine_payload_is_failure(v: &Value) -> Option<String> {
     let code = engine_failure_code(v)?;
     let message = failed_batch_step(v)
@@ -98,9 +108,10 @@ pub fn parse_call_tool_output(success: bool, stdout: &str, stderr: &str) -> Resu
 ///
 /// Accepted shapes only:
 /// 1. Non-empty file at `screenshot_out_file` (CLI flag path)
-/// 2. `screenshot_file_path` (string path on disk)
-/// 3. MCP `content[]` image block with base64 `data` (+ optional `mimeType`)
-/// 4. Nested under `structuredContent` / `result` for the same fields
+/// 2. `screenshot_file_path` or `screenshot_path` (string path on disk)
+/// 3. Native `screenshot_png_b64` containing the base64-encoded PNG
+/// 4. MCP `content[]` image block with base64 `data` (+ optional `mimeType`)
+/// 5. Nested under `structuredContent` / `result` for the same fields
 ///
 /// Phantom keys (`screenshot_base64`, `png_base64`) are **not** primary engine
 /// contract — they may appear only after Atmos normalizes the drive result.
@@ -135,7 +146,7 @@ pub fn extract_screenshot_png(
     }
 
     Err(scrub_vendor(
-        "control engine returned no screenshot image (expected --screenshot-out-file bytes, screenshot_file_path, or MCP image content)",
+        "control engine returned no screenshot image (expected a screenshot file, screenshot_png_b64, or MCP image content)",
     ))
 }
 
@@ -354,6 +365,15 @@ mod tests {
         let v = json!({"screen_width": 1});
         let png = extract_screenshot_png(&v, Some(&tiny)).unwrap();
         assert_eq!(png, fs::read(&tiny).unwrap());
+    }
+
+    #[test]
+    fn native_screenshot_png_b64_is_accepted_inline_or_in_the_result() {
+        let png = std::fs::read(fixture_dir().join("tiny.png")).unwrap();
+        let inline = json!({"screenshot_png_b64":B64.encode(&png)});
+        for response in [inline.clone(), json!({"structuredContent":inline})] {
+            assert_eq!(extract_screenshot_png(&response, None).unwrap(), png);
+        }
     }
 
     #[test]

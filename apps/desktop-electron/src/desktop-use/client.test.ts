@@ -141,10 +141,9 @@ describe("Desktop Use command transport", () => {
     writeFileSync(manifest, JSON.stringify({ engine_version: "desktop-pin" }));
     writeFileSync(join(resources, "cli-requirement.json"), '{"min_cli_version":"2026.12.10"}');
     previousEnv = Object.fromEntries(
-      ["ATMOS_PORT", "ATMOS_API_URL", DESKTOP_USE_MANIFEST_ENV].map((key) => [
-        key,
-        process.env[key],
-      ]),
+      ["ATMOS_PORT", "ATMOS_API_URL", DESKTOP_USE_MANIFEST_ENV, "ATMOS_DESKTOP_USE_HOST_ICON"].map(
+        (key) => [key, process.env[key]],
+      ),
     );
     requests = [];
     respond = () => new Response(null, { status: 404 });
@@ -194,13 +193,14 @@ describe("Desktop Use command transport", () => {
   }
 
   it.skipIf(process.platform === "win32")(
-    "status and ensure use the Desktop pin even with an old Runtime and inherited server target",
+    "spawns the pinned CLI for status and gives only the installer the packaged icon",
     async () => {
       respond = () => Response.json({ success: true, data: { pinned_version: "old-runtime-pin" } });
       process.env.ATMOS_API_URL = String(runtime.url);
       const inherited = join(home, "old-engine-manifest.json");
       writeFileSync(inherited, '{"engine_version":"old-shell-pin"}');
       process.env[DESKTOP_USE_MANIFEST_ENV] = inherited;
+      process.env.ATMOS_DESKTOP_USE_HOST_ICON = join(home, "stale-icon.icns");
 
       const icon = join(paths.resourcesPath, "icons", "icon.icns");
       mkdirSync(dirname(icon), { recursive: true });

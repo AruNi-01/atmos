@@ -14,6 +14,8 @@ fn cli(data: &Path, args: &[&str]) -> (bool, Value) {
         .env("ATMOS_DESKTOP_USE_ENGINE", data.join("engine"))
         .env("ATMOS_DESKTOP_USE_SKIP_DOWNLOAD", "1")
         .env("ATMOS_NO_UPDATE_CHECK", "1")
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("no_proxy")
         .env_remove("ATMOS_API_URL")
         .env_remove("ATMOS_DESKTOP_USE_ENGINE_SOURCE")
         .env_remove("ATMOS_DESKTOP_USE_ENGINE_ARCHIVE")
@@ -227,7 +229,7 @@ fn scoped_driver_commands_keep_snapshot_revision_and_batch_failure_details() {
     pin(data);
     fs::write(
         data.join("installed.json"),
-        r#"{"engine_version":"fixture-pin"}"#,
+        r#"{"engine_version":"fixture-pin","source":"raw_binary"}"#,
     )
     .unwrap();
     fs::write(

@@ -63,6 +63,7 @@ fn drive_request(command: DriveCommand, session: Option<String>) -> Result<Drive
                 keys: Some(json!(keys)),
                 pid: a.pid,
                 window_id: a.window_id,
+                element_token: a.element_token,
                 delivery_mode: Some(a.delivery_mode),
                 highlight: HighlightMode::Off,
                 ..Default::default()
@@ -74,13 +75,20 @@ fn drive_request(command: DriveCommand, session: Option<String>) -> Result<Drive
             key: Some(a.key),
             pid: a.pid,
             window_id: a.window_id,
+            element_token: a.element_token,
             delivery_mode: Some(a.delivery_mode),
             highlight: HighlightMode::Off,
             ..Default::default()
         },
         DriveCommand::Move(a) => {
-            let coord_space = CoordSpace::parse(&a.coord_space)
-                .ok_or_else(|| format!("invalid --coord-space {:?}", a.coord_space))?;
+            let coord_space = match a.coord_space.as_deref() {
+                Some(unit) => CoordSpace::parse(unit)
+                    .ok_or_else(|| format!("invalid --coord-space {unit:?}"))?,
+                None if a.window_id.is_none() && a.delivery_mode == "background" => {
+                    CoordSpace::Points
+                }
+                None => CoordSpace::Png,
+            };
             DriveRequest {
                 action: DriveAction::MoveCursor,
                 x: Some(a.x),
@@ -405,6 +413,40 @@ mod tests {
             let req = request(&[&args[..], &["--ui-tree-revision", "83"]].concat());
             assert_eq!(req.ui_tree_revision, Some(83), "{args:?}");
             assert_eq!(req.session.as_deref(), Some("work-23"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn pid_focus_and_visual_cursor_use_distinct_native_routes() {
+        for args in [
+            &["type", "--text", "abc"][..],
+            &["key", "--key", "return"],
+            &["hotkey", "--keys", "shift,tab"],
+            &["scroll", "--direction", "down"],
+        ] {
+            let missing = request(args);
+            assert!(desktop_use::build_engine_call(&missing)
+                .unwrap_err()
+                .contains("--pid"));
+            let req = request(&[args, &["--pid", "33"]].concat());
+            let (_, wire) = desktop_use::build_engine_call(&req).unwrap();
+            assert_eq!(wire["pid"], 33);
+            assert_eq!(wire["delivery_mode"], "background");
+        }
+        let cursor = request(&["move", "--x", "90", "--y", "-10"]);
+        assert_eq!(cursor.coord_space, CoordSpace::Points);
+        let (_, wire) = desktop_use::build_engine_call(&cursor).unwrap();
+        assert!(wire.get("target").is_none());
+        for args in [
+            &["key", "--key", "return"][..],
+            &["hotkey", "--keys", "shift,tab"],
+        ] {
+            assert_eq!(
+                request(&[args, &["--element-token", "s2:7"]].concat())
+                    .element_token
+                    .as_deref(),
+                Some("s2:7")
+            );
         }
     }
 

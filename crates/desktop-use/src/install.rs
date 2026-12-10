@@ -1,13 +1,14 @@
 //! Download + install pinned control-engine packages into Atmos-managed paths.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::Archive;
 
@@ -31,6 +32,31 @@ pub struct InstallLayout {
     pub host_app: Option<PathBuf>,
     pub runtime_dir: PathBuf,
     pub version: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InstallSource {
+    Archive,
+    RawBinary,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InstallReceipt {
+    pub engine_version: String,
+    pub source: Option<InstallSource>,
+    pub host_icon_override_sha256: Option<String>,
+}
+
+impl InstallReceipt {
+    pub fn read(data_dir: &Path) -> Option<Self> {
+        let mut receipt: Self =
+            serde_json::from_slice(&fs::read(data_dir.join("installed.json")).ok()?).ok()?;
+        receipt.engine_version = receipt.engine_version.trim().to_owned();
+        (!receipt.engine_version.is_empty()).then_some(receipt)
+    }
 }
 
 /// The manager holds the exclusive install lock. Only discard our named
@@ -75,11 +101,18 @@ pub fn install_from_archive(
     }
     let host_dir = data_dir.join("host");
     let host_name = format!("{}.app", manifest.host_app_name);
+    let mut host_icon_override_sha256 = None;
     let host_app = if let Some(rel) = &entry.host_app_inner_path {
+        let dest = host_dir.join(&host_name);
+        let selected_icon = selected_host_icon()?.or_else(|| retained_host_icon(&dest, data_dir));
+        let icon = selected_icon.as_deref().unwrap_or(HOST_APP_ICON_ICNS);
         let staged_app = staging.path().join(&host_name);
-        install_host_app(&extracted.join(rel), &staged_app, manifest)?;
+        stage_host_app(&extracted.join(rel), &staged_app, manifest, icon)?;
+        if icon != HOST_APP_ICON_ICNS {
+            host_icon_override_sha256 = Some(hex::encode(Sha256::digest(icon)));
+        }
         fs::create_dir_all(&host_dir).map_err(install_error)?;
-        Some(host_dir.join(&host_name))
+        Some(dest)
     } else {
         None
     };
@@ -94,7 +127,12 @@ pub fn install_from_archive(
     changes.push((extracted, runtime_dir.clone()));
     changes.push((bin.path().join("engine"), engine_bin.to_owned()));
     changes.push((
-        prepare_receipt(staging.path(), manifest)?,
+        prepare_receipt(
+            staging.path(),
+            manifest,
+            InstallSource::Archive,
+            host_icon_override_sha256,
+        )?,
         data_dir.join("installed.json"),
     ));
     crate::host::stop_daemon(engine_bin, &crate::host::default_socket_path(data_dir))?;
@@ -185,6 +223,10 @@ pub fn download_and_install(
 }
 
 pub fn host_app_path(data_dir: &Path, manifest: &EngineManifest) -> Option<PathBuf> {
+    manifest
+        .find_for_platform(current_platform())?
+        .host_app_inner_path
+        .as_ref()?;
     let p = data_dir
         .join("host")
         .join(format!("{}.app", manifest.host_app_name));
@@ -233,9 +275,16 @@ fn publish_install(
     Ok(())
 }
 
-fn prepare_receipt(staging: &Path, manifest: &EngineManifest) -> Result<PathBuf, String> {
+fn prepare_receipt(
+    staging: &Path,
+    manifest: &EngineManifest,
+    source: InstallSource,
+    host_icon_override_sha256: Option<String>,
+) -> Result<PathBuf, String> {
     let meta = serde_json::json!({
         "engine_version": manifest.engine_version,
+        "source": source,
+        "host_icon_override_sha256": host_icon_override_sha256,
         "host_app_name": manifest.host_app_name,
         "host_bundle_id": manifest.host_bundle_id,
         "installed_at": chrono_lite_now(),
@@ -271,7 +320,7 @@ pub(crate) fn install_from_binary(
     let changes = vec![
         (bin.path().join("engine"), engine.to_owned()),
         (
-            prepare_receipt(data.path(), manifest)?,
+            prepare_receipt(data.path(), manifest, InstallSource::RawBinary, None)?,
             data_dir.join("installed.json"),
         ),
     ];
@@ -306,20 +355,15 @@ fn extract_archive(archive: &Path, kind: &str, dest: &Path) -> Result<(), String
     }
 }
 
-fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
-    let mut file = File::open(path).map_err(|e| scrub_vendor(&e.to_string()))?;
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| scrub_vendor(&e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let got = hex::encode(hasher.finalize());
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let got = file_sha256(path).map_err(install_error)?;
     if !got.eq_ignore_ascii_case(expected_hex) {
         return Err(scrub_vendor(&format!(
             "package checksum mismatch (expected {expected_hex}, got {got})"
@@ -413,6 +457,17 @@ fn selected_host_icon() -> Result<Option<Vec<u8>>, String> {
     Ok(Some(icon))
 }
 
+/// A plain CLI ensure can reuse an icon selected by Desktop on an earlier install.
+fn retained_host_icon(host: &Path, data_dir: &Path) -> Option<Vec<u8>> {
+    let receipt = InstallReceipt::read(data_dir)?;
+    if receipt.source != Some(InstallSource::Archive) {
+        return None;
+    }
+    let digest = receipt.host_icon_override_sha256?;
+    let bytes = fs::read(host.join("Contents/Resources/AppIcon.icns")).ok()?;
+    (hex::encode(Sha256::digest(&bytes)) == digest).then_some(bytes)
+}
+
 fn plist_value(plist: &Path, key: &str) -> Option<String> {
     let output = Command::new("plutil")
         .args(["-extract", key, "raw", "-o", "-"])
@@ -437,20 +492,31 @@ fn signature_valid(app: &Path) -> Result<bool, String> {
 pub(crate) fn installed_host_matches(
     app: &Path,
     manifest: &EngineManifest,
+    receipt: &InstallReceipt,
 ) -> Result<bool, String> {
-    host_matches(app, manifest, selected_host_icon()?.as_deref())
+    host_matches(
+        app,
+        manifest,
+        selected_host_icon()?.as_deref(),
+        receipt.host_icon_override_sha256.as_deref(),
+    )
 }
 
 fn host_matches(
     app: &Path,
     manifest: &EngineManifest,
-    icon: Option<&[u8]>,
+    selected_icon: Option<&[u8]>,
+    saved_icon_sha256: Option<&str>,
 ) -> Result<bool, String> {
+    let expected_icon = selected_icon
+        .map(|bytes| hex::encode(Sha256::digest(bytes)))
+        .or_else(|| saved_icon_sha256.map(str::to_owned))
+        .unwrap_or_else(|| hex::encode(Sha256::digest(HOST_APP_ICON_ICNS)));
     let plist = app.join("Contents/Info.plist");
     let resources = app.join("Contents/Resources/AppIcon.icns");
     if resolve_host_serve_bin(app).is_none()
         || !resources.is_file()
-        || icon.is_some_and(|wanted| fs::read(&resources).ok().as_deref() != Some(wanted))
+        || file_sha256(&resources).ok().as_ref() != Some(&expected_icon)
         || plist_value(&plist, "CFBundleIconName").is_some()
     {
         return Ok(false);
@@ -470,16 +536,6 @@ fn host_matches(
 }
 
 /// All bundle resources and executables must reach their final contents before signing.
-fn install_host_app(src: &Path, dest: &Path, manifest: &EngineManifest) -> Result<(), String> {
-    let icon = selected_host_icon()?;
-    stage_host_app(
-        src,
-        dest,
-        manifest,
-        icon.as_deref().unwrap_or(HOST_APP_ICON_ICNS),
-    )
-}
-
 fn stage_host_app(
     src: &Path,
     dest: &Path,
@@ -507,8 +563,15 @@ fn stage_host_app(
         ("NSScreenCaptureUsageDescription", "Atmos Desktop Use captures the screen so agents can see and help with the interface you ask them to control."),
         ("NSAppleEventsUsageDescription", "Atmos Desktop Use uses Automation only when a requested action needs to communicate with another app."),
     ] {
-        let out = Command::new("plutil").args(["-replace", key, "-string", value]).arg(&plist).output().map_err(install_error)?;
-        if !out.status.success() { return Err(format!("Could not set {key} in the Desktop Use host.")); }
+        // For dictionary keys, plutil -replace both inserts missing keys and replaces existing values.
+        let out = Command::new("plutil")
+            .args(["-replace", key, "-string", value])
+            .arg(&plist)
+            .output()
+            .map_err(install_error)?;
+        if !out.status.success() {
+            return Err(format!("Could not set {key} in the Desktop Use host."));
+        }
     }
     if plist_value(&plist, "CFBundleIconName").is_some() {
         let out = Command::new("plutil")
@@ -525,7 +588,7 @@ fn stage_host_app(
         .arg(dest)
         .output()
         .map_err(install_error)?;
-    if !signed.status.success() || !host_matches(dest, manifest, Some(icon))? {
+    if !signed.status.success() || !host_matches(dest, manifest, Some(icon), None)? {
         return Err("Could not sign and verify the Desktop Use host.".into());
     }
     Ok(())
@@ -616,8 +679,21 @@ mod tests {
             }
             let stage = tempfile::tempdir_in(dir.path()).unwrap();
             let app = stage.path().join("Atmos Desktop Use.app");
-            let icon = b"icns-test-fixture";
+            let icon: &[u8] = if catalog {
+                HOST_APP_ICON_ICNS
+            } else {
+                b"icns-test-fixture"
+            };
             stage_host_app(&src, &app, &manifest, icon).unwrap();
+            let plist = app.join("Contents/Info.plist");
+            for key in [
+                "NSScreenCaptureUsageDescription",
+                "NSAppleEventsUsageDescription",
+            ] {
+                assert!(plist_value(&plist, key)
+                    .unwrap()
+                    .starts_with("Atmos Desktop Use "));
+            }
             let signature = || {
                 let out = Command::new("codesign")
                     .args(["-d", "--verbose=4"])
@@ -632,9 +708,19 @@ mod tests {
                     .to_owned()
             };
             let before = signature();
-            assert!(host_matches(&app, &manifest, Some(icon)).unwrap());
-            assert!(host_matches(&app, &manifest, None).unwrap());
-            assert!(!host_matches(&app, &manifest, Some(b"other icon")).unwrap());
+            let digest = hex::encode(Sha256::digest(icon));
+            assert!(host_matches(&app, &manifest, Some(icon), None).unwrap());
+            // A shell ensure accepts a prior custom choice only when the receipt records it.
+            assert_eq!(host_matches(&app, &manifest, None, None).unwrap(), catalog);
+            assert!(host_matches(&app, &manifest, None, Some(&digest)).unwrap());
+            assert!(!host_matches(&app, &manifest, Some(b"other icon"), Some(&digest)).unwrap());
+            fs::write(stage.path().join("installed.json"), serde_json::json!({
+                "engine_version": manifest.engine_version, "source": "archive", "host_icon_override_sha256": digest,
+            }).to_string()).unwrap();
+            assert_eq!(
+                retained_host_icon(&app, stage.path()).as_deref(),
+                Some(icon)
+            );
             assert_eq!(signature(), before);
             assert!(signature_valid(&app).unwrap());
             fs::write(
@@ -642,7 +728,8 @@ mod tests {
                 b"damaged signature",
             )
             .unwrap();
-            assert!(!host_matches(&app, &manifest, None).unwrap());
+            assert!(!host_matches(&app, &manifest, None, Some(&digest)).unwrap());
+            assert!(retained_host_icon(&app, stage.path()).is_none());
         }
     }
 

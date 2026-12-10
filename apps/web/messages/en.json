@@ -7458,7 +7458,7 @@
         },
         "visibility": {
           "title": "Visual feedback",
-          "description": "On-screen cues while Desktop Use operates — borders now, under-cursor details later."
+          "description": "The session pointer shows where Desktop Use is working. The border marks the target after an action succeeds."
         }
       },
       "engine": {
@@ -7535,7 +7535,7 @@
       },
       "border": {
         "title": "Operation border",
-        "description": "Show a border around the target window or desktop while Desktop Use is operating."
+        "description": "Outline the window or desktop where Desktop Use just completed an action."
       },
       "permissions": {
         "title": "Permissions",

@@ -520,8 +520,21 @@ export async function desktopUseDriverRestart(): Promise<unknown> {
   return driverRestartInFlight;
 }
 
-export async function desktopUseDriverCheck(): Promise<unknown> {
-  return runDesktopUseJson(["driver", "check"], 15_000);
+type DesktopUseDriverCheck = {
+  healthy: boolean;
+  check: {
+    installed: boolean;
+    phase: string;
+    daemon_running: boolean;
+    daemon_responding: boolean;
+    accessibility: boolean | null;
+    screen_recording: boolean | null;
+    engine_version: string | null;
+  };
+};
+
+export async function desktopUseDriverCheck(): Promise<DesktopUseDriverCheck> {
+  return (await runDesktopUseJson(["driver", "check"], 15_000)) as DesktopUseDriverCheck;
 }
 
 export async function desktopUseDriverUninstall(): Promise<unknown> {

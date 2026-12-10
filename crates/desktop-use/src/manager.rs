@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{resolve_data_dir, resolve_engine_bin, resolve_state_path};
-use crate::engine_manifest::EngineManifest;
+use crate::engine_manifest::{current_platform, EngineManifest};
 use crate::host;
-use crate::install::{self, host_app_path};
+use crate::install::{self, host_app_path, InstallReceipt, InstallSource};
 use crate::strings::{self, scrub_vendor, ERR_ENGINE_NOT_INSTALLED};
+
+const REPAIR_ENGINE: &str =
+    "Control engine needs repair or an update. Run atmos desktop-use driver ensure.";
 
 /// Lifecycle phase of the optional control engine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,7 +74,7 @@ pub struct DesktopUseStatus {
     /// Version recorded at last successful install (`installed.json`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
-    /// True when binary is present and installed_version != pinned_version.
+    /// A managed binary exists but needs the pinned package installed or repaired.
     pub update_available: bool,
     /// User chrome prefs (operation border toggle, idle clear).
     pub prefs: crate::prefs::DesktopUsePrefs,
@@ -168,9 +171,23 @@ impl DesktopUseManager {
     }
 
     pub fn host_app_path(&self) -> Option<PathBuf> {
-        EngineManifest::load()
-            .ok()
-            .and_then(|m| host_app_path(&self.data_dir, &m))
+        self.active_host_app(
+            &EngineManifest::load().ok()?,
+            InstallReceipt::read(&self.data_dir).as_ref(),
+        )
+    }
+
+    fn active_host_app(
+        &self,
+        manifest: &EngineManifest,
+        receipt: Option<&InstallReceipt>,
+    ) -> Option<PathBuf> {
+        // A raw install contains no macOS permission host. Keep any older signed bundle
+        // on disk for the next packaged ensure, without launching its stale executable.
+        if receipt?.source != Some(InstallSource::Archive) {
+            return None;
+        }
+        host_app_path(&self.data_dir, manifest)
     }
 
     pub fn status(&self) -> DesktopUseStatus {
@@ -200,26 +217,39 @@ impl DesktopUseManager {
         } else {
             None
         };
-        let error = persisted.and_then(|s| s.error);
+        let mut error = persisted.and_then(|s| s.error);
         let manifest = EngineManifest::load().ok();
+        let receipt = InstallReceipt::read(&self.data_dir);
         let host_app = manifest
             .as_ref()
-            .and_then(|m| host_app_path(&self.data_dir, m));
+            .and_then(|m| self.active_host_app(m, receipt.as_ref()));
         let pinned_version = manifest.as_ref().map(|m| m.engine_version.clone());
-        let installed_version = installed
-            .then(|| read_installed_version(&self.data_dir))
-            .flatten();
-        let update_available =
-            installed && pinned_version.is_some() && installed_version != pinned_version;
-        let phase = if matches!(phase, DriverPhase::Ready)
-            && (update_available
-                || pinned_version.is_none()
-                || (cfg!(target_os = "macos") && host_app.is_none()))
-        {
-            DriverPhase::Installed
-        } else {
-            phase
-        };
+        let installed_version = receipt
+            .as_ref()
+            .filter(|_| installed)
+            .map(|r| r.engine_version.clone());
+        let engine = manifest
+            .as_ref()
+            .zip(receipt.as_ref())
+            .and_then(|(m, r)| self.selected_engine(m, r));
+        let incomplete = installed
+            && pinned_version.is_some()
+            && engine.is_none()
+            && (installed_version.is_none() || installed_version == pinned_version);
+        let update_available = installed
+            && pinned_version.is_some()
+            && (installed_version != pinned_version || incomplete);
+        let phase =
+            if incomplete && !matches!(phase, DriverPhase::Downloading | DriverPhase::Stopped) {
+                error.get_or_insert_with(|| REPAIR_ENGINE.into());
+                DriverPhase::Failed
+            } else if matches!(phase, DriverPhase::Ready)
+                && (update_available || pinned_version.is_none())
+            {
+                DriverPhase::Installed
+            } else {
+                phase
+            };
 
         DesktopUseStatus {
             product: strings::PRODUCT_NAME.to_string(),
@@ -229,7 +259,7 @@ impl DesktopUseManager {
                 phase,
                 progress,
                 error: error.map(|e| scrub_vendor(&e)),
-                engine_path: installed.then(|| self.engine_bin.display().to_string()),
+                engine_path: engine.map(|path| path.display().to_string()),
                 engine_version: installed_version.clone(),
                 installed,
             },
@@ -292,27 +322,33 @@ impl DesktopUseManager {
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("ATMOS_DESKTOP_USE_ENGINE_SOURCE").map(PathBuf::from));
         let host = host_app_path(&self.data_dir, &manifest);
-        let host_required = cfg!(target_os = "macos") && source.is_none();
-        if !force
-            && self.engine_bin.is_file()
-            && read_installed_version(&self.data_dir).as_ref() == Some(&manifest.engine_version)
-            && (!host_required
-                || match &host {
-                    Some(app) => install::installed_host_matches(app, &manifest)?,
-                    None => false,
-                })
-        {
-            if source.is_none() {
-                host::ensure_daemon(
-                    &self.require_engine()?,
-                    &self.socket_path(),
-                    host.as_deref(),
-                )?;
-                self.save_state(DriverPhase::Ready, None, None);
-            } else {
-                self.save_state(DriverPhase::Installed, None, None);
+        let wanted = if source.is_some() {
+            InstallSource::RawBinary
+        } else {
+            InstallSource::Archive
+        };
+        let existing = InstallReceipt::read(&self.data_dir)
+            .filter(|r| !force && r.source == Some(wanted))
+            .and_then(|receipt| {
+                let engine = self.selected_engine(&manifest, &receipt)?;
+                Some((receipt, engine))
+            });
+        if let Some((receipt, engine)) = existing {
+            let host_ok = match (wanted, host.as_deref()) {
+                (InstallSource::Archive, Some(app)) => {
+                    install::installed_host_matches(app, &manifest, &receipt)?
+                }
+                _ => true,
+            };
+            if host_ok {
+                if wanted == InstallSource::Archive {
+                    host::ensure_daemon(&engine, &self.socket_path(), host.as_deref())?;
+                    self.save_state(DriverPhase::Ready, None, None);
+                } else {
+                    self.save_state(DriverPhase::Installed, None, None);
+                }
+                return Ok(EnsureOutcome::AlreadyInstalled { path });
             }
-            return Ok(EnsureOutcome::AlreadyInstalled { path });
         }
 
         self.save_state(DriverPhase::Downloading, None, Some(0.0));
@@ -413,33 +449,43 @@ impl DesktopUseManager {
         self.status().driver
     }
 
-    pub fn require_engine(&self) -> Result<PathBuf, String> {
-        if self.engine_bin.is_file() {
-            let manifest = EngineManifest::load()?;
-            if read_installed_version(&self.data_dir).as_ref() != Some(&manifest.engine_version) {
-                return Err(
-                    "Control engine needs an update. Run atmos desktop-use driver ensure.".into(),
-                );
-            }
-            // Windows UIA and Linux Wayland helpers are relative to the serving binary.
-            // The canonical bin path remains available for CLI clients and raw test installs.
-            #[cfg(not(target_os = "macos"))]
-            if let Some(package) =
-                manifest.find_for_platform(crate::engine_manifest::current_platform())
-            {
-                let packaged = self
+    fn selected_engine(
+        &self,
+        manifest: &EngineManifest,
+        receipt: &InstallReceipt,
+    ) -> Option<PathBuf> {
+        if !self.engine_bin.is_file() || receipt.engine_version != manifest.engine_version {
+            return None;
+        }
+        match receipt.source? {
+            InstallSource::RawBinary => Some(self.engine_bin.clone()),
+            InstallSource::Archive => {
+                let entry = manifest.find_for_platform(current_platform())?;
+                if entry.host_app_inner_path.is_some() {
+                    // macOS uses the canonical wire client and the branded host's executable.
+                    install::resolve_host_serve_bin(&host_app_path(&self.data_dir, manifest)?)?;
+                    return Some(self.engine_bin.clone());
+                }
+                // Windows UIA and Linux Wayland helpers must stay next to the serving binary.
+                let path = self
                     .data_dir
                     .join("runtime")
                     .join(&manifest.engine_version)
-                    .join(&package.engine_inner_path);
-                if packaged.is_file() {
-                    return Ok(packaged);
-                }
+                    .join(&entry.engine_inner_path);
+                path.is_file().then_some(path)
             }
-            Ok(self.engine_bin.clone())
-        } else {
-            Err(ERR_ENGINE_NOT_INSTALLED.to_string())
+            InstallSource::Unknown => None,
         }
+    }
+
+    pub fn require_engine(&self) -> Result<PathBuf, String> {
+        if !self.engine_bin.is_file() {
+            return Err(ERR_ENGINE_NOT_INSTALLED.to_string());
+        }
+        let manifest = EngineManifest::load()?;
+        InstallReceipt::read(&self.data_dir)
+            .and_then(|receipt| self.selected_engine(&manifest, &receipt))
+            .ok_or_else(|| REPAIR_ENGINE.into())
     }
 
     /// Probe whether the control engine daemon is actually running.
@@ -592,16 +638,6 @@ fn capture_capability() -> CaptureCapability {
     }
 }
 
-fn read_installed_version(data_dir: &Path) -> Option<String> {
-    let bytes = fs::read(data_dir.join("installed.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value
-        .get("engine_version")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +769,163 @@ mod tests {
         assert_eq!(status.installed_version.as_deref(), Some("0.19.2"));
         assert!(status.update_available);
         assert_eq!(fs::read(engine).unwrap(), b"previous engine");
+    }
+
+    #[test]
+    fn untagged_and_unknown_sources_report_the_recorded_pin_and_offer_repair() {
+        let dir = tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        fs::write(&engine, b"canonical binary").unwrap();
+        let mgr = DesktopUseManager::with_paths(dir.path(), &engine);
+        let manifest = EngineManifest::embedded().unwrap();
+        for source in [serde_json::Value::Null, serde_json::json!("unknown-format")] {
+            let mut receipt = serde_json::json!({"engine_version": manifest.engine_version});
+            if !source.is_null() {
+                receipt["source"] = source;
+            }
+            fs::write(dir.path().join("installed.json"), receipt.to_string()).unwrap();
+            mgr.save_state(DriverPhase::Ready, None, None);
+            let status = mgr.status();
+            assert_eq!(
+                status.installed_version,
+                Some(manifest.engine_version.clone())
+            );
+            assert!(status.update_available);
+            assert_eq!(status.driver.phase, DriverPhase::Failed);
+            assert!(status.driver.engine_path.is_none());
+            assert_eq!(status.driver.error.as_deref(), Some(REPAIR_ENGINE));
+            assert_eq!(mgr.require_engine().unwrap_err(), REPAIR_ENGINE);
+            assert_eq!(
+                mgr.stop_driver().into_result().unwrap().phase,
+                DriverPhase::Stopped
+            );
+            assert!(mgr.status().update_available);
+            assert_eq!(mgr.require_engine().unwrap_err(), REPAIR_ENGINE);
+        }
+        // Older CLI raw installs already used this source marker.
+        let legacy_raw =
+            serde_json::json!({"engine_version": manifest.engine_version, "source": "raw_binary"});
+        fs::write(dir.path().join("installed.json"), legacy_raw.to_string()).unwrap();
+        assert_eq!(mgr.require_engine().unwrap(), engine);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_pin_raw_replacement_and_ordinary_package_retry_use_the_selected_engine() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::{
+            fs::{symlink, PermissionsExt},
+            net::UnixListener,
+        };
+        use std::process::Command;
+        const FIXTURE: &str = "ATMOS_TEST_INSTALL_SOURCE_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            let package = root.path().join("payload");
+            fs::create_dir(&package).unwrap();
+            let manifest_path = root.path().join("manifest.json");
+            let mut manifest = EngineManifest::embedded().unwrap();
+            let driver = package.join("driver");
+            let report = serde_json::json!({"driver_version": manifest.engine_version, "checks":[
+                {"name":"bundle_identity", "data":{"bundle_identifier":manifest.host_bundle_id,"identity_source":"current_process"}}
+            ]});
+            fs::write(&driver, format!("#!/bin/sh\nif [ \"$1\" = call ]; then echo '{report}'; else cat \"$(dirname \"$0\")/helper\"; fi\n")).unwrap();
+            fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(package.join("helper"), "packaged helper").unwrap();
+            // The private listener becomes reachable exactly when the package is published.
+            symlink(root.path().join("test.sock"), package.join("test-endpoint")).unwrap();
+            let archive = root.path().join("package.tar.gz");
+            assert!(Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(root.path())
+                .arg("payload")
+                .status()
+                .unwrap()
+                .success());
+            manifest.binaries = vec![crate::engine_manifest::BinaryEntry {
+                platform: current_platform().into(),
+                url: "https://invalid.example/package.tar.gz".into(),
+                sha256: hex::encode(Sha256::digest(fs::read(&archive).unwrap())),
+                archive_kind: "tar_gz".into(),
+                engine_inner_path: "payload/driver".into(),
+                host_app_inner_path: None,
+            }];
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","manager::tests::same_pin_raw_replacement_and_ordinary_package_retry_use_the_selected_engine"])
+                .env(FIXTURE, root.path())
+                .env(crate::engine_manifest::MANIFEST_ENV, manifest_path)
+                .env("ATMOS_DESKTOP_USE_ENGINE_ARCHIVE", archive)
+                .env("ATMOS_DESKTOP_USE_SKIP_DOWNLOAD", "1")
+                .env_remove("ATMOS_DESKTOP_USE_ENGINE_SOURCE").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(FIXTURE).unwrap());
+        let data = root.join("install");
+        let bin = data.join("bin/engine");
+        let mgr = DesktopUseManager::with_paths(&data, &bin);
+        let manifest = EngineManifest::load().unwrap();
+        let layout = install::download_and_install(&data, &bin, &manifest, |_| {}).unwrap();
+        let packaged = layout.runtime_dir.join("payload/driver");
+        let run_selected = || {
+            Command::new(mgr.require_engine().unwrap())
+                .output()
+                .unwrap()
+                .stdout
+        };
+        assert_eq!(mgr.require_engine().unwrap(), packaged);
+        assert_eq!(
+            mgr.status().driver.engine_path.as_deref(),
+            packaged.to_str()
+        );
+        assert_eq!(run_selected(), b"packaged helper");
+
+        fs::remove_file(&packaged).unwrap();
+        assert!(mgr.status().update_available);
+        assert_eq!(mgr.require_engine().unwrap_err(), REPAIR_ENGINE);
+        fs::copy(&bin, &packaged).unwrap();
+        let raw = root.join("raw");
+        write_test_engine(&raw);
+        assert!(matches!(
+            mgr.ensure_driver_from(true, Some(&raw)),
+            EnsureOutcome::Installed { .. }
+        ));
+        assert_eq!(mgr.require_engine().unwrap(), bin);
+        assert_eq!(mgr.status().driver.engine_path.as_deref(), bin.to_str());
+        assert!(String::from_utf8(run_selected())
+            .unwrap()
+            .contains(&manifest.engine_version));
+        assert!(packaged.is_file());
+
+        let archive = root.join("package.tar.gz");
+        let saved_archive = fs::read(&archive).unwrap();
+        fs::write(&archive, b"bad checksum").unwrap();
+        let EnsureOutcome::Failed { error } = mgr.ensure_driver(false) else {
+            panic!("expected failed package verification")
+        };
+        assert!(error.contains("checksum mismatch"), "{error}");
+        assert_eq!(mgr.require_engine().unwrap(), bin);
+        assert_eq!(fs::read(&bin).unwrap(), fs::read(raw).unwrap());
+
+        fs::write(&archive, saved_archive).unwrap();
+        let endpoint = packaged.with_file_name("test-endpoint");
+        fs::remove_file(&endpoint).unwrap();
+        symlink(&endpoint, mgr.socket_path()).unwrap();
+        let _listener = UnixListener::bind(root.join("test.sock")).unwrap();
+        assert!(matches!(
+            mgr.ensure_driver(false),
+            EnsureOutcome::Installed { .. }
+        ));
+        assert_eq!(mgr.status().driver.phase, DriverPhase::Ready);
+        assert_eq!(mgr.require_engine().unwrap(), packaged);
+        assert_eq!(run_selected(), b"packaged helper");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Desktop Use CLI reference
 
-All commands print JSON by default. Successful results are under `.result`. A drive result contains `action` and an inner `.result` for the driver response. Command failures exit nonzero and expose a machine-readable `.error.code`.
+After argument parsing, commands print JSON by default. Successful results are under `.result`. A drive result contains `action` and an inner `.result` for the driver response. Execution failures exit nonzero with a machine-readable `.error.code`. Clap prints help to stdout for `--help` and usage errors to stderr for invalid arguments.
 
 ## Status, installation and capture
 
@@ -34,7 +34,7 @@ atmos desktop-use drive screenshot --out /tmp/desktop.png
 | Window manipulation             | `drive window-frame --pid PID --window-id ID --x X --y Y --width W --height H`, `zoom` or `front`                                                   |
 | Other desktop commands          | `drive apps`, `launch`, `quit`, `menu`, `clipboard`, `screen`, `cursor`, `move`, `ax-tree` and `verify-state`                                       |
 
-Use `atmos desktop-use drive <command> --help` for the full argument list. `--session LABEL` on any drive command selects the session. `click`, `double-click`, `right-click`, `type`, `set-value`, `drag`, `scroll`, `hotkey` and `key` accept `--ui-tree-revision N`. Take the revision and element token from a recent snapshot of the intended window.
+Use `atmos desktop-use drive <command> --help` for the full argument list. `--session LABEL` on any drive command selects the session. `click`, `double-click`, `right-click`, `type`, `set-value`, `drag`, `scroll`, `hotkey` and `key` accept `--ui-tree-revision N`. Take the revision and element token from a recent snapshot of the intended window. Background typing, keys, hotkeys and scrolling without coordinates can target the current control in a process with `--pid PID`. For background pixel input, select an exact window.
 
 A full window read includes `elements` and `atmos_surface`, which summarizes accessibility coverage. Use tokens for accessible controls. For visually drawn content in a sparse or empty tree, inspect an exact-window screenshot. Incremental reads can return just changes. Keep the same query and bounds across related reads and preserve the new `snapshot_id`.
 
@@ -46,7 +46,7 @@ On macOS, `drive display create --session LABEL [--name NAME] [--width W] [--hei
 
 ## Cursor and border
 
-Use `drive click --agent-name NAME --status TEXT` to label the cursor during an action. `drive highlight --mode clear` clears the operation border. `prefs get`, `prefs set --operation-border false` and `prefs set --highlight-idle-ms 8000` control the border and its idle timeout. Window highlights follow the target’s z-order.
+Use `--agent-name NAME --status TEXT` to label the operation border after the driver accepts an action. The driver controls its session pointer during dispatch. With no window, background `drive move --x X --y Y` moves the session pointer in logical screen points. Pass `--delivery-mode foreground` to move the system pointer on the desktop. `drive highlight --mode clear` clears the operation border. `prefs get`, `prefs set --operation-border false` and `prefs set --highlight-idle-ms 8000` control the border and its idle timeout. Window highlights follow the target’s z-order.
 
 ## Paths and offline installation
 

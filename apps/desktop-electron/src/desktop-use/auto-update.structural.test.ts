@@ -37,11 +37,4 @@ describe("desktop-use engine auto-update", () => {
     expect(client).not.toContain("isPackagedElectron");
     expect(client).not.toContain("ATMOS_CLI_PATH");
   });
-
-  it("passes the Desktop icon to the installer before the host is signed", () => {
-    const client = readFileSync(join(root, "desktop-use/client.ts"), "utf8");
-    expect(client).toContain("resolveHostAppIconPath");
-    expect(client).toContain("ATMOS_DESKTOP_USE_HOST_ICON");
-    expect(client).not.toContain("ensureDesktopUseHostBranding");
-  });
 });

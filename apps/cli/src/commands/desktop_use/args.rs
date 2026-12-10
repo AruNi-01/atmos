@@ -104,13 +104,13 @@ pub enum DriveCommand {
     RightClick(ClickArgs),
     /// Drag from --from-x/y to --to-x/y (Phase 1).
     Drag(DragArgs),
-    /// Scroll (Phase 1).
+    /// Scroll a window, an element, or the focused scroller of an explicit background PID.
     Scroll(ScrollArgs),
-    /// Hotkey chord, e.g. --keys cmd,c (Phase 1).
+    /// Send a key chord to a window, element, or the focused control of a background PID.
     Hotkey(HotkeyArgs),
-    /// Single key press (Phase 1).
+    /// Send a key to a window, element, or the focused control of a background PID.
     Key(KeyArgs),
-    /// Move cursor (Phase 1).
+    /// Move the session cursor. An explicit desktop foreground move uses the OS pointer.
     Move(MoveArgs),
     /// List apps (Phase 1).
     Apps,
@@ -132,7 +132,7 @@ pub enum DriveCommand {
     /// Lightweight desktop accessibility tree (Phase 1).
     #[command(name = "ax-tree")]
     AxTree,
-    /// Type text (requires control engine).
+    /// Type into a window, element, or the focused control of an explicit background PID.
     Type(TypeArgs),
     /// Verify engine is live (list windows).
     Verify,
@@ -259,6 +259,7 @@ pub struct ScrollArgs {
     pub x: Option<i32>,
     #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
+    /// Background scrolling without coordinates can target this process's focused control.
     #[arg(long)]
     pub pid: Option<i32>,
     #[arg(long)]
@@ -279,10 +280,14 @@ pub struct HotkeyArgs {
     /// Comma-separated keys, e.g. cmd,c or ctrl,shift,t
     #[arg(long)]
     pub keys: String,
+    /// Target this process's focused control in background mode.
     #[arg(long)]
     pub pid: Option<i32>,
     #[arg(long)]
     pub window_id: Option<i64>,
+    /// Target an element from a recent window-state read.
+    #[arg(long)]
+    pub element_token: Option<String>,
     #[arg(long, default_value = "background")]
     pub delivery_mode: String,
 }
@@ -293,10 +298,14 @@ pub struct KeyArgs {
     pub guard: RevisionGuard,
     #[arg(long)]
     pub key: String,
+    /// Target this process's focused control in background mode.
     #[arg(long)]
     pub pid: Option<i32>,
     #[arg(long)]
     pub window_id: Option<i64>,
+    /// Target an element from a recent window-state read.
+    #[arg(long)]
+    pub element_token: Option<String>,
     #[arg(long, default_value = "background")]
     pub delivery_mode: String,
 }
@@ -313,8 +322,9 @@ pub struct MoveArgs {
     pub x: i32,
     #[arg(long, allow_negative_numbers = true)]
     pub y: i32,
-    #[arg(long, default_value = "png")]
-    pub coord_space: String,
+    /// Defaults to screen points for an unscoped background session cursor, or PNG pixels for a window or foreground desktop.
+    #[arg(long)]
+    pub coord_space: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -470,6 +480,7 @@ pub struct TypeArgs {
     pub x: Option<i32>,
     #[arg(long, allow_negative_numbers = true)]
     pub y: Option<i32>,
+    /// Background typing without coordinates can target this process's focused control.
     #[arg(long)]
     pub pid: Option<i32>,
     #[arg(long)]

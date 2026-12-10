@@ -35,20 +35,17 @@ pub use types::{
 use backends::BrowserBackend;
 use errors::{fail_with_recovery, recovery_for, BROWSER_DOWNLOAD_DENIED};
 
-/// Dispatch a browser-use request to the selected backend.
-pub fn execute(mut req: BrowserRequest) -> BrowserResult {
-    let binding_id = req.binding_id.clone();
-    let target_explicit = req
-        .target_id
-        .as_ref()
-        .is_some_and(|value| !value.trim().is_empty());
+fn apply_scoped_binding(req: &mut BrowserRequest) -> Option<types::ResolvedFrom> {
+    req.target_id.take_if(|id| id.trim().is_empty());
+    req.tab_id.take_if(|id| id.trim().is_empty());
+    let target_explicit = req.target_id.is_some();
     let mut applied = binding::apply_binding_defaults(
         req.backend,
         req.backend_explicit,
         req.target_id.clone(),
         req.tab_id.clone(),
         req.session.clone(),
-        binding_id.as_deref(),
+        req.binding_id.as_deref(),
     );
     // Embedded `state` without an explicit target must hit last-active / ensure.
     // Injecting the stored id would pin the old tab and skip pick handoff.
@@ -72,8 +69,13 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
     req.target_id = applied.target_id;
     req.tab_id = applied.tab_id;
     req.session = applied.session_id;
-    let resolved_from = applied.resolved_from;
+    applied.resolved_from
+}
 
+/// Dispatch a browser-use request to the selected backend.
+pub fn execute(mut req: BrowserRequest) -> BrowserResult {
+    let binding_id = req.binding_id.clone();
+    let resolved_from = apply_scoped_binding(&mut req);
     if req.action == BrowserAction::Download {
         match download::resolve_download_dir(req.download_dir.as_deref()) {
             Ok(dir) => req.download_dir = Some(dir),
@@ -131,6 +133,27 @@ pub fn build_embedded_body(req: &BrowserRequest) -> Result<serde_json::Value, St
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn whitespace_ids_in_an_explicit_native_window_start_a_fresh_bind() {
+        let mut req = BrowserRequest {
+            backend: BrowserBackendKind::External,
+            backend_explicit: true,
+            binding_id: Some("native-blank-id-regression".into()),
+            action: BrowserAction::State,
+            pid: Some(21),
+            window_id: Some(9),
+            target_id: Some(" ".into()),
+            tab_id: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(apply_scoped_binding(&mut req).is_none());
+        assert!(req.target_id.is_none() && req.tab_id.is_none());
+        let (_, args) = backends::external::build_tool_call(&req).unwrap();
+        assert_eq!(args["pid"], 21);
+        assert_eq!(args["window_id"], 9);
+        assert!(args.get("tab_id").is_none());
+    }
 
     #[test]
     fn embedded_without_host_fails_closed() {

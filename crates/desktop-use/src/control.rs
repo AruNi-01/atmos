@@ -165,6 +165,16 @@ pub struct DriveRequest {
     pub agent_name: Option<String>,
 }
 
+impl DriveRequest {
+    pub(crate) fn moves_only_overlay(&self) -> bool {
+        self.action == DriveAction::MoveCursor
+            && self.pid.is_none()
+            && self.window_id.is_none()
+            && self.delivery_mode.as_deref().unwrap_or("background") == "background"
+            && self.coord_space == CoordSpace::Points
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriveResult {
     pub ok: bool,
@@ -311,6 +321,21 @@ pub fn drive(manager: &DesktopUseManager, req: DriveRequest) -> DriveResult {
     if req.action == DriveAction::Highlight {
         return run_highlight(&req, action_name);
     }
+    if req.action == DriveAction::SessionEnd {
+        return run_session_end(manager, &req, action_name);
+    }
+    // A window handle alone needs a read-only owner lookup. All other calls
+    // can validate their arguments before starting or contacting the engine.
+    let prepared = if req.action == DriveAction::Screenshot
+        || (req.window_id.is_some() && req.pid.is_none())
+    {
+        None
+    } else {
+        match crate::drive_tools::build_engine_call(&req) {
+            Ok(call) => Some(call),
+            Err(message) => return DriveResult::err(action_name, DriveError::InvalidArgs(message)),
+        }
+    };
     let engine = match manager.require_engine() {
         Ok(engine) => engine,
         Err(message) if message == ERR_ENGINE_NOT_INSTALLED => {
@@ -328,8 +353,7 @@ pub fn drive(manager: &DesktopUseManager, req: DriveRequest) -> DriveResult {
     }
     match req.action {
         DriveAction::Screenshot => screenshot_via_engine(manager, &engine, &req, action_name),
-        DriveAction::SessionEnd => run_session_end(manager, &engine, &req, action_name),
-        _ => run_engine(manager, &engine, &req, action_name),
+        _ => run_engine(manager, &engine, &req, action_name, prepared),
     }
 }
 
@@ -370,6 +394,7 @@ fn action_needs_screen_recording(req: &DriveRequest) -> bool {
                 | DriveAction::Screenshot
                 | DriveAction::MoveCursor
         )
+        && !req.moves_only_overlay()
 }
 
 /// Fail fast with a structured grant hint when the host lacks Screen Recording.
@@ -411,7 +436,6 @@ atmos desktop-use driver grant-permissions --target all",
 
 fn run_session_end(
     manager: &DesktopUseManager,
-    engine: &Path,
     req: &DriveRequest,
     action_name: &str,
 ) -> DriveResult {
@@ -421,18 +445,36 @@ fn run_session_end(
             DriveError::InvalidArgs("session-end requires a session name".into()),
         );
     };
+    // The default session owns the shared border. Its local teardown is
+    // independent of the engine, including a missing or superseded install.
+    let cleared =
+        sid == DEFAULT_DRIVE_SESSION && crate::highlight::clear_highlight_in(manager.data_dir()).ok;
+    let engine = match manager.require_engine() {
+        Ok(engine) => engine,
+        Err(message) => {
+            let error = if message == ERR_ENGINE_NOT_INSTALLED {
+                DriveError::EngineNotInstalled
+            } else {
+                DriveError::EngineFailed(message)
+            };
+            let mut failure = DriveResult::err(action_name, error);
+            failure.result =
+                Some(json!({"session":sid,"session_ended":false,"highlight_cleared":cleared}));
+            return failure;
+        }
+    };
     let socket = manager.socket_path();
     let args = json!({ "session": sid });
-    let end = host::ensure_daemon(engine, &socket, manager.host_app_path().as_deref())
-        .and_then(|()| call_session_tool(manager, engine, &socket, "end_session", &args));
+    let end = host::ensure_daemon(&engine, &socket, manager.host_app_path().as_deref())
+        .and_then(|()| call_session_tool(manager, &engine, &socket, "end_session", &args));
     match end {
         Ok(payload) => {
             if let Some(failed) = drive_failure(action_name, &payload) {
                 return failed;
             }
-            // Named sessions own separate driver cursors. The Atmos border is
-            // shared across clients and expires with the operation's idle timer.
-            let cleared = sid == DEFAULT_DRIVE_SESSION && crate::highlight::clear_highlight().ok;
+            if let Err(error) = crate::engine_protocol::confirm_session_end(&payload, &sid) {
+                return DriveResult::err(action_name, DriveError::EngineFailed(error));
+            }
             DriveResult::ok_result(
                 action_name,
                 json!({
@@ -860,6 +902,7 @@ fn convert_points(
     args: &mut serde_json::Value,
 ) -> Result<Option<serde_json::Value>, String> {
     if req.coord_space != CoordSpace::Points
+        || req.moves_only_overlay()
         || args.get("element_token").is_some()
         || !matches!(
             req.action,
@@ -1017,6 +1060,7 @@ fn run_engine(
     engine: &Path,
     req: &DriveRequest,
     action_name: &str,
+    prepared: Option<(&'static str, serde_json::Value)>,
 ) -> DriveResult {
     let socket = manager.socket_path();
     let host_app = manager.host_app_path();
@@ -1038,12 +1082,13 @@ fn run_engine(
         }
     }
 
-    let (tool, mut args) = match crate::drive_tools::build_engine_call(&req_for_call) {
-        Ok(v) => v,
-        Err(msg) => {
-            return DriveResult::err(action_name, DriveError::InvalidArgs(msg));
-        }
-    };
+    let (tool, mut args) =
+        match prepared.map_or_else(|| crate::drive_tools::build_engine_call(&req_for_call), Ok) {
+            Ok(v) => v,
+            Err(msg) => {
+                return DriveResult::err(action_name, DriveError::InvalidArgs(msg));
+            }
+        };
 
     inject_session(&mut args, session.as_deref());
     if let Some(sid) = &session {
@@ -1062,6 +1107,8 @@ fn run_engine(
             if let Some(failed) = drive_failure(action_name, &v) {
                 return failed;
             }
+            // Only the native result can validate a token, revision, app
+            // readiness, and the final dispatch. Refusals leave chrome untouched.
             let highlight_meta = if crate::drive_tools::wants_action_highlight(&req_for_call, &args)
             {
                 apply_action_highlight(engine, &socket, &req_for_call, action_name)
@@ -1103,6 +1150,8 @@ mod tests {
                 action: DriveAction::Click,
                 x: Some(1),
                 y: Some(2),
+                pid: Some(42),
+                window_id: Some(7),
                 ..Default::default()
             },
         );
@@ -1138,6 +1187,82 @@ mod tests {
             assert!(res.error.unwrap().contains("driver ensure"));
             assert!(res.capture.is_none());
         }
+    }
+
+    #[test]
+    fn session_end_clears_only_the_default_border_even_without_a_usable_engine() {
+        let dir = tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        let manager = DesktopUseManager::with_paths(dir.path(), &engine);
+        let border = dir.path().join("highlight.json");
+        for expected in ["control_engine_not_installed", "control_engine_failed"] {
+            std::fs::write(&border, b"{}").unwrap();
+            for session in [Some("other".into()), None] {
+                let default = session.is_none();
+                let res = drive(
+                    &manager,
+                    DriveRequest {
+                        action: DriveAction::SessionEnd,
+                        session,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(res.error_code.as_deref(), Some(expected));
+                let detail = res.result.unwrap();
+                assert_eq!(detail["highlight_cleared"], default);
+                assert_eq!(detail["session_ended"], false);
+                assert_eq!(border.is_file(), !default);
+            }
+            std::fs::write(&engine, []).unwrap();
+        }
+    }
+
+    #[test]
+    fn bad_input_and_bad_batch_are_reported_before_install_or_session_start() {
+        let dir = tempdir().unwrap();
+        let manager = DesktopUseManager::with_paths(dir.path(), dir.path().join("missing"));
+        for req in [
+            DriveRequest {
+                action: DriveAction::PressKey,
+                key: Some("enter".into()),
+                ..Default::default()
+            },
+            DriveRequest {
+                action: DriveAction::RunSteps,
+                steps: vec![json!({"move_cursor":{"x":2,"y":3}})],
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                drive(&manager, req).error_code.as_deref(),
+                Some("invalid_args")
+            );
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn session_overlay_uses_logical_points_without_screen_recording_or_capture() {
+        let req = DriveRequest {
+            action: DriveAction::MoveCursor,
+            x: Some(-140),
+            y: Some(80),
+            coord_space: CoordSpace::Points,
+            session: Some("browser".into()),
+            ..Default::default()
+        };
+        assert!(!action_needs_screen_recording(&req));
+        let (tool, mut args) = crate::build_engine_call(&req).unwrap();
+        inject_session(&mut args, session_id(&req).as_deref());
+        let absent = Path::new("/unused-by-overlay-move");
+        assert!(convert_points(absent, absent, &req, &mut args)
+            .unwrap()
+            .is_none());
+        assert_eq!(tool, "move_cursor");
+        assert_eq!(
+            args,
+            json!({"x":-140,"y":80,"session":"browser","delivery_mode":"background"})
+        );
     }
 
     #[test]

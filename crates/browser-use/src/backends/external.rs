@@ -429,13 +429,17 @@ fn finish_browser_state(
     let state_error = |code, message: &str| {
         fail_with_recovery("state", "external", code, message, recovery_for(code))
     };
+    let mut selected = req.target_id.clone().zip(req.tab_id.clone());
     if result["mode"] == "bind" {
-        let target = result["target_id"].as_str().ok_or_else(|| {
-            state_error(
-                BROWSER_SETUP_REQUIRED,
-                "The bound window has no browser target ID.",
-            )
-        })?;
+        let target = result["target_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                state_error(
+                    BROWSER_SETUP_REQUIRED,
+                    "The bound window has no browser target ID.",
+                )
+            })?;
         let tabs = result["tabs"]
             .as_array()
             .ok_or_else(|| state_error(BROWSER_SETUP_REQUIRED, "The bound window has no tabs."))?;
@@ -446,11 +450,12 @@ fn finish_browser_state(
                 active.next().filter(|_| active.next().is_none())
             }
         }
-        .and_then(|tab| tab["tab_id"].as_str());
+        .and_then(|tab| tab["tab_id"].as_str().filter(|s| !s.trim().is_empty()));
         let Some(tab) = tab else {
             let ids = tabs
                 .iter()
                 .filter_map(|row| row["tab_id"].as_str())
+                .filter(|id| !id.trim().is_empty())
                 .collect::<Vec<_>>();
             let mut error = if ids.is_empty() {
                 state_error(
@@ -466,6 +471,7 @@ fn finish_browser_state(
         };
         let args = snapshot_args(req, &session_id(req), target, tab)
             .map_err(|e| state_error(BROWSER_INVALID_ARGS, &e))?;
+        selected = Some((target.to_owned(), tab.to_owned()));
         result = snapshot(&args)
             .map_err(|e| map_engine_failure("state", "external", &json!({"error":e}), &e))?;
         if let Some(message) = desktop_use::engine_protocol::engine_payload_is_failure(&result) {
@@ -477,6 +483,17 @@ fn finish_browser_state(
             BROWSER_SETUP_REQUIRED,
             "The engine did not return a page snapshot.",
         ));
+    }
+    if let Some((target, tab)) = selected {
+        for (key, expected) in [("target_id", target), ("tab_id", tab)] {
+            if result[key]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty() && id != expected)
+            {
+                return Err(state_error(BROWSER_SETUP_REQUIRED, "The snapshot belongs to a different browser tab. Bind the intended window again."));
+            }
+            result[key] = json!(expected);
+        }
     }
     result["elements"] = result["refs"].clone();
     if result.pointer("/snapshot/format") == Some(&json!("semantic_v2")) {
@@ -605,29 +622,26 @@ impl BrowserBackend for ExternalBackend {
             }
         }
 
-        // Desktop Use-class chrome only when we have a native window to bound.
-        // APP-052: do not couple page actions to a guessed operation border.
-        if req.window_id.is_some()
-            && crate::chrome::wants_action_chrome(req.action, req.element_ref.as_deref())
-        {
-            let bounds = req.window_id.and_then(crate::chrome::resolve_window_bounds);
-            if let Some(target) = crate::chrome::chrome_target_for_request(
-                req.action,
-                Some(session.clone()),
-                req.window_id,
-                req.pid,
-                bounds,
-                None,
-            ) {
-                let _ = crate::chrome::show_browser_action_chrome(&target);
-            }
-        }
-
         match host::call_tool(&engine, &socket, tool, &args) {
             Ok(mut v) => {
                 if let Some(fail_msg) = desktop_use::engine_protocol::engine_payload_is_failure(&v)
                 {
                     return map_engine_failure(action, backend, &v, &fail_msg);
+                }
+                if crate::chrome::wants_action_chrome(req.action, req.element_ref.as_deref()) {
+                    let bounds = req.window_id.and_then(crate::chrome::resolve_window_bounds);
+                    if let Some(target) = bounds.and_then(|bounds| {
+                        crate::chrome::chrome_target_for_request(
+                            req.action,
+                            Some(session.clone()),
+                            req.window_id,
+                            req.pid,
+                            Some(bounds),
+                            None,
+                        )
+                    }) {
+                        let _ = crate::chrome::show_browser_action_chrome(&target);
+                    }
                 }
                 if req.action == BrowserAction::Prepare {
                     enrich_prepare_result(&mut v, req.pid);
@@ -704,12 +718,26 @@ mod tests {
         };
         let out = finish_browser_state(&req, bind.clone(), |args| {
             assert_eq!(args, &json!({"session":"browser-qa","target_id":"win","tab_id":"two","snapshot_format":"semantic_v2","query":"Save","include_screenshot":true}));
-            Ok(json!({"mode":"snapshot","target_id":"win","tab_id":"two","snapshot_id":"p2","refs":[{"ref":"p2:0"}],"truncated":false}))
+            Ok(json!({"mode":"snapshot","snapshot_id":"p2","refs":[{"ref":"p2:0"}],"truncated":false}))
         }).unwrap();
         assert_eq!(out["elements"][0]["ref"], "p2:0");
         assert_eq!(out["snapshot_format"], "dom_refs_v1");
+        let mut envelope = BrowserResult {
+            result: Some(out),
+            ..Default::default()
+        };
+        crate::binding::fill_result_ids(&mut envelope);
+        assert_eq!(envelope.target_id.as_deref(), Some("win"));
+        assert_eq!(envelope.tab_id.as_deref(), Some("two"));
+        assert!(finish_browser_state(&req, bind.clone(), |_| Ok(
+            json!({"mode":"snapshot","refs":[],"tab_id":"other"})
+        ))
+        .is_err());
         bind["tabs"][1]["active"] = json!(false);
         let error = finish_browser_state(&req, bind, |_| panic!("ambiguous tab")).unwrap_err();
         assert_eq!(error.error_code.as_deref(), Some(BROWSER_AMBIGUOUS_TARGET));
+        let empty = json!({"mode":"bind","target_id":"win","tabs":[{"tab_id":" "}]});
+        let error = finish_browser_state(&req, empty, |_| panic!("blank tab id")).unwrap_err();
+        assert_eq!(error.error_code.as_deref(), Some(BROWSER_SETUP_REQUIRED));
     }
 }

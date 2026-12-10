@@ -440,6 +440,10 @@ fn input_call(req: &DriveRequest, delivery: &str) -> Result<(&'static str, Value
         _ => unreachable!(),
     };
     let flat_window = matches!(tool, "double_click" | "right_click" | "set_value");
+    let process_focus = matches!(tool, "type_text" | "press_key" | "hotkey" | "scroll")
+        && req.x.is_none()
+        && req.y.is_none()
+        && delivery == "background";
     match (req.pid, req.window_id) {
         (Some(pid), Some(wid)) if pid > 0 && wid > 0 => {
             if flat_window {
@@ -453,8 +457,21 @@ fn input_call(req: &DriveRequest, delivery: &str) -> Result<(&'static str, Value
             // caller-supplied PID so the driver detects conflicting targets.
             inject_target(&mut args, req);
         }
+        (Some(pid), None) if pid > 0 && process_focus => {
+            if req.ui_tree_revision.is_some() {
+                return Err("--ui-tree-revision requires a window or element token".into());
+            }
+            args["pid"] = json!(pid);
+        }
+        (None, None) if req.moves_only_overlay() => {} // Native screen-point session cursor.
         (None, None) if !flat_window => {
             if delivery != "foreground" {
+                if process_focus {
+                    return Err(format!("background {tool} requires --pid for the focused control of that process, --pid and --window-id for a window, or --element-token"));
+                }
+                if tool == "move_cursor" {
+                    return Err("a background cursor move without a window takes logical screen points; use --coord-space points".into());
+                }
                 return Err(format!("{tool} against the desktop requires --delivery-mode foreground; use --pid and --window-id for background input"));
             }
             if req.ui_tree_revision.is_some() {
@@ -565,6 +582,44 @@ mod tests {
         assert!(args.get("scope").is_none());
         assert_eq!(args["x"], 10);
         assert_eq!(args["delivery_mode"], "foreground");
+    }
+
+    #[test]
+    fn background_non_pixel_input_can_address_a_process_focused_control() {
+        for action in [
+            DriveAction::Type,
+            DriveAction::PressKey,
+            DriveAction::Hotkey,
+            DriveAction::Scroll,
+        ] {
+            let mut req = DriveRequest {
+                action,
+                pid: Some(871),
+                text: Some("fixture".into()),
+                key: Some("return".into()),
+                keys: Some(json!(["shift", "tab"])),
+                direction: Some("down".into()),
+                ..Default::default()
+            };
+            let (_, args) = build_engine_call(&req).unwrap();
+            assert_eq!(args["pid"], 871);
+            assert_eq!(args["delivery_mode"], "background");
+            assert!(
+                args.get("target").is_none()
+                    && args.get("window_id").is_none()
+                    && args.get("scope").is_none()
+            );
+            req.ui_tree_revision = Some(7);
+            assert!(build_engine_call(&req).unwrap_err().contains("revision"));
+            req.ui_tree_revision = None;
+            req.x = Some(2);
+            req.y = Some(5);
+            assert!(build_engine_call(&req).is_err());
+            req.x = None;
+            req.y = None;
+            req.pid = None;
+            assert!(build_engine_call(&req).unwrap_err().contains("--pid"));
+        }
     }
 
     #[test]

@@ -7458,7 +7458,7 @@
         },
         "visibility": {
           "title": "视觉反馈",
-          "description": "Desktop Use 操作时的屏幕提示——当前支持描边，后续可扩展光标下方内容等。"
+          "description": "会话光标指示 Desktop Use 的操作位置。操作成功后，描边标出目标区域。"
         }
       },
       "engine": {
@@ -7535,7 +7535,7 @@
       },
       "border": {
         "title": "操作描边",
-        "description": "Desktop Use 操作目标窗口或桌面时显示描边提示。"
+        "description": "在 Desktop Use 刚刚完成操作的窗口或桌面周围显示描边。"
       },
       "permissions": {
         "title": "权限",

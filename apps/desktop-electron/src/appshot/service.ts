@@ -252,21 +252,14 @@ export async function resolveAppShotPermissionFlags(): Promise<AppShotResolvedPe
     const st = await client.desktopUseStatus();
     if (!st?.driver?.installed) return base;
 
-    const doctor = (await client.desktopUseDoctor()) as {
-      engine_installed?: boolean;
-      accessibility?: boolean | null;
-      screen_recording?: boolean | null;
-      host_app_name?: string | null;
-    };
-    if (!doctor?.engine_installed) return base;
-
-    const hostName =
-      (typeof doctor.host_app_name === "string" && doctor.host_app_name.trim()) ||
-      "Atmos Desktop Use";
+    // AppShot checks permission state at boot. A stopped engine stays stopped.
+    const { check } = await client.desktopUseDriverCheck();
+    if (!check.installed) return base;
+    const hostName = st.host_app_name?.trim() || "Atmos Desktop Use";
     return {
       // Dual-shift runs inside host serve (inject) — host Accessibility only.
-      accessibility: doctor.accessibility === true,
-      screenRecording: doctor.screen_recording === true,
+      accessibility: check.accessibility === true,
+      screenRecording: check.screen_recording === true,
       accessibilityProduct: hostName,
       screenRecordingProduct: hostName,
       hostEngineInstalled: true,

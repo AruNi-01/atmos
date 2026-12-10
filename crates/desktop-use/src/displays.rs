@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,7 +39,56 @@ fn socket_generation(socket: &Path) -> Result<(u64, u64, u128), String> {
 }
 
 fn display_id(value: &Value) -> Option<u32> {
-    u32::try_from(value.get("display_id")?.as_u64()?).ok()
+    u32::try_from(value.get("display_id")?.as_u64()?)
+        .ok()
+        .filter(|id| *id > 0)
+}
+
+fn save_owners(dir: &Path, state: &DisplayOwners) -> Result<(), String> {
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer(file.as_file_mut(), state).map_err(|e| e.to_string())?;
+    file.persist(dir.join("display-owners.json"))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// Only the native session can safely reclaim a display whose ID or serial
+// could not be established. Its other resources are released as well.
+fn close_unattributed_create(
+    dir: &Path,
+    socket: &Path,
+    state: &mut DisplayOwners,
+    session: &str,
+    reason: &str,
+    invoke: &impl Fn(&str, &Value) -> Result<Value, String>,
+) -> String {
+    if socket_generation(socket).ok() != Some(state.socket) {
+        return format!(
+            "{reason}. The display daemon changed or disappeared before session cleanup."
+        );
+    }
+    let end = invoke("end_session", &json!({"session":session})).and_then(|reply| {
+        if let Some(error) = crate::engine_protocol::engine_payload_is_failure(&reply) {
+            return Err(error);
+        }
+        crate::engine_protocol::confirm_session_end(&reply, session)
+    });
+    if let Err(error) = end {
+        return format!("{reason}. Cleanup of display session {session:?} failed: {error}");
+    }
+    if socket_generation(socket).ok() != Some(state.socket) {
+        return format!(
+            "{reason}. The display daemon changed during cleanup of session {session:?}."
+        );
+    }
+    let before = state.owners.len();
+    state.owners.retain(|_, owner| owner.session != session);
+    if before != state.owners.len() {
+        if let Err(error) = save_owners(dir, state) {
+            return format!("{reason}. Session {session:?} ended, but clearing its display records failed: {error}");
+        }
+    }
+    format!("{reason}. Session {session:?} ended and released its resources.")
 }
 
 pub(crate) fn call(
@@ -106,7 +155,20 @@ fn call_with_serial(
             json!({ "code": "display_not_owned", "message": "This session does not own that display." }),
         );
     }
-    let mut result = invoke(tool, args)?;
+    let mut result = match invoke(tool, args) {
+        Ok(result) => result,
+        Err(error) if op == "create" => {
+            return Err(close_unattributed_create(
+                dir,
+                socket,
+                &mut state,
+                session,
+                &format!("Display creation was not confirmed: {error}"),
+                &invoke,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if crate::engine_protocol::engine_failure_code(&result).is_some() {
         return Ok(result);
     }
@@ -115,11 +177,37 @@ fn call_with_serial(
     }
     match op {
         "create" => {
-            let id = display_id(&result).ok_or("Created display has no identifier.")?;
-            let serial = serial_for(id);
+            let Some(id) = display_id(&result) else {
+                return Err(close_unattributed_create(
+                    dir,
+                    socket,
+                    &mut state,
+                    session,
+                    "Created display has no identifier",
+                    &invoke,
+                ));
+            };
+            let mut serial = serial_for(id);
+            // WindowServer can publish a new display shortly after create returns.
+            for _ in 0..3 {
+                if serial != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                if socket_generation(socket)? != generation {
+                    return Err("Display daemon changed while identifying its new display.".into());
+                }
+                serial = serial_for(id);
+            }
             if serial == 0 {
-                // Native session teardown reclaims it if it still exists.
-                return Err("Created display has no verifiable serial number.".into());
+                return Err(close_unattributed_create(
+                    dir,
+                    socket,
+                    &mut state,
+                    session,
+                    "Created display has no verifiable serial number",
+                    &invoke,
+                ));
             }
             state.owners.insert(
                 id,
@@ -143,6 +231,7 @@ fn call_with_serial(
             return Ok(result);
         }
         "end_session" => {
+            crate::engine_protocol::confirm_session_end(&result, session)?;
             let before = state.owners.len();
             state.owners.retain(|_, owner| owner.session != session);
             if state.owners.len() == before {
@@ -154,13 +243,7 @@ fn call_with_serial(
 
     // Rename on the same filesystem, under the lock, so an interrupted write
     // cannot partially replace another session's ownership record.
-    let persist = || -> Result<(), String> {
-        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        serde_json::to_writer(file.as_file_mut(), &state).map_err(|e| e.to_string())?;
-        file.persist(&path).map_err(|e| e.to_string())?;
-        Ok(())
-    };
-    if let Err(error) = persist() {
+    if let Err(error) = save_owners(dir, &state) {
         let still_ours = |id| {
             state
                 .owners
@@ -239,7 +322,7 @@ mod tests {
             "end_session",
             &json!({"session":"first"}),
             serial,
-            |_, _| Ok(json!({"ended":true})),
+            |_, _| Ok(json!({"active":false,"session":"first"})),
         )
         .unwrap();
         assert!(list("first")["displays"].as_array().unwrap().is_empty());
@@ -302,33 +385,145 @@ mod tests {
     }
 
     #[test]
-    fn registration_failure_never_removes_an_unknown_or_reused_display() {
-        for initial in [0, 7001] {
+    fn registration_failure_never_removes_a_reused_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let _daemon = UnixListener::bind(&socket).unwrap();
+        let serial = Cell::new(7001);
+        let error = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &json!({"action":"create","session":"work"}),
+            |_| serial.replace(7002),
+            |_, args| {
+                assert_eq!(
+                    args["action"], "create",
+                    "reused display must remain intact"
+                );
+                fs::create_dir(dir.path().join("display-owners.json")).unwrap();
+                Ok(json!({"display_id":71}))
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Saving display ownership"));
+    }
+
+    #[test]
+    fn create_allows_windowserver_time_to_publish_the_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let _daemon = UnixListener::bind(&socket).unwrap();
+        let serial = Cell::new(0);
+        let result = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &json!({"action":"create","session":"work"}),
+            |_| serial.replace(73),
+            |tool, _| {
+                assert_eq!(tool, "agent_display");
+                Ok(json!({"display_id":15}))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["display_id"], 15);
+    }
+
+    #[test]
+    fn only_confirmed_teardown_after_incomplete_create_drops_the_owners_records() {
+        for (create, end, should_clear) in [
+            (json!({}), json!({"session":"owner","active":false}), true),
+            (
+                json!({"display_id":15}),
+                json!({"session":"owner","active":false}),
+                true,
+            ),
+            (json!({}), json!({"code":"session_cleanup_partial"}), false),
+            (json!({}), json!({"active":false,"session":"peer"}), false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("test.sock");
             let _daemon = UnixListener::bind(&socket).unwrap();
-            let serial = Cell::new(initial);
+            for (session, id) in [("owner", 8), ("peer", 9)] {
+                call_with_serial(
+                    dir.path(),
+                    &socket,
+                    "agent_display",
+                    &json!({"action":"create","session":session}),
+                    |_| 61,
+                    |_, _| Ok(json!({"display_id":id})),
+                )
+                .unwrap();
+            }
+            let ended = Cell::new(false);
             let error = call_with_serial(
                 dir.path(),
                 &socket,
                 "agent_display",
-                &json!({"action":"create","session":"work"}),
-                |_| serial.replace(7002),
-                |_, args| {
-                    assert_eq!(
-                        args["action"], "create",
-                        "reused display must remain intact"
-                    );
-                    fs::create_dir(dir.path().join("display-owners.json")).unwrap();
-                    Ok(json!({"display_id":71}))
+                &json!({"action":"create","session":"owner"}),
+                |_| 0,
+                |tool, args| match tool {
+                    "agent_display" => {
+                        assert_eq!(args["action"], "create");
+                        Ok(create.clone())
+                    }
+                    "end_session" => {
+                        assert_eq!(args["session"], "owner");
+                        assert!(!ended.replace(true));
+                        Ok(end.clone())
+                    }
+                    _ => unreachable!(),
                 },
             )
             .unwrap_err();
-            if initial == 0 {
-                assert!(error.contains("verifiable serial"));
-            } else {
-                assert!(error.contains("Saving display ownership"));
-            }
+            assert!(ended.get());
+            assert_eq!(error.contains("ended and released"), should_clear);
+            let saved: DisplayOwners = serde_json::from_reader(
+                File::open(dir.path().join("display-owners.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved.owners.contains_key(&8), !should_clear);
+            assert_eq!(saved.owners[&9].session, "peer");
         }
+    }
+
+    #[test]
+    fn native_refusal_and_replaced_daemon_do_not_end_a_session_or_replay_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let _daemon = UnixListener::bind(&socket).unwrap();
+        let args = json!({"action":"create","session":"work"});
+        let refused = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &args,
+            |_| 0,
+            |tool, _| {
+                assert_eq!(tool, "agent_display");
+                Ok(json!({"code":"invalid_size"}))
+            },
+        )
+        .unwrap();
+        assert_eq!(refused["code"], "invalid_size");
+        let sent = Cell::new(false);
+        let replacement = std::cell::RefCell::new(None);
+        let error = call_with_serial(
+            dir.path(),
+            &socket,
+            "agent_display",
+            &args,
+            |_| 0,
+            |tool, _| {
+                assert_eq!(tool, "agent_display");
+                assert!(!sent.replace(true));
+                fs::remove_file(&socket).unwrap();
+                replacement.replace(Some(UnixListener::bind(&socket).unwrap()));
+                Err("connection lost".into())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("daemon changed"));
     }
 }

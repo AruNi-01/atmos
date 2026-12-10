@@ -103,10 +103,10 @@ snapshot, pass `snapshot.continuation` to the next `state --continuation` comman
 
 ## Errors
 
-| Code                                                     | Meaning                                         |
-| -------------------------------------------------------- | ----------------------------------------------- |
-| `embedded_browser_host_unavailable`                      | Desktop host not running                        |
-| `browser_ambiguous_target`                               | Several tabs; pass `--target-id` and `--tab-id` |
-| `browser_ref_stale`                                      | Re-`state`, then use a ref from that snapshot   |
-| `browser_unsupported`                                    | Flag is false for this backend                  |
-| `control_engine_not_installed` / `browser_engine_failed` | Run `atmos desktop-use driver ensure`           |
+| Code                                                                               | Meaning                                         |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `embedded_browser_host_unavailable`                                                | Desktop host not running                        |
+| `browser_ambiguous_target`                                                         | Several tabs; pass `--target-id` and `--tab-id` |
+| `browser_ref_stale`                                                                | Re-`state`, then use a ref from that snapshot   |
+| `browser_unsupported`                                                              | Flag is false for this backend                  |
+| `control_engine_not_installed` / `control_engine_failed` / `browser_engine_failed` | Run `atmos desktop-use driver ensure`           |

@@ -50,6 +50,12 @@ impl EngineManifest {
     /// Load from file path.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
+        if !path.is_file() {
+            return Err(format!(
+                "engine manifest is not a regular file: {}",
+                path.display()
+            ));
+        }
         let bytes = fs::read(path)
             .map_err(|e| format!("failed to read engine manifest {}: {e}", path.display()))?;
         let text = String::from_utf8(bytes)
@@ -59,15 +65,15 @@ impl EngineManifest {
 
     /// Product authority: env path first, else embedded pin.
     pub fn load() -> Result<Self, String> {
-        let path = std::env::var_os(MANIFEST_ENV);
-        Self::load_path(path.as_deref().map(Path::new))
-    }
-
-    fn load_path(path: Option<&Path>) -> Result<Self, String> {
-        match path.filter(|p| !p.as_os_str().is_empty()) {
-            Some(path) => Self::from_path(path),
-            None => Self::embedded(),
-        }
+        let Some(raw) = std::env::var_os(MANIFEST_ENV) else {
+            return Self::embedded();
+        };
+        let path = match raw.to_str() {
+            Some(s) if s.trim().is_empty() => return Self::embedded(),
+            Some(s) => Path::new(s.trim()),
+            None => Path::new(&raw),
+        };
+        Self::from_path(path)
     }
 
     pub fn find_for_platform(&self, platform: &str) -> Option<&BinaryEntry> {
@@ -95,8 +101,8 @@ pub fn current_platform() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
+    use std::ffi::OsStr;
+    use std::process::Command;
 
     #[test]
     fn embedded_manifest_parses_and_has_pin() {
@@ -122,20 +128,66 @@ mod tests {
     }
 
     #[test]
-    fn load_from_env_path_overrides_embedded() {
-        let mut f = NamedTempFile::new().unwrap();
+    fn load_resolves_environment_paths_and_rejects_nonfiles() {
+        const EXPECT: &str = "ATMOS_TEST_EXPECT_MANIFEST";
+        if let Ok(expected) = std::env::var(EXPECT) {
+            // A regression opening a FIFO must fail the test rather than hang the suite.
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || send.send(EngineManifest::load()).unwrap());
+            let result = receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("manifest read blocked");
+            if expected == "error" {
+                assert!(result.unwrap_err().contains("regular file"));
+            } else {
+                assert_eq!(result.unwrap().engine_version, expected);
+            }
+            return;
+        }
+        let check = |path: Option<&OsStr>, expected: &str| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "engine_manifest::tests::load_resolves_environment_paths_and_rejects_nonfiles",
+                ])
+                .env(EXPECT, expected)
+                .env_remove(MANIFEST_ENV);
+            if let Some(path) = path {
+                child.env(MANIFEST_ENV, path);
+            }
+            assert!(child.status().unwrap().success());
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pin.json");
         let mut m = EngineManifest::embedded().unwrap();
+        check(None, &m.engine_version);
+        check(Some(OsStr::new(" \t ")), &m.engine_version);
         m.engine_version = "9.9.9-test".into();
-        m.upstream_tag = "test-v9.9.9".into();
-        let json = serde_json::to_string_pretty(&m).unwrap();
-        f.write_all(json.as_bytes()).unwrap();
-        let loaded = EngineManifest::load_path(Some(f.path())).expect("load path");
-        assert_eq!(loaded.engine_version, "9.9.9-test");
-    }
-
-    #[test]
-    fn load_without_env_uses_embedded() {
-        let m = EngineManifest::load_path(None).unwrap();
-        assert_eq!(m.engine_version, "0.73.7");
+        fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        check(
+            Some(OsStr::new(&format!(" \t{}\n", path.display()))),
+            &m.engine_version,
+        );
+        check(Some(dir.path().as_os_str()), "error");
+        check(Some(dir.path().join("missing").as_os_str()), "error");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = dir.path().join(OsStr::from_bytes(b"pin-\xff.json"));
+            match fs::rename(&path, &non_utf8) {
+                Ok(()) => check(Some(non_utf8.as_os_str()), &m.engine_version),
+                // APFS rejects ill-formed UTF-8 filenames; a supplied one is still explicit.
+                Err(_) if cfg!(target_os = "macos") => check(Some(non_utf8.as_os_str()), "error"),
+                Err(error) => panic!("could not prepare non-UTF-8 path: {error}"),
+            }
+            let fifo = dir.path().join("fifo");
+            assert!(Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            check(Some(fifo.as_os_str()), "error");
+        }
     }
 }

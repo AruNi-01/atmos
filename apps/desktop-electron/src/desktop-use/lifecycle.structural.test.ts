@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -7,7 +8,12 @@ const root = join(import.meta.dir, "..");
 describe("desktop-use quit lifecycle", () => {
   it("starts AppShot without editing the signed Desktop Use host on boot", () => {
     const main = readFileSync(join(root, "main.ts"), "utf8");
-    expect(main).toContain("appshotStatus");
+    const boot = main.slice(
+      main.indexOf("async function boot()"),
+      main.indexOf("function bootOnce()"),
+    );
+    expect(boot).toMatch(/await appshot\.appshotStatus\(state\)/);
+    execFileSync(process.execPath, [join(root, "appshot/host-lifecycle.fixture.mjs"), "boot"]);
     expect(main).not.toContain("ensureDesktopUseHostBranding");
   });
 

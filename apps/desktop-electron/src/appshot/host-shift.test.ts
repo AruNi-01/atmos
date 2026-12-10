@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { replaceInjectIfChanged } from "../desktop-use/host-branding.ts";
@@ -23,6 +24,16 @@ describe("host inject AppShot socket lines", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "retries a pending inject reload once the managed host is running",
+    () => {
+      execFileSync(process.execPath, [
+        join(import.meta.dir, "host-lifecycle.fixture.mjs"),
+        "reload",
+      ]);
+    },
+  );
 
   it("parses captured window payloads", () => {
     const parsed = parseHostShiftLine(
