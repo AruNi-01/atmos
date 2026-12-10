@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn cli(data: &Path, args: &[&str]) -> (bool, Value) {
@@ -154,11 +155,49 @@ fn local_driver_stop_and_uninstall_propagate_lock_failures() {
     }
 }
 
+// The CLI has exited. Drain its queued requests without waiting for the next connection
+// or for an idle peer to close after the first line.
+fn received_request_lines(listener: TcpListener) -> Vec<String> {
+    listener.set_nonblocking(true).unwrap();
+    let mut requests = Vec::new();
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("accept test connection: {e}"),
+        };
+        // macOS can pass the listener's nonblocking mode to accepted sockets.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut line = String::new();
+        match BufReader::new(stream).take(4096).read_line(&mut line) {
+            Ok(_) => (),
+            Err(e)
+                if line.is_empty()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+                    ) =>
+            {
+                continue
+            }
+            Err(e) => panic!("read HTTP request line {line:?}: {e}"),
+        }
+        if !line.is_empty() {
+            requests.push(line.trim_end().to_owned());
+        }
+    }
+    requests
+}
+
 #[test]
 fn desktop_lifecycle_and_preferences_ignore_a_saved_remote_computer() {
     let dir = tempdir().unwrap();
     pin(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _idle_peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let state = dir.path().join("user/.atmos/state");
     fs::create_dir_all(&state).unwrap();
@@ -189,11 +228,7 @@ fn desktop_lifecycle_and_preferences_ignore_a_saved_remote_computer() {
     assert!(ok);
     assert_eq!(prefs["result"]["prefs"]["operation_border_enabled"], false);
     assert_eq!(prefs["result"]["prefs"]["highlight_idle_ms"], 1600);
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_eq!(received_request_lines(listener), Vec::<String>::new());
 }
 
 #[test]
@@ -201,6 +236,7 @@ fn accepted_install_timeout_is_reported_without_retry_or_local_install() {
     let dir = tempdir().unwrap();
     pin(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _idle_peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     // The listening kernel accepts connections but intentionally sends no response.
     let (ok, result) = cli(
@@ -209,16 +245,10 @@ fn accepted_install_timeout_is_reported_without_retry_or_local_install() {
     );
     assert!(!ok, "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains(&url));
-    listener.set_nonblocking(true).unwrap();
-    let mut requests = Vec::new();
-    while let Ok((mut socket, _)) = listener.accept() {
-        let mut received = String::new();
-        socket.read_to_string(&mut received).unwrap();
-        if let Some(request_line) = received.lines().next() {
-            requests.push(request_line.to_owned());
-        }
-    }
-    assert_eq!(requests, ["POST /api/desktop-use/driver/ensure HTTP/1.1"]);
+    assert_eq!(
+        received_request_lines(listener),
+        ["POST /api/desktop-use/driver/ensure HTTP/1.1"]
+    );
     assert!(!dir.path().join("state.json").exists());
 }
 
