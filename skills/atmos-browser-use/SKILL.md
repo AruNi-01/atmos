@@ -1,6 +1,6 @@
 ---
 name: atmos-browser-use
-version: "3.3.0"
+version: "3.3.1"
 description: >
   Control web pages via Browser Use (`atmos browser-use`), separate from Desktop Use.
   Prefer for Chrome/Chromium page DOM or Atmos in-app browser (embedded). Do not use for
@@ -13,7 +13,7 @@ description: >
 **Page / tab control** — not Desktop Use. **No MCP.**
 System browsers use the engine pinned by `atmos desktop-use status`. The embedded browser returns `embedded_dom_v1`.
 
-`atmos browser-use` always prints JSON. Do **not** pass `--json`.
+`atmos browser-use` prints JSON by default. Check `ok` and the exit status. After a successful `state`, read the page from `.result.result` and the backend capabilities from `.result.capability_flags`.
 
 Successful **`state`** uses one envelope: `elements[]`, `truncated`,
 `total_candidates`, `capability_flags`, honest `snapshot_format`.
@@ -66,7 +66,7 @@ the last-active tab, including a user highlight. External `state` reuses the
 bound tab. To choose among multiple tabs, pass both `--target-id` and
 `--tab-id`. Read a fresh snapshot before using its refs.
 
-`end` clears the scoped binding.
+Atmos normally supplies a binding scope for the chat or terminal pane. When running independent tasks from a shell, choose a different `--binding-id` for each task and pass it on every browser command. A late reply from an earlier action preserves a newer binding. `end` clears the binding for its scope.
 
 ## External (system Chrome)
 
@@ -75,7 +75,8 @@ command, including actions, follow-up reads and `end`. Omitting it selects the
 in-app browser.
 
 When `state` requests setup, prepare an isolated browser once. Find its window
-by the returned `prepared_pid`, then bind and read the page.
+by `.result.result.prepared_pid`, then bind and read the page. If an upgrade cleared
+the binding and that browser is still running, repeat the PID/window `state` step.
 
 ```bash
 atmos desktop-use status
@@ -88,9 +89,10 @@ atmos browser-use end --backend external
 ```
 
 Default prepare uses an isolated browser profile. The managed host requires this isolation for Chrome.
-A semantic snapshot returns actionable `elements[]`, a readable `outline`, and `content_refs[]`
-for scoped reads. An empty action list can be a valid page or query. For a paginated
-snapshot, pass `snapshot.continuation` to the next `state --continuation` command.
+A semantic snapshot returns actionable `.result.result.elements[]`, a readable `.result.result.outline`, and `.result.result.content_refs[]`. An empty action list can be a valid page or query.
+
+- To read one part of the page, take its `ref` from `.result.result.content_refs[]` and run `atmos browser-use state --backend external --scope-ref "$ref"`.
+- To read the next page of the snapshot, take the token from `.result.result.snapshot.continuation` and run `atmos browser-use state --backend external --continuation "$token"`.
 
 ## Do not
 

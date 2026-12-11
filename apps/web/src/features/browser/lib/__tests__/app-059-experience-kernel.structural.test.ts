@@ -15,8 +15,13 @@ describe("APP-059 experience kernel", () => {
     expect(skill).not.toContain("user_picks");
     expect(skill).not.toContain("prepare --backend embedded");
     expect(skill).toContain("Placement is the user's Settings");
-    expect(skill).toContain("bind-only is not a page");
-    expect(skill).toContain("in-app Browser");
+    const externalBind = skill.indexOf("atmos browser-use state --backend external --pid");
+    expect(externalBind).toBeGreaterThan(-1);
+    expect(skill.indexOf("atmos browser-use click --backend external --ref")).toBeGreaterThan(
+      externalBind,
+    );
+    expect(skill).toContain(".result.result.elements[]");
+    expect(skill).toContain("embedded_dom_v1");
     const cli = readFileSync(join(root, "apps/cli/src/commands/browser_use.rs"), "utf8");
     expect(cli).not.toContain("surface");
   });
