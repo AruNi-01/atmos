@@ -1,0 +1,21 @@
+"releasenotes/Atmos Desktop 2026.12.11-beta.1.md"
+  s_3c22004f018a29::t_607562f52c0fb6 1-45
+apps/desktop-electron/package.json
+  s_3c22004f018a29::t_2792dd3e2f7b5d 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bd109ebb41bacb959055988ad1e9263e95b85778",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
