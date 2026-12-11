@@ -1,0 +1,28 @@
+crates/infra/src/utils/system_skill_sync.rs
+  s_3c22004f018a29::t_ef3818fb858b6f 188-189,722-728,731,736-737
+  s_3c22004f018a29::t_166100f21ebe8c 729-730,732-735
+  s_3c22004f018a29::t_ade75192cf4c58 738
+apps/web/src/features/browser/lib/__tests__/app-059-experience-kernel.structural.test.ts
+  s_3c22004f018a29::t_bb1d0a65c75f38 23
+  s_3c22004f018a29::t_050e9ab0f1d852 18-22,24
+skills/atmos-browser-use/SKILL.md
+  s_3c22004f018a29::t_b7a55742cb2ca3 79
+  s_3c22004f018a29::t_17d313a576b2b9 3,69,93
+  s_3c22004f018a29::t_bb1d0a65c75f38 16,78,92,94-95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "86b7c6dde29330ee3b7fa38cd6cddd8b23af4148",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
