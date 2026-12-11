@@ -21,18 +21,18 @@
 
 ## Execution map
 
-| ID  | Level       | Command / method                                        | Status  |
-| --- | ----------- | ------------------------------------------------------- | ------- |
-| S1  | static      | grep specs for Desktop Use / no MCP / no computer merge | pending |
-| S2  | unit        | desktop-use brand scrub + status serialization          | pending |
-| S3  | static/unit | Settings section id `desktop-use` + component           | pending |
-| S4  | static      | show permissions → Settings desktop-use path            | pending |
-| S5  | static      | appshot frontmost no osascript/screencapture            | pending |
-| S6  | unit        | capture JSON schema / mock capture                      | pending |
-| S7  | CLI         | `atmos desktop-use --help` / `status`                   | pending |
-| S8  | unit        | CLI help strings no vendor                              | pending |
-| S9  | unit        | driver state NotInstalled → ensure dry                  | pending |
-| S10 | unit        | drive without engine → structured error                 | pending |
+| ID  | Level        | Command / method                                                                                                                     | Status |
+| --- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------ |
+| S1  | Static       | Check the four APP-052 files and the naming, MCP and APP-016 boundaries in the PRD.                                                  | passed |
+| S2  | Rust         | `strings::tests::product_copy_is_vendor_free`, `doctor::tests::doctor_without_engine_is_vendor_free`, and the serialized CLI status. | passed |
+| S3  | Bun          | `desktop-use-settings-section.test.ts` checks the section registration and permissions panel.                                        | passed |
+| S4  | Bun          | The same suite checks both AppShot permissions links to Settings.                                                                    | passed |
+| S5  | Static / Bun | Inspect `appshot/frontmost.ts` imports and calls, and run `desktop-use/host-capture.test.ts` for capture routing.                    | passed |
+| S6  | Rust fixture | Round-trip a successful `CaptureResult` through serde JSON with app, window, PID, bounds, PNG path and warnings.                     | passed |
+| S7  | CLI          | Run `desktop-use --help` and `desktop-use status` against a temporary, empty engine directory.                                       | passed |
+| S8  | CLI          | Walk the Desktop Use help tree with `--help` and scan all 50 pages for vendor tokens.                                                | passed |
+| S9  | CLI          | In the empty directory, set `ATMOS_DESKTOP_USE_SKIP_DOWNLOAD=1` and run `driver ensure`. It exits with a download-disabled error.    | passed |
+| S10 | CLI          | Run a targeted `drive click` with the engine absent. The CLI returns `control_engine_not_installed` and the install command.         | passed |
 
 ## Scenarios
 
@@ -78,26 +78,30 @@ Given not installed control engine, when `drive click` runs, then error code/mes
 
 ## Acceptance criteria
 
-- [ ] Four spec files present and consistent
-- [ ] Settings Desktop Use section + reused permissions UI
-- [ ] AppShot capture not using direct osascript/screencapture
-- [ ] `atmos desktop-use` status/driver/capture/drive surface
-- [ ] Unit tests green for pure paths
-- [ ] PR open and merge-ready (CI green or fixed)
+- [x] Four spec files present and consistent
+- [x] Settings Desktop Use section + reused permissions UI
+- [x] AppShot capture routes through Desktop Use
+- [x] `atmos desktop-use` status/driver/capture/drive surface
+- [x] Unit tests green for pure paths
+- PR checks and review state are tracked in [PR #393](https://github.com/AruNi-01/atmos/pull/393).
 
 ## Non-coverage
 
 - Live dual-shift capture under CI TCC
-- Real third-party binary download success without network
+- Network download in the offline CI fixture
 - Remote Computer GUI drive
 
 ## Coverage Status
 
-| Check                                         | Result                                                                          |
-| --------------------------------------------- | ------------------------------------------------------------------------------- |
-| `cargo test -p desktop-use`                   | 12 passed (state, brand scrub, ensure dry, drive without engine, capture parse) |
-| `atmos desktop-use --help/status/drive click` | CLI surface works; vendor-free; click returns `control_engine_not_installed`    |
-| AppShot `frontmost.ts`                        | No direct `osascript`/`screencapture` production calls; uses Desktop Use client |
-| Settings wiring unit tests                    | `desktop-use` section + AppshotPermissionsPanel embed + permission primary path |
-| Electron client unit test                     | resolveAtmosCliPath vendor-free                                                 |
-| Live TCC dual-shift                           | not_run (environment / non-gating)                                              |
+### Driver 0.73.7 · 2026-12-10
+
+| Check                                              | Method and result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust and CLI regression                            | `cargo test --locked -p desktop-use -p browser-use -p atmos` passed, including fixture downloads, publication rollback, refusal details and session-scoped CLI calls.                                                                                                                                                                                                                                                                                                                                                                           |
+| Desktop, AppShot and Settings                      | Bun suites under `apps/desktop-electron/src/{appshot,desktop-use}`, `apps/desktop-electron/scripts/prepare-package.test.ts` and the web Desktop Use settings and readiness suites passed. The packaged Electron client used the release manifest and canonical CLI even with a different API URL in its environment.                                                                                                                                                                                                                            |
+| Release archives                                   | All five manifest digests matched the official release metadata. A fresh macOS arm64 `driver ensure` downloaded and verified the archive. Strict codesign verification passed. The live host reported the pinned version and bundle ID, and its PID owned the AppShot broker socket.                                                                                                                                                                                                                                                            |
+| Native window control                              | On macOS 26.1 arm64, the product CLI drove two AppKit fixture windows through the upstream embedded test host with grants. Checked successful and interrupted batches, per-step window targeting, unchanged and changed incremental snapshots, and a stale revision that left the click counter unchanged. PID-targeted typing reached the fixture while the foreground application stayed active. Four independent samples confirmed that the physical pointer and foreground PID stayed unchanged during background session-pointer movement. |
+| Virtual displays                                   | Created a 900 × 700 display, placed a fixture window on it and verified its WindowServer frame and a 541 × 481 window PNG. On the branded host, a 1-pixel-wide create returned the native size error and preserved the existing display. A peer session listed no displays. Explicit removal and session end reclaimed the owner’s displays.                                                                                                                                                                                                    |
+| External Chrome                                    | Started an isolated Chrome profile, bound its window and active tab, navigated to a local fixture, clicked a semantic ref and received an empty query result. After the click, the operation border carried the completed-action label and matched that window’s independently measured WindowServer bounds. Session end terminated the browser.                                                                                                                                                                                                |
+| Fresh branded host, physical double-Shift capture  | `not_run`. The host reported missing Screen Recording and Accessibility grants. The permissioned window tests used the upstream embedded host.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Native execution on macOS Intel, Linux and Windows | `not_run` for the released binaries in this smoke run. Archive and manifest coverage is recorded above.                                                                                                                                                                                                                                                                                                                                                                                                                                         |

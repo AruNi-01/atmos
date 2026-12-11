@@ -12,12 +12,13 @@
  *   is stale — restart Desktop Use, do not recapture from Electron.
  */
 
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { app } from "electron";
+import { injectRestartMarker, replaceInjectIfChanged } from "../desktop-use/host-branding.js";
 import { mainLog } from "../main-log.js";
 import {
   parseHostShiftLine,
@@ -37,29 +38,7 @@ export async function restartHostForStaleChord(): Promise<void> {
   if (now - staleChordRestartAt < 8_000) return;
   staleChordRestartAt = now;
   mainLog("[appshot-host-shift] stale chord event — restarting Desktop Use host");
-  try {
-    const client = await import("../desktop-use/client.js");
-    try {
-      await client.desktopUseDriverStop();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await client.desktopUseDoctor();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await client.desktopUseDriverEnsure(false);
-    } catch {
-      /* ignore */
-    }
-  } catch (error) {
-    mainLog(
-      `[appshot-host-shift] stale-chord restart failed: ${error instanceof Error ? error.message : String(error)}`,
-      "warn",
-    );
-  }
+  await ensureHostShiftReady(true);
 }
 
 export function appshotShiftSocketPath(): string {
@@ -141,43 +120,16 @@ function resolveBundledInjectDylib(): string | null {
   return null;
 }
 
-/**
- * Copy packaged inject dylib into ~/.atmos/desktop-use/lib so host serve can
- * DYLD_INSERT it. Returns true when the install path exists after the call.
- */
-export function ensureHostShiftInjectInstalled(): {
-  installed: boolean;
-  replaced: boolean;
-} {
-  if (process.platform !== "darwin") return { installed: false, replaced: false };
-  const dest = appshotShiftInjectInstallPath();
+/** Install the out-of-bundle dylib before a managed host reload. */
+function ensureHostShiftInjectInstalled(dest: string): boolean {
   const src = resolveBundledInjectDylib();
   if (!src) {
     mainLog("[appshot-host-shift] inject dylib missing from package resources", "warn");
-    return { installed: existsSync(dest), replaced: false };
+    return existsSync(dest);
   }
-  try {
-    mkdirSync(dirname(dest), { recursive: true });
-    let needCopy = !existsSync(dest);
-    if (!needCopy) {
-      try {
-        needCopy = statSync(src).size !== statSync(dest).size;
-      } catch {
-        needCopy = true;
-      }
-    }
-    if (needCopy) {
-      copyFileSync(src, dest);
-      mainLog(`[appshot-host-shift] installed inject → ${dest}`);
-    }
-    return { installed: existsSync(dest), replaced: needCopy && existsSync(dest) };
-  } catch (e) {
-    mainLog(
-      `[appshot-host-shift] install inject failed: ${e instanceof Error ? e.message : String(e)}`,
-      "error",
-    );
-    return { installed: existsSync(dest), replaced: false };
-  }
+  mkdirSync(dirname(dest), { recursive: true });
+  if (replaceInjectIfChanged(src, dest)) mainLog(`[appshot-host-shift] installed inject → ${dest}`);
+  return true;
 }
 
 /**
@@ -363,59 +315,42 @@ export function startHostShiftSocketListener(
   });
 }
 
-/**
- * Ensure inject is installed and host daemon is (re)started so the inject loads.
- */
-export async function ensureHostShiftReady(): Promise<boolean> {
+/** Reload an installed plugin in a running managed host and confirm its socket. */
+export async function ensureHostShiftReady(staleChord = false): Promise<boolean> {
   if (process.platform !== "darwin") return false;
-  const { installed, replaced } = ensureHostShiftInjectInstalled();
-  if (!installed) return false;
-
   try {
     const client = await import("../desktop-use/client.js");
-    const st = await client.desktopUseStatus();
-    if (!st?.driver?.installed) return false;
+    const { check } = await client.desktopUseDriverCheck();
+    if (!check.installed) return false;
+    const dest = appshotShiftInjectInstallPath();
+    if (!ensureHostShiftInjectInstalled(dest)) return false;
+    if (
+      !check.daemon_running ||
+      !check.daemon_responding ||
+      check.phase === "stopped" ||
+      check.phase === "downloading"
+    )
+      return false;
 
-    // Restart host when chord socket is missing so DYLD_INSERT loads inject.
-    // Existing serve (launched via open -a or without inject) has no socket.
-    // Probe with a brief connect — a stale sock file after crash looks "present"
-    // to existsSync but is not accept()ing.
-    // Also restart when we just replaced the inject dylib so the new tap loads.
-    const sock = appshotShiftSocketPath();
-    const live = await probeHostShiftSocket(sock, 400);
-    if (!live || replaced) {
-      mainLog(
-        replaced
-          ? "[appshot-host-shift] inject updated — restarting host with inject"
-          : "[appshot-host-shift] chord socket missing/stale — restarting host with inject",
-      );
-      try {
-        await client.desktopUseDriverStop();
-      } catch {
-        /* ignore */
+    const marker = injectRestartMarker(dest);
+    if (!staleChord && !existsSync(marker) && (await probeHostShiftSocket())) return true;
+    writeFileSync(marker, "");
+    // A recent debounced restart may have loaded the previous inode.
+    await client.runDesktopUseJson(["driver", "restart"], 30_000);
+    // The driver may report ready just before the inject binds its own socket.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (await probeHostShiftSocket()) {
+        rmSync(marker, { force: true });
+        return true;
       }
-      try {
-        await client.desktopUseDoctor();
-      } catch {
-        /* ignore */
-      }
-      try {
-        await client.desktopUseDriverEnsure(false);
-      } catch {
-        /* ignore */
-      }
-      try {
-        await client.desktopUseDriveVerify();
-      } catch {
-        /* ignore */
-      }
+      if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return true;
-  } catch (e) {
+    mainLog("[appshot-host-shift] restarted host has no AppShot socket", "warn");
+  } catch (error) {
     mainLog(
-      `[appshot-host-shift] ensure host failed: ${e instanceof Error ? e.message : String(e)}`,
+      `[appshot-host-shift] ensure host failed: ${error instanceof Error ? error.message : String(error)}`,
       "warn",
     );
-    return false;
   }
+  return false;
 }

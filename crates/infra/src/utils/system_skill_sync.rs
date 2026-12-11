@@ -185,6 +185,8 @@ fn repo_skill_root(skill_name: &str) -> Option<&'static str> {
         "atmos-canvas-agent" => Some("skills/atmos-canvas-agent"),
         "atmos-pt-design-agent" => Some("skills/atmos-pt-design-agent"),
         "atmos-md-live-agent" => Some("skills/atmos-md-live-agent"),
+        "atmos-desktop-use" => Some("skills/atmos-desktop-use"),
+        "atmos-browser-use" => Some("skills/atmos-browser-use"),
         "atmos-device-preview" => Some("skills/atmos-device-preview"),
         "atmos-automation" => Some("skills/atmos-automation"),
         "atmos-agent-bridge" => Some("skills/atmos-agent-bridge"),
@@ -716,6 +718,23 @@ pub fn get_installed_skill_versions() -> std::collections::HashMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::{parse_skill_version_from_content, repo_skill_root, ALL_SYSTEM_SKILL_NAMES};
+
+    #[test]
+    fn every_registered_skill_has_a_downloadable_entrypoint() {
+        let manifest: super::RawSystemSkillsManifest = serde_json::from_str(include_str!(
+            "../../../../skills/system-skills-manifest.json"
+        ))
+        .unwrap();
+        for &name in ALL_SYSTEM_SKILL_NAMES {
+            let root =
+                repo_skill_root(name).unwrap_or_else(|| panic!("missing skill root for {name}"));
+            let entrypoint = format!("{root}/SKILL.md");
+            assert!(
+                manifest.files[name].contains(&entrypoint),
+                "missing {entrypoint} in the download manifest"
+            );
+        }
+    }
 
     #[test]
     fn agent_bridge_is_registered_as_a_system_skill() {

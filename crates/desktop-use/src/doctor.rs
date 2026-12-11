@@ -43,27 +43,22 @@ pub fn permission_doctor(manager: &DesktopUseManager) -> PermissionDoctor {
     let mut engine_ready = false;
 
     if st.driver.installed {
-        if let Ok(engine) = manager.require_engine() {
-            let socket = manager.socket_path();
-            match host::permissions_status_json(&engine, &socket, host_app.as_deref()) {
-                Ok(v) => {
-                    accessibility = v.get("accessibility").and_then(|x| x.as_bool());
-                    screen_recording = v.get("screen_recording").and_then(|x| x.as_bool());
-                    engine_ready = v
-                        .get("daemon_running")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false)
-                        || host::is_daemon_alive(&socket);
-                    if let Some(bid) = v.get("host_bundle_id").and_then(|x| x.as_str()) {
-                        if bid != "com.atmos.desktop.use" {
-                            notes.push(scrub_vendor(&format!(
-                                "Live engine bundle is {bid}; expected com.atmos.desktop.use. Re-run ensure and grant permissions for Atmos Desktop Use."
-                            )));
-                        }
+        match manager.require_engine() {
+            Ok(engine) => {
+                let socket = manager.socket_path();
+                match host::permissions_status_json(&engine, &socket, host_app.as_deref()) {
+                    Ok(v) => {
+                        accessibility = v.get("accessibility").and_then(|x| x.as_bool());
+                        screen_recording = v.get("screen_recording").and_then(|x| x.as_bool());
+                        engine_ready = v
+                            .get("daemon_running")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
                     }
+                    Err(e) => notes.push(e),
                 }
-                Err(e) => notes.push(e),
             }
+            Err(e) => notes.push(e),
         }
     } else {
         notes.push(

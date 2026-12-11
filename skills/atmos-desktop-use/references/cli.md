@@ -1,175 +1,55 @@
-# `atmos desktop-use` CLI reference
+# Desktop Use CLI reference
 
-Machine-friendly: pass `--json` on the root command.
+After argument parsing, commands print JSON by default. Successful results are under `.result`. A drive result contains `action` and an inner `.result` for the driver response. Execution failures exit nonzero with a machine-readable `.error.code`. Clap prints help to stdout for `--help` and usage errors to stderr for invalid arguments.
 
-## status
-
-```bash
-atmos desktop-use --json status
-```
-
-Key fields:
-
-- `product` — `"Desktop Use"`
-- `data_dir` — e.g. `~/.atmos/desktop-use`
-- `capture.available` / `capture.platform`
-- `driver.installed`, `driver.phase`, `driver.engine_path`, `driver.engine_version`
-- `installed_version`, `pinned_version`, `update_available`
-- `host_app_name`, `host_app_path`
-
-## doctor
+## Status, installation and capture
 
 ```bash
-atmos desktop-use --json doctor
+atmos desktop-use status
+atmos desktop-use doctor
+atmos desktop-use driver ensure
+atmos desktop-use driver status
+atmos desktop-use driver check
+atmos desktop-use driver restart
+atmos desktop-use driver stop
+atmos desktop-use driver uninstall
+atmos desktop-use driver grant-permissions --target screen_recording
+atmos desktop-use capture --out /tmp/frontmost.png
+atmos desktop-use drive screenshot --out /tmp/desktop.png
 ```
 
-Key fields:
+`status` includes the engine phase, recorded installation version, package pin, update availability and host path. `driver ensure --force` reinstalls the package. macOS supports `accessibility`, `screen_recording` and `all` as permission targets. `capture` returns the frontmost window identity and image. `--base64` requests embedded image bytes even when `--out` is supplied.
 
-- `host_app_name`, `host_bundle_id` (expect `Atmos Desktop Use` / `com.atmos.desktop.use`)
-- `engine_installed`, `engine_ready`
-- `accessibility`, `screen_recording` — booleans or null
-- `notes[]` — vendor-scrubbed hints
+## Window and desktop actions
 
-## driver
+| Action                          | Command and input                                                                                                                                   |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| List windows                    | `drive verify`                                                                                                                                      |
+| Snapshot a window               | `drive window-state --pid PID --window-id ID` plus optional `--screenshot`, `--query`, `--max-elements`, `--max-depth`, `--since SNAPSHOT`          |
+| Act on an accessibility element | `drive click`, `double-click`, `right-click`, `type --text TEXT` or `set-value --text VALUE` with `--element-token TOKEN`                           |
+| Click a window image            | `drive click --pid PID --window-id ID --x X --y Y` using pixels from that window’s screenshot                                                       |
+| Click the primary desktop       | `drive click --x X --y Y --delivery-mode foreground` using pixels from a desktop screenshot                                                         |
+| Use absolute logical points     | `--coord-space points` with click, type, move or scroll                                                                                             |
+| Keyboard, drag and scroll       | `drive hotkey --keys cmd,c`, `key --key Return`, `drag --from-x X --from-y Y --to-x X --to-y Y`, or `scroll --direction down`, with a window target |
+| Window manipulation             | `drive window-frame --pid PID --window-id ID --x X --y Y --width W --height H`, `zoom` or `front`                                                   |
+| Other desktop commands          | `drive apps`, `launch`, `quit`, `menu`, `clipboard`, `screen`, `cursor`, `move`, `ax-tree` and `verify-state`                                       |
 
-```bash
-atmos desktop-use --json driver ensure
-atmos desktop-use --json driver ensure --force
-atmos desktop-use --json driver status
-atmos desktop-use --json driver stop
-atmos desktop-use --json driver uninstall
-atmos desktop-use --json driver grant-permissions --target accessibility
-atmos desktop-use --json driver grant-permissions --target screen_recording
-atmos desktop-use --json driver grant-permissions --target all
-```
+Use `atmos desktop-use drive <command> --help` for the full argument list. `--session LABEL` on any drive command selects the session. `click`, `double-click`, `right-click`, `type`, `set-value`, `drag`, `scroll`, `hotkey` and `key` accept `--ui-tree-revision N`. Take the revision and element token from a recent snapshot of the intended window. Background typing, keys, hotkeys and scrolling without coordinates can target the current control in a process with `--pid PID`. For background pixel input, select an exact window.
 
-`grant-permissions` opens **System Settings** Privacy panes only. It does not complete TCC for the user.
+A full window read includes `elements` and `atmos_surface`, which summarizes accessibility coverage. Use tokens for accessible controls. For visually drawn content in a sparse or empty tree, inspect an exact-window screenshot. Incremental reads can return just changes. Keep the same query and bounds across related reads and preserve the new `snapshot_id`.
 
-## capture
+## Batches and displays
 
-```bash
-atmos desktop-use --json capture
-atmos desktop-use --json capture --out /path/to/out.png
-atmos desktop-use --json capture --out /path/to/out.png --base64
-```
+`drive run-steps --steps JSON` runs up to 64 ordered step objects. Supply a default window with `--pid PID --window-id ID`. Name individual controls with `role` and `name` inside the action. Steps may contain `wait_for` or `expect`. Add `--observe '{}'` to read the last target window once, or pass observation options such as `--observe '{"include_screenshot":true}'`. Read `.error.details.steps` after a failure to distinguish completed effects from remaining work.
 
-Returns structured capture JSON (`ok`, app/window identity, `png_base64` / `png_path`, `warnings`, …).
+On macOS, `drive display create --session LABEL [--name NAME] [--width W] [--height H]` returns `display_id`, `x`, `y`, `width` and `height`. Use the bounds with `drive window-frame` for a target window. The display renders at 1:1 scale. `drive display list --session LABEL` lists the session’s displays. `drive display remove --session LABEL --display-id ID` releases one. `drive session-end --session LABEL` releases the session’s displays.
 
-## drive
+## Cursor and border
 
-```bash
-atmos desktop-use --json drive screenshot
-atmos desktop-use --json drive screenshot --out /path/to/out.png
-# Desktop-scope PNG pixels. Default delivery=background (no persistent fronting).
-atmos desktop-use --json drive click --x <n> --y <n> [--coord-space png|points] [--delivery-mode background|foreground]
-# True background AX click (preferred when tree is non-empty):
-atmos desktop-use --json drive window-state --pid <pid> --window-id <id>
-atmos desktop-use --json drive window-state --pid <pid> --window-id <id> \
-  --max-elements 400 --max-depth 15 --query "Save" [--screenshot]
-atmos desktop-use --json drive click --element-token '<token>' [--pid <pid>] [--window-id <id>]
-atmos desktop-use --json drive click --element-index <n> --snapshot-id <id> --window-id <id> [--pid <pid>]
-# Logical points (list_windows bounds / AX positions):
-atmos desktop-use --json drive click --x <n> --y <n> --coord-space points
-# Window-local PNG pixels (default when --window-id without --coord-space points):
-atmos desktop-use --json drive click --x <n> --y <n> --window-id <id> [--pid <n>]
-# Screen/AX points + window_id: CLI normalizes to window-local PNG automatically
-atmos desktop-use --json drive click --x <n> --y <n> --coord-space points --window-id <id> [--pid <n>]
-# Type: AX token (preferred) or pixel-focus with --x/--y after a click
-atmos desktop-use --json drive type --text "..." --element-token <tok> [--pid <n>] [--window-id <n>]
-atmos desktop-use --json drive type --text "..." --x <n> --y <n> [--coord-space png|points] [--window-id <id>] [--pid <n>]
-# Status under pointer: "{agent} - {operation}"
-atmos desktop-use --json drive click --x … --y … --agent-name "Grok" --status "Searching Jay Chou"
-# Border highlight (auto on click/type; or explicit):
-atmos desktop-use --json drive highlight --mode desktop
-atmos desktop-use --json drive highlight --mode window --x N --y N --width N --height N
-atmos desktop-use --json drive highlight --mode clear
-# End run: clear blinking border + engine session cursor
-atmos desktop-use --json drive session-end
-# Prefs (also in Settings → Desktop Use → Operation border)
-atmos desktop-use --json prefs get
-atmos desktop-use --json prefs set --operation-border true|false
-atmos desktop-use --json prefs set --highlight-idle-ms 8000
-# List windows (there is no `drive windows` subcommand)
-atmos desktop-use --json drive verify
-# Phase 1–2 desktop shell (subset)
-atmos desktop-use --json drive double-click|right-click|drag|scroll|hotkey|key|move|apps|launch|quit|…
-atmos desktop-use --json drive clipboard get|set
-atmos desktop-use --json drive screen|cursor|menu|ax-tree|front|set-value|window-frame|zoom|verify-state
-```
+Use `--agent-name NAME --status TEXT` to label the operation border after the driver accepts an action. The driver controls its session pointer during dispatch. With no window, background `drive move --x X --y Y` moves the session pointer in logical screen points. Pass `--delivery-mode foreground` to move the system pointer on the desktop. `drive highlight --mode clear` clears the operation border. `prefs get`, `prefs set --operation-border false` and `prefs set --highlight-idle-ms 8000` control the border and its idle timeout. Window highlights follow the target’s z-order.
 
-**Page CDP** is **not** under Desktop Use — use `atmos browser-use` (no MCP).  
-Slack / VS Code / Discord / other Electron **shells** stay on Desktop Use (AX → pixel), not Browser Use.
+## Paths and offline installation
 
-`click` / `type` / `verify` require the control engine.  
-`screenshot` prefers the host engine when installed; otherwise local capture.
+The default data directory is `~/.atmos/data/desktop-use/`. `bin/atmos-desktop-control` is the managed engine. On macOS the permission owner is `host/Atmos Desktop Use.app`. `installed.json` records the installed engine version.
 
-Screenshot JSON includes `screen_width` / `screenshot_width` (and heights). On Retina, `screenshot_*` is often **2×** `screen_*`. Default click coords are **PNG pixels**.
-
-### `window-state` surface guidance (`atmos_surface`)
-
-Every successful `drive window-state` JSON includes `result.atmos_surface`:
-
-| Field                         | Meaning                                            |
-| ----------------------------- | -------------------------------------------------- |
-| `kind`                        | `ax_ok` \| `ax_sparse` \| `ax_heavy` \| `ax_empty` |
-| `electron_likely`             | Heuristic for Chromium/Electron-style shells       |
-| `preferred_path`              | `element_token` or `pixel`                         |
-| `sample_element_token`        | First token if present                             |
-| `next_steps` / `cli_examples` | Agent-facing ladder copy                           |
-| `action_ladder`               | background AX → pixel → foreground                 |
-
-When `kind=ax_empty`, stop retrying tokens; use screenshot + pixel path.
-
-Pixel-path clicks also set `result.atmos_addressing` with the same ladder reminder.  
-`type` without token/xy sets `result.atmos_type_hint` with the focus ladder.
-
-### Visibility chrome
-
-- Status format: **`{Agent} - {operation}`** (from `--agent-name` / env + `--status` or auto action text)
-- Capsule appears **only under the agent pointer** (never a free-standing pill without cursor)
-- Window border tracks the target window z-order and **hides while another app covers it**
-- Window-scoped actions do **not** fall back to a full-desktop border
-
-### Click coordinate contract (engine 0.17)
-
-| Flags                                               | Coordinate space                              | Notes                                                                                            |
-| --------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--element-token`                                   | AX handle                                     | Preferred true-background path. Re-run window-state each turn.                                   |
-| `--element-index` + `--snapshot-id` + `--window-id` | AX index                                      | Engine 0.17; prefer token.                                                                       |
-| `--x --y` only                                      | **PNG pixels** (`--coord-space png`, default) | From `drive screenshot` image. CLI sends `scope=desktop`.                                        |
-| `--x --y --coord-space points`                      | **Logical points**                            | Same as window bounds / AX; CLI scales to PNG before the engine.                                 |
-| `--x --y --window-id`                               | **Window-local** image pixels                 | Optional `--pid`.                                                                                |
-| `--x --y --coord-space points --window-id`          | Screen or local **points**                    | CLI converts to window-local PNG (screen-absolute points inside the window are auto-normalized). |
-| `--x --y --pid` (no window_id)                      | **Ignored pid**                               | CLI strips bare `--pid` so desktop coords stay valid.                                            |
-| `type --x --y`                                      | Same as click                                 | Pixel-focus then type (needed for empty-AX / custom UI).                                         |
-
-`delivery_mode`:
-
-- `background` (default): no focus steal when possible
-- `foreground`: briefly front target (`window_id` recommended) for stubborn Electron UIs
-
-Avoid `drive front` every turn — only escalate after background pixel fails.
-
-`session`: defaults to `atmos-desktop-use` so the engine agent cursor stays active. Pass `--session ''` to disable.
-
-### Structured errors
-
-- `error_code: "control_engine_not_installed"`
-- `error_code: "control_engine_failed"`
-- `error_code: "invalid_args"`
-- `error_code: "screenshot_missing"`
-
-## Paths
-
-Default data directory: `~/.atmos/desktop-use/`
-
-- `bin/atmos-desktop-control` — managed engine shim
-- `host/Atmos Desktop Use.app` — macOS host for unified TCC
-- `engine.sock` — daemon socket
-- `installed.json` — recorded install version
-
-## Offline / CI
-
-- `ATMOS_DESKTOP_USE_ENGINE_ARCHIVE` — local package tarball
-- `ATMOS_DESKTOP_USE_ENGINE_SOURCE` — raw engine binary path
-- `ATMOS_DESKTOP_USE_SKIP_DOWNLOAD=1` — force ensure failure without network
+`ATMOS_DESKTOP_USE_ENGINE_ARCHIVE` supplies a local archive whose checksum must match the pin. `ATMOS_DESKTOP_USE_SKIP_DOWNLOAD=1` disables network installation.

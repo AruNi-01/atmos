@@ -1,0 +1,38 @@
+[
+  [
+    "desktop-use",
+    "drive",
+    "highlight",
+    "--mode",
+    "window",
+    "--x",
+    "-15",
+    "--y",
+    "30",
+    "--width",
+    "50",
+    "--height",
+    "41",
+    "--status",
+    "Typing in page",
+    "--session",
+    "embedded-example",
+    "--timeout-ms",
+    "20000"
+  ],
+  [
+    "desktop-use",
+    "drive",
+    "move",
+    "--x",
+    "-4",
+    "--y",
+    "39",
+    "--coord-space",
+    "points",
+    "--session",
+    "embedded-example",
+    "--timeout-ms",
+    "20000"
+  ]
+]

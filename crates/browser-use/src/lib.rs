@@ -30,26 +30,25 @@ pub use envelope::{capability_flags, fill_result_envelope};
 pub use types::{
     action_name, BrowserAction, BrowserBackendKind, BrowserError, BrowserRequest, BrowserResult,
     DEFAULT_SNAPSHOT_FORMAT, EMBEDDED_SNAPSHOT_FORMAT, ERR_EMBEDDED_HOST_UNAVAILABLE, ERR_NO_MCP,
-    PINNED_ENGINE_VERSION,
 };
 
 use backends::BrowserBackend;
 use errors::{fail_with_recovery, recovery_for, BROWSER_DOWNLOAD_DENIED};
 
-/// Dispatch a browser-use request to the selected backend.
-pub fn execute(mut req: BrowserRequest) -> BrowserResult {
-    let binding_id = req.binding_id.clone();
-    let target_explicit = req
-        .target_id
-        .as_ref()
-        .is_some_and(|value| !value.trim().is_empty());
-    let mut applied = binding::apply_binding_defaults(
+fn apply_scoped_binding(
+    req: &mut BrowserRequest,
+) -> (Option<types::ResolvedFrom>, binding::BindingSnapshot) {
+    req.target_id.take_if(|id| id.trim().is_empty());
+    req.tab_id.take_if(|id| id.trim().is_empty());
+    let target_explicit = req.target_id.is_some();
+    let snapshot = binding::BindingSnapshot::capture(req.binding_id.as_deref());
+    let mut applied = binding::resolve_snapshot(
+        &snapshot,
         req.backend,
         req.backend_explicit,
         req.target_id.clone(),
         req.tab_id.clone(),
         req.session.clone(),
-        binding_id.as_deref(),
     );
     // Embedded `state` without an explicit target must hit last-active / ensure.
     // Injecting the stored id would pin the old tab and skip pick handoff.
@@ -59,12 +58,27 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
     {
         applied.target_id = None;
     }
+    // An explicitly named native window starts a fresh external bind. Reusing
+    // a previous tab's opaque IDs here snapshots the previous window.
+    if req.action == BrowserAction::State
+        && applied.backend == BrowserBackendKind::External
+        && (req.pid.is_some() || req.window_id.is_some())
+    {
+        applied.target_id = req.target_id.clone();
+        applied.tab_id = req.tab_id.clone();
+        applied.resolved_from = None;
+    }
     req.backend = applied.backend;
+    req.binding_id = Some(snapshot.scope.clone());
     req.target_id = applied.target_id;
     req.tab_id = applied.tab_id;
     req.session = applied.session_id;
-    let resolved_from = applied.resolved_from;
+    (applied.resolved_from, snapshot)
+}
 
+/// Dispatch a browser-use request to the selected backend.
+pub fn execute(mut req: BrowserRequest) -> BrowserResult {
+    let (resolved_from, snapshot) = apply_scoped_binding(&mut req);
     if req.action == BrowserAction::Download {
         match download::resolve_download_dir(req.download_dir.as_deref()) {
             Ok(dir) => req.download_dir = Some(dir),
@@ -93,13 +107,7 @@ pub fn execute(mut req: BrowserRequest) -> BrowserResult {
     };
     result.resolved_from = resolved_from.or(result.resolved_from);
     binding::fill_result_ids(&mut result);
-    binding::apply_result_to_binding(
-        binding_id.as_deref(),
-        req.backend,
-        req.action,
-        req.tab_action.as_deref(),
-        &result,
-    );
+    binding::record_request_binding(&snapshot, &req, &result);
     surface::attach_surface(&mut result, req.backend);
     envelope::fill_result_envelope(&mut result, req.backend);
     surface::attach_success_recovery(&mut result);
@@ -122,6 +130,120 @@ pub fn build_embedded_body(req: &BrowserRequest) -> Result<serde_json::Value, St
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn whitespace_ids_in_an_explicit_native_window_start_a_fresh_bind() {
+        let mut req = BrowserRequest {
+            backend: BrowserBackendKind::External,
+            backend_explicit: true,
+            binding_id: Some("native-blank-id-regression".into()),
+            action: BrowserAction::State,
+            pid: Some(21),
+            window_id: Some(9),
+            target_id: Some(" ".into()),
+            tab_id: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(apply_scoped_binding(&mut req).0.is_none());
+        assert!(req.target_id.is_none() && req.tab_id.is_none());
+        let (_, args) = backends::external::build_tool_call(&req).unwrap();
+        assert_eq!(args["pid"], 21);
+        assert_eq!(args["window_id"], 9);
+        assert!(args.get("tab_id").is_none());
+    }
+
+    #[test]
+    fn external_followup_recovers_only_its_bound_windows_chrome() {
+        use binding::{record_request_binding, window_for_external_action, NativeWindow};
+        let _guard = binding::TEST_HOME_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ATMOS_BROWSER_USE_HOME");
+        std::env::set_var("ATMOS_BROWSER_USE_HOME", dir.path());
+        let bind = BrowserRequest {
+            action: BrowserAction::State,
+            backend_explicit: true,
+            binding_id: Some("pane".into()),
+            pid: Some(41),
+            window_id: Some(72),
+            ..Default::default()
+        };
+        let result = BrowserResult {
+            ok: true,
+            target_id: Some("target-1".into()),
+            tab_id: Some("tab-1".into()),
+            ..Default::default()
+        };
+        record_request_binding(
+            &binding::BindingSnapshot::capture(bind.binding_id.as_deref()),
+            &bind,
+            &result,
+        );
+        let mut click = BrowserRequest {
+            action: BrowserAction::Click,
+            backend_explicit: true,
+            binding_id: bind.binding_id.clone(),
+            element_ref: Some("p2:0".into()),
+            ..Default::default()
+        };
+        apply_scoped_binding(&mut click).0.unwrap();
+        let (_, args) = build_external_tool_call(&click).unwrap();
+        assert_eq!(args["target_id"], "target-1");
+        assert_eq!(args["tab_id"], "tab-1");
+        assert!(args.get("window_id").is_none());
+        let session = args["session"].as_str().unwrap();
+        let reply = json!({"effect":"confirmed","delivery":{"mode":"background"}});
+        assert_eq!(
+            window_for_external_action(&click, session, &reply),
+            Some(NativeWindow {
+                pid: 41,
+                window_id: 72
+            })
+        );
+        assert!(window_for_external_action(&click, "other-session", &reply).is_none());
+        assert!(
+            window_for_external_action(&click, session, &json!({"tab_id":"unrelated"})).is_none()
+        );
+        for other in [
+            BrowserRequest {
+                target_id: Some("unrelated".into()),
+                ..click.clone()
+            },
+            BrowserRequest {
+                tab_id: Some("other-tab".into()),
+                ..click.clone()
+            },
+            BrowserRequest {
+                window_id: Some(100),
+                ..click.clone()
+            },
+        ] {
+            assert!(window_for_external_action(&other, session, &reply).is_none());
+        }
+        // A later successful action may acknowledge a different route without echoing its IDs.
+        let other = BrowserRequest {
+            target_id: Some("target-2".into()),
+            tab_id: Some("tab-2".into()),
+            ..click.clone()
+        };
+        record_request_binding(
+            &binding::BindingSnapshot::capture(other.binding_id.as_deref()),
+            &other,
+            &BrowserResult {
+                ok: true,
+                result: Some(reply.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(window_for_external_action(&click, session, &reply).is_none());
+        let latest = load_binding("pane").unwrap();
+        assert_eq!(latest.target_id, other.target_id);
+        assert_eq!(latest.tab_id, other.tab_id);
+        assert!(latest.native_window.is_none());
+        match previous_home {
+            Some(value) => std::env::set_var("ATMOS_BROWSER_USE_HOME", value),
+            None => std::env::remove_var("ATMOS_BROWSER_USE_HOME"),
+        }
+    }
 
     #[test]
     fn embedded_without_host_fails_closed() {
@@ -256,7 +378,21 @@ mod tests {
             action: BrowserAction::Prepare,
             ..Default::default()
         };
-        assert!(build_external_tool_call(&req).is_err());
+        let (_, isolated) = build_external_tool_call(&req).unwrap();
+        assert_eq!(isolated["profile"]["mode"], "isolated_new");
+        assert_eq!(isolated["allow_launch"], true);
+        assert!(isolated.get("pid").is_none());
+        let named = BrowserRequest {
+            profile_strategy: Some("isolated_named".into()),
+            profile_name: Some("smoke".into()),
+            ..req
+        };
+        let (_, isolated) = build_external_tool_call(&named).unwrap();
+        assert_eq!(
+            isolated["profile"],
+            json!({"mode":"isolated_named","name":"smoke"})
+        );
+        assert!(isolated.get("pid").is_none());
 
         // Optimal default: isolated_new + allow_launch (never mutates user profile).
         let req = BrowserRequest {
@@ -375,7 +511,8 @@ mod tests {
     fn result_backend_is_external_or_embedded() {
         let res = execute(BrowserRequest {
             backend: BrowserBackendKind::External,
-            action: BrowserAction::Prepare,
+            backend_explicit: true,
+            action: BrowserAction::Click,
             ..Default::default()
         });
         assert_eq!(res.backend, "external");
@@ -438,6 +575,7 @@ mod tests {
     fn existing_profile_fails_closed_without_grant() {
         let res = execute(BrowserRequest {
             backend: BrowserBackendKind::External,
+            backend_explicit: true,
             action: BrowserAction::Prepare,
             pid: Some(1),
             window_id: Some(2),
@@ -465,7 +603,7 @@ mod tests {
         };
         let (tool, args) = build_external_tool_call(&req).unwrap();
         assert_eq!(tool, "browser_set_input_files");
-        assert_eq!(args["paths"][0], "/tmp/a.png");
+        assert_eq!(args["files"][0], "/tmp/a.png");
         assert_eq!(args["ref"], "e2");
     }
 

@@ -1,9 +1,40 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { replaceInjectIfChanged } from "../desktop-use/host-branding.ts";
 import { join } from "node:path";
 import { parseHostShiftLine } from "./host-shift-protocol.ts";
 
 describe("host inject AppShot socket lines", () => {
+  it("replaces equal-sized dylibs without rewriting a mapped inode", () => {
+    const root = mkdtempSync(join(tmpdir(), "atmos-appshot-dylib-"));
+    try {
+      const src = join(root, "bundled");
+      const dest = join(root, "installed");
+      const previous = join(root, "mapped");
+      writeFileSync(src, "new");
+      writeFileSync(dest, "old");
+      linkSync(dest, previous);
+      expect(replaceInjectIfChanged(src, dest)).toBe(true);
+      expect(readFileSync(previous, "utf8")).toBe("old");
+      expect(readFileSync(dest, "utf8")).toBe("new");
+      expect(replaceInjectIfChanged(src, dest)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "retries a pending inject reload once the managed host is running",
+    () => {
+      execFileSync(process.execPath, [
+        join(import.meta.dir, "host-lifecycle.fixture.mjs"),
+        "reload",
+      ]);
+    },
+  );
+
   it("parses captured window payloads", () => {
     const parsed = parseHostShiftLine(
       JSON.stringify({

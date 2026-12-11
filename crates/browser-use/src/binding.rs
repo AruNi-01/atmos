@@ -1,12 +1,22 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::types::{BrowserBackendKind, BrowserResult, ResolvedFrom};
+use crate::types::{
+    BrowserAction, BrowserBackendKind, BrowserRequest, BrowserResult, ResolvedFrom,
+};
 
 const BINDING_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeWindow {
+    pub pid: i32,
+    pub window_id: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserBinding {
@@ -19,6 +29,8 @@ pub struct BrowserBinding {
     pub tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_window: Option<NativeWindow>,
     pub updated_at_ms: u64,
 }
 
@@ -37,6 +49,7 @@ impl BrowserBinding {
             target_id,
             tab_id,
             session_id,
+            native_window: None,
             updated_at_ms: now_ms(),
         }
     }
@@ -97,28 +110,116 @@ pub fn resolve_binding_scope(
         .or_else(|| BINDING_SCOPE_ENV.iter().find_map(|key| lookup(key)))
 }
 
+// A cleared row keeps its revision so an older request cannot recreate it.
+#[derive(Default, Serialize, Deserialize)]
+struct BindingState {
+    #[serde(default)]
+    revision: u64,
+    #[serde(flatten)]
+    binding: Option<BrowserBinding>,
+}
+
+struct BindingReceipt {
+    bytes: Option<Vec<u8>>,
+    state: BindingState,
+}
+
+impl BindingReceipt {
+    fn read(path: &Path) -> io::Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let state = bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or_default();
+        Ok(Self { bytes, state })
+    }
+}
+
 pub fn load_binding(binding_id: &str) -> Option<BrowserBinding> {
-    let path = binding_path(binding_id);
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    BindingReceipt::read(&binding_path(binding_id))
+        .ok()?
+        .state
+        .binding
 }
 
 pub fn save_binding(binding: &BrowserBinding) -> Result<(), String> {
-    let dir = bindings_dir();
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let path = binding_path(&binding.binding_id);
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let payload = serde_json::to_vec_pretty(binding).map_err(|error| error.to_string())?;
-    fs::write(&tmp, payload).map_err(|error| error.to_string())?;
-    fs::rename(&tmp, path).map_err(|error| error.to_string())
+    write_state(
+        &binding_path(&binding.binding_id),
+        None,
+        Some(binding.clone()),
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub fn clear_binding(binding_id: &str) -> Result<(), String> {
-    let path = binding_path(binding_id);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    write_state(&binding_path(binding_id), None, None).map_err(|error| error.to_string())
+}
+
+fn write_state(
+    path: &Path,
+    expected: Option<&BindingReceipt>,
+    binding: Option<BrowserBinding>,
+) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("binding directory"))?;
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    // The backend runs without a lock. Compare and replace only this scope
+    // under the lock, using the same bytes that supplied the request's route.
+    let current = BindingReceipt::read(path)?;
+    if expected.is_some_and(|seen| seen.bytes != current.bytes) {
+        return Ok(());
+    }
+    let revision = current
+        .state
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Browser binding revision exhausted"))?;
+    let payload = serde_json::to_vec_pretty(&BindingState { revision, binding })?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = fs::write(&tmp, payload).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    written
+}
+
+pub(crate) struct BindingSnapshot {
+    pub(crate) scope: String,
+    path: PathBuf,
+    // Missing and malformed receipts can be repaired if their contents still
+    // match. An I/O error gives us no basis for a conditional write.
+    receipt: Option<BindingReceipt>,
+}
+
+impl BindingSnapshot {
+    pub(crate) fn capture(binding_id: Option<&str>) -> Self {
+        let scope = resolve_binding_id(binding_id).expect("default binding scope");
+        let path = binding_path(&scope);
+        let receipt = BindingReceipt::read(&path).ok();
+        Self {
+            scope,
+            path,
+            receipt,
+        }
+    }
+
+    fn binding(&self) -> Option<&BrowserBinding> {
+        self.receipt.as_ref()?.state.binding.as_ref()
+    }
+
+    fn replace(&self, binding: Option<BrowserBinding>) {
+        if let Some(expected) = &self.receipt {
+            let _ = write_state(&self.path, Some(expected), binding);
+        }
     }
 }
 
@@ -138,20 +239,36 @@ pub fn apply_binding_defaults(
     session_id: Option<String>,
     binding_id: Option<&str>,
 ) -> AppliedBinding {
-    let binding_id = resolve_binding_id(binding_id);
-    let stored = binding_id.as_deref().and_then(load_binding);
+    resolve_snapshot(
+        &BindingSnapshot::capture(binding_id),
+        request_backend,
+        backend_explicit,
+        target_id,
+        tab_id,
+        session_id,
+    )
+}
+
+pub(crate) fn resolve_snapshot(
+    snapshot: &BindingSnapshot,
+    request_backend: BrowserBackendKind,
+    backend_explicit: bool,
+    target_id: Option<String>,
+    tab_id: Option<String>,
+    session_id: Option<String>,
+) -> AppliedBinding {
+    let stored = snapshot.binding();
     let backend = if backend_explicit {
         request_backend
     } else if crate::backends::embedded::embedded_host_available() {
         // Atmos Desktop is up → in-app Browser. Stored `external` must not win.
         BrowserBackendKind::Embedded
-    } else if let Some(stored) = stored.as_ref() {
+    } else if let Some(stored) = stored {
         stored.backend
     } else {
         request_backend
     };
-    let binding_id = binding_id.expect("default binding scope");
-    if let Some(stored) = stored.as_ref() {
+    if let Some(stored) = stored {
         if stored.backend != backend {
             return AppliedBinding {
                 backend,
@@ -162,17 +279,12 @@ pub fn apply_binding_defaults(
             };
         }
     }
-    let resolved_target = first_nonempty(
-        target_id.clone(),
-        stored.as_ref().and_then(|b| b.target_id.clone()),
-    );
-    let resolved_tab = first_nonempty(
-        tab_id.clone(),
-        stored.as_ref().and_then(|b| b.tab_id.clone()),
-    );
+    let resolved_target =
+        first_nonempty(target_id.clone(), stored.and_then(|b| b.target_id.clone()));
+    let resolved_tab = first_nonempty(tab_id.clone(), stored.and_then(|b| b.tab_id.clone()));
     let resolved_session = first_nonempty(
         session_id.clone(),
-        stored.as_ref().and_then(|b| b.session_id.clone()),
+        stored.and_then(|b| b.session_id.clone()),
     );
     let used_stored = stored.is_some()
         && ((target_id.is_none() && resolved_target.is_some())
@@ -183,9 +295,9 @@ pub fn apply_binding_defaults(
         tab_id: resolved_tab,
         session_id: resolved_session,
         resolved_from: used_stored.then(|| ResolvedFrom {
-            binding_id: Some(binding_id),
-            target_id: stored.as_ref().and_then(|b| b.target_id.clone()),
-            tab_id: stored.as_ref().and_then(|b| b.tab_id.clone()),
+            binding_id: Some(snapshot.scope.clone()),
+            target_id: stored.and_then(|b| b.target_id.clone()),
+            tab_id: stored.and_then(|b| b.tab_id.clone()),
         }),
     }
 }
@@ -213,17 +325,48 @@ pub fn apply_result_to_binding(
     tab_action: Option<&str>,
     result: &BrowserResult,
 ) {
-    let Some(binding_id) = resolve_binding_id(binding_id) else {
-        return;
-    };
+    update_binding(
+        &BindingSnapshot::capture(binding_id),
+        backend,
+        action,
+        tab_action,
+        result,
+        None,
+    );
+}
+
+pub(crate) fn record_request_binding(
+    snapshot: &BindingSnapshot,
+    req: &BrowserRequest,
+    result: &BrowserResult,
+) {
+    update_binding(
+        snapshot,
+        req.backend,
+        req.action,
+        req.tab_action.as_deref(),
+        result,
+        Some(req),
+    );
+}
+
+fn update_binding(
+    snapshot: &BindingSnapshot,
+    backend: BrowserBackendKind,
+    action: BrowserAction,
+    tab_action: Option<&str>,
+    result: &BrowserResult,
+    request: Option<&BrowserRequest>,
+) {
+    let stored = snapshot.binding();
     if !result.ok {
         if should_clear_dead_binding(result) {
-            let _ = clear_binding(&binding_id);
+            snapshot.replace(None);
         }
         return;
     }
     if action == crate::types::BrowserAction::End {
-        let _ = clear_binding(&binding_id);
+        snapshot.replace(None);
         return;
     }
     if action == crate::types::BrowserAction::Tabs {
@@ -233,30 +376,100 @@ pub fn apply_result_to_binding(
         }
         if tab_action == "close" {
             let (closed_target, _, _) = extract_ids(result);
-            if let Some(stored) = load_binding(&binding_id) {
+            if let Some(stored) = stored {
                 if closed_target.is_some() && stored.target_id == closed_target {
-                    let _ = clear_binding(&binding_id);
+                    snapshot.replace(None);
                 }
             }
             return;
         }
     }
-    let (target_id, tab_id, session_id) = extract_ids(result);
+    let (mut target_id, mut tab_id, mut session_id) = extract_ids(result);
+    let mut native_window = None;
+    if let Some(req) = request
+        .filter(|_| backend == BrowserBackendKind::External && action != BrowserAction::Prepare)
+    {
+        if action == BrowserAction::State
+            && req.target_id.is_none()
+            && req.tab_id.is_none()
+            && target_id.is_some()
+            && tab_id.is_some()
+        {
+            native_window = req
+                .pid
+                .zip(req.window_id)
+                .filter(|(pid, window)| *pid > 0 && *window > 0)
+                .map(|(pid, window_id)| NativeWindow { pid, window_id });
+        }
+        // The native action record can acknowledge delivery without repeating the route.
+        target_id = target_id.or_else(|| req.target_id.clone());
+        tab_id = tab_id.or_else(|| req.tab_id.clone());
+        if target_id.is_some() && tab_id.is_some() {
+            session_id = Some(engine_session_id(
+                Some(&snapshot.scope),
+                req.session.as_deref(),
+            ));
+        }
+    }
     if target_id.is_none() && tab_id.is_none() && session_id.is_none() {
         return;
     }
-    let stored = load_binding(&binding_id);
-    let binding = BrowserBinding::new(
-        binding_id,
+    let mut binding = BrowserBinding::new(
+        &snapshot.scope,
         backend,
-        first_nonempty(target_id, stored.as_ref().and_then(|b| b.target_id.clone())),
-        first_nonempty(tab_id, stored.as_ref().and_then(|b| b.tab_id.clone())),
-        first_nonempty(
-            session_id,
-            stored.as_ref().and_then(|b| b.session_id.clone()),
-        ),
+        first_nonempty(target_id, stored.and_then(|b| b.target_id.clone())),
+        first_nonempty(tab_id, stored.and_then(|b| b.tab_id.clone())),
+        first_nonempty(session_id, stored.and_then(|b| b.session_id.clone())),
     );
-    let _ = save_binding(&binding);
+    let same_route = stored.filter(|previous| {
+        binding.backend == previous.backend
+            && binding.session_id == previous.session_id
+            && binding.target_id == previous.target_id
+            && binding.tab_id == previous.tab_id
+    });
+    binding.native_window =
+        native_window.or_else(|| same_route.and_then(|previous| previous.native_window));
+    if same_route.is_some_and(|previous| binding.native_window == previous.native_window) {
+        return;
+    }
+    snapshot.replace(Some(binding));
+}
+
+/// Only a successful native bind can associate opaque CDP IDs with a window.
+pub(crate) fn window_for_external_action(
+    req: &BrowserRequest,
+    session: &str,
+    reply: &Value,
+) -> Option<NativeWindow> {
+    let scope = resolve_binding_id(req.binding_id.as_deref())?;
+    let stored = load_binding(&scope)?;
+    let target = req.target_id.as_deref()?;
+    let tab = req.tab_id.as_deref()?;
+    let bound_route = (
+        stored.target_id.as_deref()?,
+        stored.tab_id.as_deref()?,
+        stored.session_id.as_deref()?,
+    );
+    if req.backend != BrowserBackendKind::External
+        || stored.backend != req.backend
+        || stored.binding_id != scope
+        || bound_route != (target, tab, session)
+    {
+        return None;
+    }
+    let window = stored.native_window?;
+    let matches_reply = |key: &str, expected: &str| {
+        reply
+            .get(key)
+            .is_none_or(|value| value.as_str() == Some(expected))
+    };
+    (matches_reply("target_id", target)
+        && matches_reply("tab_id", tab)
+        && matches_reply("session", session)
+        && matches_reply("session_id", session)
+        && req.pid.is_none_or(|pid| pid == window.pid)
+        && req.window_id.is_none_or(|id| id == window.window_id))
+    .then_some(window)
 }
 
 fn should_clear_dead_binding(result: &BrowserResult) -> bool {
@@ -336,20 +549,9 @@ fn bindings_dir() -> PathBuf {
 }
 
 fn binding_path(binding_id: &str) -> PathBuf {
-    bindings_dir().join(format!("{}.json", sanitize_binding_id(binding_id)))
-}
-
-fn sanitize_binding_id(binding_id: &str) -> String {
-    binding_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let digest = Sha256::digest(binding_id.as_bytes());
+    // Isolate these keys from the old lossy filenames on case-insensitive filesystems.
+    bindings_dir().join("v2").join(format!("{digest:x}.json"))
 }
 
 fn atmos_home() -> PathBuf {
@@ -374,9 +576,257 @@ pub(crate) static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 mod tests {
     use super::*;
 
+    fn with_binding_home(run: impl FnOnce(&Path)) {
+        let _guard = TEST_HOME_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ATMOS_BROWSER_USE_HOME");
+        std::env::set_var("ATMOS_BROWSER_USE_HOME", home.path());
+        run(home.path());
+        match previous {
+            Some(value) => std::env::set_var("ATMOS_BROWSER_USE_HOME", value),
+            None => std::env::remove_var("ATMOS_BROWSER_USE_HOME"),
+        }
+    }
+
+    fn request(scope: &str, action: BrowserAction) -> BrowserRequest {
+        BrowserRequest {
+            action,
+            binding_id: Some(scope.into()),
+            backend_explicit: true,
+            ..Default::default()
+        }
+    }
+
+    fn begin(mut request: BrowserRequest) -> (BrowserRequest, BindingSnapshot) {
+        let (_, snapshot) = crate::apply_scoped_binding(&mut request);
+        (request, snapshot)
+    }
+
+    fn complete((request, snapshot): (BrowserRequest, BindingSnapshot), reply: &BrowserResult) {
+        record_request_binding(&snapshot, &request, reply);
+    }
+
+    fn route(target: &str) -> BrowserResult {
+        BrowserResult {
+            ok: true,
+            target_id: Some(target.into()),
+            tab_id: Some(format!("tab-{target}")),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn sanitize_replaces_path_separators() {
-        assert_eq!(sanitize_binding_id("a/b:c"), "a_b_c");
+    fn stale_page_actions_and_session_end_preserve_new_binding() {
+        with_binding_home(|_| {
+            let scope = "pane";
+            let bind = BrowserRequest {
+                pid: Some(41),
+                window_id: Some(72),
+                ..request(scope, BrowserAction::State)
+            };
+            complete(begin(bind.clone()), &route("A"));
+            let path = binding_path(scope);
+            let initial = fs::read(&path).unwrap();
+            let click = BrowserRequest {
+                element_ref: Some("p2:0".into()),
+                ..request(scope, BrowserAction::Click)
+            };
+            let old_click = begin(click.clone());
+            assert_eq!(old_click.0.target_id.as_deref(), Some("A"));
+            let explicit = BrowserRequest {
+                target_id: Some("C".into()),
+                tab_id: Some("tab-C".into()),
+                ..click.clone()
+            };
+            let old_explicit = begin(explicit.clone());
+            let old_dead = begin(click.clone());
+            let old_end = begin(request(scope, BrowserAction::End));
+            let next_bind = begin(BrowserRequest {
+                window_id: Some(73),
+                ..bind
+            });
+
+            // An ordinary snapshot may complete before the explicit switch.
+            complete(begin(request(scope, BrowserAction::State)), &route("A"));
+            assert_eq!(fs::read(&path).unwrap(), initial);
+            complete(next_bind, &route("B"));
+            let newer = fs::read(&path).unwrap();
+            assert_eq!(
+                load_binding(scope)
+                    .unwrap()
+                    .native_window
+                    .unwrap()
+                    .window_id,
+                73
+            );
+
+            let ack = BrowserResult {
+                ok: true,
+                ..Default::default()
+            };
+            complete(old_click, &ack);
+            complete(old_explicit, &ack);
+            complete(
+                old_dead,
+                &BrowserResult {
+                    error_code: Some("browser_route_unavailable".into()),
+                    ..Default::default()
+                },
+            );
+            complete(old_end, &ack);
+            assert_eq!(fs::read(&path).unwrap(), newer);
+            assert_eq!(begin(click).0.target_id.as_deref(), Some("B"));
+
+            complete(begin(explicit), &ack);
+            let latest = load_binding(scope).unwrap();
+            assert_eq!(latest.target_id.as_deref(), Some("C"));
+            assert!(latest.native_window.is_none());
+            complete(begin(request(scope, BrowserAction::End)), &ack);
+            assert!(load_binding(scope).is_none());
+        });
+    }
+
+    #[test]
+    fn stale_tab_close_and_stale_result_from_empty_scope_preserve_changes() {
+        with_binding_home(|_| {
+            let scope = "pane";
+            let state = BrowserRequest {
+                backend: BrowserBackendKind::Embedded,
+                ..request(scope, BrowserAction::State)
+            };
+            let originally_empty = begin(state.clone());
+            complete(begin(state.clone()), &route("A"));
+            let close = BrowserRequest {
+                action: BrowserAction::Tabs,
+                tab_action: Some("close".into()),
+                ..state.clone()
+            };
+            let old_close = begin(close.clone());
+            assert_eq!(old_close.0.target_id.as_deref(), Some("A"));
+            complete(begin(state), &route("B"));
+            complete(old_close, &route("A"));
+            assert_eq!(load_binding(scope).unwrap().target_id.as_deref(), Some("B"));
+            complete(begin(close), &route("B"));
+            assert!(load_binding(scope).is_none());
+            complete(originally_empty, &route("A"));
+            assert!(load_binding(scope).is_none());
+        });
+    }
+
+    #[test]
+    fn damaged_receipt_is_repaired_only_if_unchanged() {
+        with_binding_home(|_| {
+            let scope = "pane";
+            let path = binding_path(scope);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"{").unwrap();
+            let bind = BrowserRequest {
+                pid: Some(41),
+                window_id: Some(72),
+                ..request(scope, BrowserAction::State)
+            };
+            let stale = begin(bind.clone());
+            fs::write(&path, b"{\"").unwrap();
+            complete(stale, &route("A"));
+            assert_eq!(fs::read(&path).unwrap(), b"{\"");
+            let concurrent = begin(bind.clone());
+            complete(begin(bind), &route("B"));
+            complete(concurrent, &route("A"));
+            assert_eq!(load_binding(scope).unwrap().target_id.as_deref(), Some("B"));
+        });
+    }
+
+    #[test]
+    fn colliding_legacy_scope_names_update_independently() {
+        with_binding_home(|home| {
+            let scopes = ["team:x", "team_x", "Team:x"];
+            // A literal digest was also a valid scope in the old filename format.
+            let legacy_dir = home.join("bindings");
+            fs::create_dir_all(&legacy_dir).unwrap();
+            let legacy_name = binding_path(scopes[0]);
+            let old = BrowserBinding::new(
+                "unrelated",
+                BrowserBackendKind::External,
+                Some("wrong".into()),
+                None,
+                None,
+            );
+            fs::write(
+                legacy_dir.join(legacy_name.file_name().unwrap()),
+                serde_json::to_vec(&old).unwrap(),
+            )
+            .unwrap();
+            let ready = std::sync::Barrier::new(scopes.len());
+            std::thread::scope(|threads| {
+                for scope in scopes {
+                    let ready = &ready;
+                    threads.spawn(move || {
+                        let pending = begin(request(scope, BrowserAction::State));
+                        ready.wait();
+                        assert!(pending.0.target_id.is_none());
+                        complete(pending, &route(scope));
+                    });
+                }
+            });
+            for scope in scopes {
+                assert_eq!(
+                    begin(request(scope, BrowserAction::Click))
+                        .0
+                        .target_id
+                        .as_deref(),
+                    Some(scope)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn unavailable_binding_storage_preserves_explicit_page_route() {
+        with_binding_home(|home| {
+            fs::write(home.join("bindings"), b"occupied").unwrap();
+            let pending = begin(BrowserRequest {
+                target_id: Some("B".into()),
+                tab_id: Some("tab-B".into()),
+                element_ref: Some("p2:0".into()),
+                ..request("pane", BrowserAction::Click)
+            });
+            let (verb, args) = crate::build_external_tool_call(&pending.0).unwrap();
+            assert_eq!(verb, "browser_click");
+            assert_eq!(args["target_id"], "B");
+            assert_eq!(args["tab_id"], "tab-B");
+            complete(
+                pending,
+                &BrowserResult {
+                    ok: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(fs::read(home.join("bindings")).unwrap(), b"occupied");
+        });
+    }
+
+    #[test]
+    fn distinct_scopes_have_distinct_bounded_case_insensitive_file_names() {
+        let ids = [
+            "team:x",
+            "team_x",
+            "Team:x",
+            "team/x",
+            "一组",
+            "二组",
+            &"x".repeat(1000),
+        ];
+        let names: std::collections::HashSet<_> = ids
+            .iter()
+            .map(|id| {
+                let path = binding_path(id);
+                let name = path.file_name().unwrap().to_str().unwrap().to_lowercase();
+                assert_eq!(name.len(), 64 + ".json".len());
+                assert!(path.ends_with(Path::new("v2").join(&name)));
+                name
+            })
+            .collect();
+        assert_eq!(names.len(), ids.len());
     }
 
     #[test]

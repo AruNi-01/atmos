@@ -761,7 +761,7 @@ export class BrowserUseControlPlane {
       if (!host || host.isDestroyed()) return;
       const content = host.getContentBounds();
       const mapped = mapGuestRectToScreen(content, el.rect);
-      showEmbeddedBrowserChrome({
+      void showEmbeddedBrowserChrome({
         status,
         cursor: mapped.cursor,
         bounds: mapped.bounds,

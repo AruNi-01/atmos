@@ -4,9 +4,14 @@ use super::args::*;
 use desktop_use::{drive, CoordSpace, DesktopUseManager, DriveAction, DriveRequest, HighlightMode};
 use serde_json::{json, Value};
 
-pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
-    let mgr = DesktopUseManager::new();
-    let req = match command {
+pub(super) fn drive_cmd(command: DriveCommand, session: Option<String>) -> Result<Value, String> {
+    let request = drive_request(command, session)?;
+    let result = drive(&DesktopUseManager::new(), request);
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+fn drive_request(command: DriveCommand, session: Option<String>) -> Result<DriveRequest, String> {
+    let mut req = match command {
         DriveCommand::Screenshot(a) => DriveRequest {
             action: DriveAction::Screenshot,
             out_path: a.out.map(Into::into),
@@ -17,6 +22,7 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
         DriveCommand::RightClick(a) => click_like(DriveAction::RightClick, a)?,
         DriveCommand::Drag(a) => DriveRequest {
             action: DriveAction::Drag,
+            ui_tree_revision: a.guard.ui_tree_revision,
             from_x: Some(a.from_x),
             from_y: Some(a.from_y),
             to_x: Some(a.to_x),
@@ -29,9 +35,12 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
         },
         DriveCommand::Scroll(a) => DriveRequest {
             action: DriveAction::Scroll,
+            ui_tree_revision: a.guard.ui_tree_revision,
             direction: Some(a.direction),
             amount: a.amount,
             scroll_by: a.by,
+            coord_space: CoordSpace::parse(&a.coord_space)
+                .ok_or_else(|| format!("invalid --coord-space {:?}", a.coord_space))?,
             x: a.x,
             y: a.y,
             pid: a.pid,
@@ -50,9 +59,11 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
                 .collect();
             DriveRequest {
                 action: DriveAction::Hotkey,
+                ui_tree_revision: a.guard.ui_tree_revision,
                 keys: Some(json!(keys)),
                 pid: a.pid,
                 window_id: a.window_id,
+                element_token: a.element_token,
                 delivery_mode: Some(a.delivery_mode),
                 highlight: HighlightMode::Off,
                 ..Default::default()
@@ -60,22 +71,32 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
         }
         DriveCommand::Key(a) => DriveRequest {
             action: DriveAction::PressKey,
+            ui_tree_revision: a.guard.ui_tree_revision,
             key: Some(a.key),
             pid: a.pid,
             window_id: a.window_id,
+            element_token: a.element_token,
             delivery_mode: Some(a.delivery_mode),
             highlight: HighlightMode::Off,
             ..Default::default()
         },
         DriveCommand::Move(a) => {
-            let coord_space = CoordSpace::parse(&a.coord_space)
-                .ok_or_else(|| format!("invalid --coord-space {:?}", a.coord_space))?;
+            let coord_space = match a.coord_space.as_deref() {
+                Some(unit) => CoordSpace::parse(unit)
+                    .ok_or_else(|| format!("invalid --coord-space {unit:?}"))?,
+                None if a.window_id.is_none() && a.delivery_mode == "background" => {
+                    CoordSpace::Points
+                }
+                None => CoordSpace::Png,
+            };
             DriveRequest {
                 action: DriveAction::MoveCursor,
                 x: Some(a.x),
                 y: Some(a.y),
                 coord_space,
-                session: a.session,
+                pid: a.pid,
+                window_id: a.window_id,
+                delivery_mode: Some(a.delivery_mode),
                 highlight: HighlightMode::Off,
                 ..Default::default()
             }
@@ -149,6 +170,7 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
                 .ok_or_else(|| format!("invalid --coord-space {:?}", a.coord_space))?;
             DriveRequest {
                 action: DriveAction::Type,
+                ui_tree_revision: a.guard.ui_tree_revision,
                 text: Some(a.text),
                 x: a.x,
                 y: a.y,
@@ -175,11 +197,54 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
             pid: Some(a.pid),
             window_id: Some(a.window_id),
             include_screenshot: a.screenshot,
+            since: a.since,
             max_elements: a.max_elements,
             max_depth: a.max_depth,
             query: a.query,
             highlight: HighlightMode::Auto,
             ..Default::default()
+        },
+        DriveCommand::RunSteps(a) => {
+            let steps: Vec<Value> = serde_json::from_str(&a.steps)
+                .map_err(|e| format!("--steps must be a JSON array: {e}"))?;
+            let observe: Option<serde_json::Map<String, Value>> = a
+                .observe
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| format!("--observe must be a JSON object: {e}"))?;
+            DriveRequest {
+                action: DriveAction::RunSteps,
+                steps,
+                observe: observe.map(Value::Object),
+                pid: a.pid,
+                window_id: a.window_id,
+                delivery_mode: Some(a.delivery_mode),
+                highlight: HighlightMode::Off,
+                ..Default::default()
+            }
+        }
+        DriveCommand::Display { command } => match command {
+            DisplayCommand::Create {
+                name,
+                width,
+                height,
+            } => DriveRequest {
+                action: DriveAction::DisplayCreate,
+                display_name: name,
+                width,
+                height,
+                ..Default::default()
+            },
+            DisplayCommand::List => DriveRequest {
+                action: DriveAction::DisplayList,
+                ..Default::default()
+            },
+            DisplayCommand::Remove { display_id } => DriveRequest {
+                action: DriveAction::DisplayRemove,
+                display_id: Some(display_id),
+                ..Default::default()
+            },
         },
         DriveCommand::Highlight(a) => {
             let mode = a.mode.to_ascii_lowercase();
@@ -221,6 +286,7 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
         },
         DriveCommand::SetValue(a) => DriveRequest {
             action: DriveAction::SetValue,
+            ui_tree_revision: a.guard.ui_tree_revision,
             text: Some(a.text),
             pid: a.pid,
             window_id: a.window_id,
@@ -270,8 +336,8 @@ pub(super) fn drive_cmd(command: DriveCommand) -> Result<Value, String> {
             }
         }
     };
-    let result = drive(&mgr, req);
-    serde_json::to_value(result).map_err(|e| e.to_string())
+    req.session = session;
+    Ok(req)
 }
 
 fn click_like(action: DriveAction, a: ClickArgs) -> Result<DriveRequest, String> {
@@ -287,30 +353,15 @@ fn click_like(action: DriveAction, a: ClickArgs) -> Result<DriveRequest, String>
             a.highlight
         )
     })?;
-    let has_element =
-        a.element_token.is_some() || (a.element_index.is_some() && a.snapshot_id.is_some());
-    // Engine 0.17: double_click/right_click require pid. click may use scope=desktop without pid.
-    let needs_pid = matches!(action, DriveAction::DoubleClick | DriveAction::RightClick);
-    if needs_pid && a.pid.is_none() {
-        return Err(
-            "double-click/right-click require --pid (engine 0.17 has no desktop-scope path)".into(),
-        );
-    }
-    let pid = if needs_pid || has_element || a.window_id.is_some() {
-        a.pid
-    } else {
-        // Strip bare --pid on screen-absolute click so coords stay desktop-scope.
-        None
-    };
     Ok(DriveRequest {
         action,
         x: a.x,
         y: a.y,
-        pid,
+        pid: a.pid,
         window_id: a.window_id,
         delivery_mode: Some(a.delivery_mode),
         coord_space,
-        session: a.session,
+        ui_tree_revision: a.guard.ui_tree_revision,
         element_token: a.element_token,
         element_index: a.element_index,
         snapshot_id: a.snapshot_id,
@@ -319,4 +370,143 @@ fn click_like(action: DriveAction, a: ClickArgs) -> Result<DriveRequest, String>
         agent_name: a.agent_name,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
+
+    fn request(args: &[&str]) -> DriveRequest {
+        let cli = Cli::try_parse_from(
+            ["atmos", "desktop-use", "drive", "--session", "work-23"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let Some(Commands::DesktopUse {
+            command: DesktopUseCommand::Drive { command, session },
+        }) = cli.command
+        else {
+            panic!("expected drive command");
+        };
+        drive_request(*command, session).unwrap()
+    }
+
+    #[test]
+    fn every_guarded_action_forwards_the_revision_and_session() {
+        let actions: &[&[&str]] = &[
+            &["click"],
+            &["double-click"],
+            &["right-click"],
+            &[
+                "drag", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4",
+            ],
+            &["scroll", "--direction", "down"],
+            &["type", "--text", "hello"],
+            &["key", "--key", "Return"],
+            &["hotkey", "--keys", "cmd,c"],
+            &["set-value", "--text", "hello"],
+        ];
+        for args in actions {
+            let req = request(&[&args[..], &["--ui-tree-revision", "83"]].concat());
+            assert_eq!(req.ui_tree_revision, Some(83), "{args:?}");
+            assert_eq!(req.session.as_deref(), Some("work-23"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn pid_focus_and_visual_cursor_use_distinct_native_routes() {
+        for args in [
+            &["type", "--text", "abc"][..],
+            &["key", "--key", "return"],
+            &["hotkey", "--keys", "shift,tab"],
+            &["scroll", "--direction", "down"],
+        ] {
+            let missing = request(args);
+            assert!(desktop_use::build_engine_call(&missing)
+                .unwrap_err()
+                .contains("--pid"));
+            let req = request(&[args, &["--pid", "33"]].concat());
+            let (_, wire) = desktop_use::build_engine_call(&req).unwrap();
+            assert_eq!(wire["pid"], 33);
+            assert_eq!(wire["delivery_mode"], "background");
+        }
+        let cursor = request(&["move", "--x", "90", "--y", "-10"]);
+        assert_eq!(cursor.coord_space, CoordSpace::Points);
+        let (_, wire) = desktop_use::build_engine_call(&cursor).unwrap();
+        assert!(wire.get("target").is_none());
+        for args in [
+            &["key", "--key", "return"][..],
+            &["hotkey", "--keys", "shift,tab"],
+        ] {
+            assert_eq!(
+                request(&[args, &["--element-token", "s2:7"]].concat())
+                    .element_token
+                    .as_deref(),
+                Some("s2:7")
+            );
+        }
+    }
+
+    #[test]
+    fn displays_and_window_frames_share_the_named_session_and_allow_left_hand_displays() {
+        let create = request(&[
+            "display", "create", "--name", "Reports", "--width", "1440", "--height", "900",
+        ]);
+        assert_eq!(create.action, DriveAction::DisplayCreate);
+        assert_eq!(create.display_name.as_deref(), Some("Reports"));
+        assert_eq!((create.width, create.height), (Some(1440), Some(900)));
+        assert_eq!(
+            request(&["display", "list"]).action,
+            DriveAction::DisplayList
+        );
+        let remove = request(&["display", "remove", "--display-id", "12"]);
+        assert_eq!(remove.action, DriveAction::DisplayRemove);
+        assert_eq!(remove.display_id, Some(12));
+        let frame = request(&[
+            "window-frame",
+            "--pid",
+            "44",
+            "--window-id",
+            "81",
+            "--x",
+            "-1440",
+            "--y",
+            "-8",
+            "--width",
+            "1000",
+            "--height",
+            "680",
+        ]);
+        assert_eq!((frame.x, frame.y), (Some(-1440), Some(-8)));
+        for mut args in [
+            vec!["click"],
+            vec!["type", "--text", "Hi"],
+            vec!["move"],
+            vec!["scroll", "--direction", "down"],
+        ] {
+            args.extend([
+                "--coord-space",
+                "points",
+                "--x",
+                "-1200",
+                "--y",
+                "-3",
+                "--pid",
+                "44",
+                "--window-id",
+                "81",
+            ]);
+            let req = request(&args);
+            assert_eq!(
+                (req.x, req.y, req.coord_space),
+                (Some(-1200), Some(-3), CoordSpace::Points)
+            );
+        }
+        for req in [create, remove, frame, request(&["session-end"])] {
+            assert_eq!(req.session.as_deref(), Some("work-23"));
+        }
+    }
 }

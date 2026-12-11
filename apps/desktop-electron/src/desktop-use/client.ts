@@ -14,14 +14,16 @@
  * a newer unrelated CLI exists on the release channel.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { DesktopCommandError } from "../errors.js";
 
 const execFileAsync = promisify(execFile);
+const DRIVER_ENSURE_TIMEOUT_MS = 2 * 60 * 60_000;
 
 /** Must match Rust `desktop_use::MANIFEST_ENV`. */
 export const DESKTOP_USE_MANIFEST_ENV = "ATMOS_DESKTOP_USE_MANIFEST";
@@ -83,6 +85,12 @@ export type DesktopUseCliStatus = AtmosCliProbe & {
 export type CliRequirementJson = {
   schema_version?: number;
   min_cli_version: string;
+};
+
+type DesktopUsePaths = {
+  home?: string;
+  resourcesPath?: string;
+  repoRoot?: string | null;
 };
 
 export type DesktopUseStatusJson = {
@@ -327,10 +335,6 @@ export function resolveDesktopUseManifestPath(opts?: {
   resourcesPath?: string;
   repoRoot?: string | null;
 }): string | null {
-  if (process.env[DESKTOP_USE_MANIFEST_ENV] && existsSync(process.env[DESKTOP_USE_MANIFEST_ENV]!)) {
-    return process.env[DESKTOP_USE_MANIFEST_ENV]!;
-  }
-
   const resourcesPath =
     opts?.resourcesPath ?? (typeof process.resourcesPath === "string" ? process.resourcesPath : "");
   if (resourcesPath) {
@@ -353,37 +357,26 @@ export function resolveDesktopUseManifestPath(opts?: {
     /* ignore */
   }
 
-  return null;
+  const inherited = process.env[DESKTOP_USE_MANIFEST_ENV];
+  return inherited && existsSync(inherited) ? inherited : null;
 }
 
-function childEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  const manifest = resolveDesktopUseManifestPath();
-  if (manifest) {
-    env[DESKTOP_USE_MANIFEST_ENV] = manifest;
-  }
-  return env;
-}
-
-function cliNotInstalledError(_path: string): Error {
-  // Product-facing copy: use the term "CLI", never filesystem paths.
-  const err = new Error(
+function cliNotInstalledError(): DesktopCommandError {
+  return new DesktopCommandError(
+    CLI_NOT_INSTALLED_CODE,
     "Atmos CLI is not installed. Open Settings → Desktop Use (or About) to install.",
   );
-  (err as Error & { code?: string }).code = CLI_NOT_INSTALLED_CODE;
-  return err;
-}
-
-function defaultDataDir(): string {
-  return join(atmosHomeDir(), "desktop-use");
 }
 
 /** Soft status when CLI is missing or below package min — no ENOENT red text. */
-function statusWhenCliUnavailable(cli: DesktopUseCliStatus): DesktopUseStatusJson {
+function statusWhenCliUnavailable(
+  cli: DesktopUseCliStatus,
+  opts?: DesktopUsePaths,
+): DesktopUseStatusJson {
   const reason = cli.update_required ? CLI_UPDATE_REQUIRED_CODE : CLI_NOT_INSTALLED_CODE;
   return {
     product: "Desktop Use",
-    data_dir: defaultDataDir(),
+    data_dir: process.env.ATMOS_DESKTOP_USE_HOME || join(atmosHomeDir(opts), "data", "desktop-use"),
     capture: {
       available: false,
       platform: process.platform,
@@ -410,113 +403,96 @@ function statusWhenCliUnavailable(cli: DesktopUseCliStatus): DesktopUseStatusJso
   };
 }
 
-/** Loopback Runtime URL for Desktop Use host APIs (APP-076). */
-export function desktopUseRuntimeUrl(
-  path: string,
-  opts?: { host?: string; port?: number },
-): string {
-  const host = opts?.host ?? "127.0.0.1";
-  const port =
-    opts?.port ?? (process.env.ATMOS_PORT ? parseInt(process.env.ATMOS_PORT, 10) : 30303);
-  const normalized = path.startsWith("/") ? path : `/${path}`;
-  return `http://${host}:${port}${normalized}`;
-}
-
-function desktopUsePathForCliArgs(args: string[]): string | null {
-  const joined = args.join(" ");
-  if (joined === "status") return "/api/desktop-use/status";
-  if (joined === "doctor") return "/api/desktop-use/doctor";
-  if (joined === "driver stop") return "/api/desktop-use/driver/stop";
-  if (joined === "driver restart") return "/api/desktop-use/driver/restart";
-  if (joined === "driver check") return "/api/desktop-use/driver/check";
-  if (joined === "driver uninstall") return "/api/desktop-use/driver/uninstall";
-  if (joined === "driver ensure") return "/api/desktop-use/driver/ensure";
-  if (joined.startsWith("driver ensure")) return "/api/desktop-use/driver/ensure?force=true";
-  if (joined === "prefs" || joined === "prefs get") return "/api/desktop-use/prefs";
-  return null;
-}
-
-async function fetchDesktopUseRuntime(
-  path: string,
-  method: "GET" | "POST" | "PUT" = "GET",
-  body?: unknown,
-): Promise<unknown | null> {
+function readCliResponse(stdout: string, error?: ExecFileException): unknown {
+  let output;
   try {
-    const url = desktopUseRuntimeUrl(path);
-    const res = await fetch(url, {
-      method,
-      signal: AbortSignal.timeout(20_000),
-      headers: body ? { "content-type": "application/json" } : undefined,
-      body: body != null ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { success?: boolean; data?: unknown };
-    if (json && json.success === true) return json.data ?? json;
-    return json;
+    output = JSON.parse(stdout);
   } catch {
-    return null;
+    throw error ?? new Error("Desktop Use returned invalid JSON");
   }
+  if (output?.command === "atmos desktop-use") {
+    if (output.ok === false && output.error?.message) {
+      throw new DesktopCommandError(output.error.code, output.error.message);
+    }
+    if (output.ok === true && !error) return output.result;
+  }
+  throw error ?? new Error("Desktop Use returned an invalid CLI response");
 }
 
-export async function runDesktopUseJson(args: string[], timeoutMs = 20_000): Promise<unknown> {
-  const runtimePath = desktopUsePathForCliArgs(args);
-  if (runtimePath) {
-    const method = runtimePath.includes("/driver/") ? "POST" : "GET";
-    const viaRuntime = await fetchDesktopUseRuntime(runtimePath, method);
-    if (viaRuntime != null) return viaRuntime;
+/** All Desktop actions address the local host selected by this package. */
+export async function runPinnedDesktopUseCli(
+  args: string[],
+  timeoutMs: number,
+  cli: DesktopUseCliStatus,
+  opts?: DesktopUsePaths,
+): Promise<unknown> {
+  if (!cli.installed) throw cliNotInstalledError();
+  if (cli.update_required) {
+    throw new DesktopCommandError(
+      CLI_UPDATE_REQUIRED_CODE,
+      `Desktop Use requires Atmos CLI ${cli.min_cli_version} or later. Update the CLI in Settings.`,
+    );
   }
-  const cli = resolveAtmosCliPath();
-  if (!existsSync(cli)) {
-    throw cliNotInstalledError(cli);
+  const manifest = resolveDesktopUseManifestPath(opts);
+  if (!manifest) throw new Error("Desktop Use engine manifest is missing from this installation.");
+  const env: NodeJS.ProcessEnv = { ...process.env, [DESKTOP_USE_MANIFEST_ENV]: manifest };
+  delete env.ATMOS_API_URL;
+  delete env.ATMOS_DESKTOP_USE_HOST_ICON;
+  if (process.platform === "darwin" && args[0] === "driver" && args[1] === "ensure") {
+    const { resolveHostAppIconPath } = await import("./host-branding.js");
+    const icon = resolveHostAppIconPath(
+      opts?.resourcesPath ? { extraRoots: [join(opts.resourcesPath, "icons")] } : undefined,
+    );
+    if (icon) env.ATMOS_DESKTOP_USE_HOST_ICON = icon;
   }
-  const { stdout, stderr } = await execFileAsync(cli, ["desktop-use", ...args, "--json"], {
+  return execFileAsync(cli.path, ["desktop-use", ...args, "--timeout-ms", String(timeoutMs)], {
     timeout: timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
-    env: childEnv(),
-  });
-  const text = (stdout || "").trim() || (stderr || "").trim();
-  if (!text) {
-    throw new Error("Desktop Use returned empty output");
-  }
-  // CLI may print human lines; find last JSON object
-  const start = text.indexOf("{");
-  const jsonText = start >= 0 ? text.slice(start) : text;
-  return JSON.parse(jsonText) as unknown;
+    env,
+  }).then(
+    ({ stdout }) => readCliResponse(stdout),
+    (error: ExecFileException & { stdout: string }) => readCliResponse(error.stdout, error),
+  );
 }
 
-export async function desktopUseStatus(): Promise<DesktopUseStatusJson> {
-  const cli = await probeAtmosCliWithRequirement();
-  const viaRuntime = await fetchDesktopUseRuntime("/api/desktop-use/status", "GET");
-  if (viaRuntime && typeof viaRuntime === "object") {
-    return {
-      ...(viaRuntime as DesktopUseStatusJson),
-      cli,
-    };
-  }
+export async function runDesktopUseJson(
+  args: string[],
+  timeoutMs = 20_000,
+  opts?: DesktopUsePaths,
+): Promise<unknown> {
+  return runPinnedDesktopUseCli(args, timeoutMs, await probeAtmosCliWithRequirement(opts), opts);
+}
+
+export async function desktopUseStatus(opts?: DesktopUsePaths): Promise<DesktopUseStatusJson> {
+  const cli = await probeAtmosCliWithRequirement(opts);
   if (!cli.installed || cli.update_required) {
-    return statusWhenCliUnavailable(cli);
+    return statusWhenCliUnavailable(cli, opts);
   }
-  const status = (await runDesktopUseJson(["status"])) as DesktopUseStatusJson;
+  const status = (await runPinnedDesktopUseCli(
+    ["status"],
+    20_000,
+    cli,
+    opts,
+  )) as DesktopUseStatusJson;
   return {
     ...status,
     cli,
   };
 }
 
-export async function desktopUseDriverEnsure(force = false): Promise<unknown> {
+export async function desktopUseDriverEnsure(
+  force = false,
+  opts?: DesktopUsePaths,
+): Promise<unknown> {
   const args = ["driver", "ensure"];
   if (force) args.push("--force");
-  const result = await runDesktopUseJson(args, 120_000);
-  // CLI rebrand uses the CLI's embedded icns (often stale). Desktop's
-  // current app icon is the source of truth — re-apply after ensure.
-  if (process.platform === "darwin") {
-    try {
-      const { ensureDesktopUseHostBranding } = await import("./host-branding.js");
-      await ensureDesktopUseHostBranding();
-    } catch {
-      /* branding is best-effort */
-    }
-  }
+  const result = (await runDesktopUseJson(args, DRIVER_ENSURE_TIMEOUT_MS, opts)) as {
+    outcome?: { failed?: { error: string } };
+    ok?: boolean;
+    error?: string;
+  };
+  const failure = result?.outcome?.failed?.error ?? (result?.ok === false ? result.error : null);
+  if (failure) throw new Error(failure);
   return result;
 }
 
@@ -543,8 +519,24 @@ export async function desktopUseDriverRestart(): Promise<unknown> {
   return driverRestartInFlight;
 }
 
-export async function desktopUseDriverCheck(): Promise<unknown> {
-  return runDesktopUseJson(["driver", "check"], 15_000);
+type DesktopUseDriverCheck = {
+  ok: true;
+  action: "check";
+  healthy: boolean;
+  check: {
+    installed: boolean;
+    phase: string;
+    daemon_running: boolean;
+    daemon_responding: boolean;
+    healthy: boolean;
+    accessibility?: boolean;
+    screen_recording?: boolean;
+    engine_version?: string;
+  };
+};
+
+export async function desktopUseDriverCheck(): Promise<DesktopUseDriverCheck> {
+  return (await runDesktopUseJson(["driver", "check"], 15_000)) as DesktopUseDriverCheck;
 }
 
 export async function desktopUseDriverUninstall(): Promise<unknown> {
@@ -555,19 +547,8 @@ export async function desktopUseCapture(): Promise<DesktopUseCaptureJson> {
   return (await runDesktopUseJson(["capture"], 25_000)) as DesktopUseCaptureJson;
 }
 
-export async function desktopUseDoctor(): Promise<unknown> {
-  const viaRuntime = await fetchDesktopUseRuntime("/api/desktop-use/doctor", "GET");
-  const cli = await probeAtmosCliWithRequirement();
-  if (viaRuntime && typeof viaRuntime === "object") {
-    return {
-      ...(viaRuntime as Record<string, unknown>),
-      cli_installed: cli.installed,
-      cli_meets_requirement: cli.meets_requirement !== false,
-      cli_path: cli.path,
-      cli_version: cli.version,
-      cli_min_version: cli.min_cli_version ?? null,
-    };
-  }
+export async function desktopUseDoctor(opts?: DesktopUsePaths): Promise<unknown> {
+  const cli = await probeAtmosCliWithRequirement(opts);
   if (!cli.installed) {
     return {
       engine_installed: false,
@@ -595,7 +576,10 @@ export async function desktopUseDoctor(): Promise<unknown> {
       notes: [CLI_UPDATE_REQUIRED_CODE],
     };
   }
-  const doctor = (await runDesktopUseJson(["doctor"])) as Record<string, unknown>;
+  const doctor = (await runPinnedDesktopUseCli(["doctor"], 20_000, cli, opts)) as Record<
+    string,
+    unknown
+  >;
   return {
     ...doctor,
     cli_installed: true,
@@ -621,13 +605,6 @@ export async function desktopUseDriveScreenshot(): Promise<unknown> {
 }
 
 export async function desktopUsePrefsGet(): Promise<{ ok: boolean; prefs: DesktopUsePrefsJson }> {
-  const via = await fetchDesktopUseRuntime("/api/desktop-use/prefs", "GET");
-  if (via && typeof via === "object") {
-    const prefs = (via as { prefs?: DesktopUsePrefsJson }).prefs ?? (via as DesktopUsePrefsJson);
-    if (prefs && typeof prefs.operation_border_enabled === "boolean") {
-      return { ok: true, prefs };
-    }
-  }
   return (await runDesktopUseJson(["prefs", "get"])) as {
     ok: boolean;
     prefs: DesktopUsePrefsJson;
@@ -644,19 +621,6 @@ export async function desktopUsePrefsSet(args: {
   }
   if (typeof args.highlightIdleMs === "number" && Number.isFinite(args.highlightIdleMs)) {
     cliArgs.push("--highlight-idle-ms", String(Math.max(0, Math.floor(args.highlightIdleMs))));
-  }
-  const via = await fetchDesktopUseRuntime("/api/desktop-use/prefs", "PUT", {
-    operation_border_enabled: args.operationBorder ?? true,
-    highlight_idle_ms: args.highlightIdleMs ?? 8000,
-  });
-  if (via && typeof via === "object") {
-    const prefs =
-      (via as DesktopUsePrefsJson).operation_border_enabled !== undefined
-        ? (via as DesktopUsePrefsJson)
-        : (via as { prefs: DesktopUsePrefsJson }).prefs;
-    if (prefs && typeof prefs.operation_border_enabled === "boolean") {
-      return { ok: true, prefs };
-    }
   }
   return (await runDesktopUseJson(cliArgs)) as {
     ok: boolean;

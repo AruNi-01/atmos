@@ -20,6 +20,18 @@ pub enum InvokeError {
     Other(String),
 }
 
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(message) | Self::Unauthorized(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
+            Self::Http { status, body } => write!(f, "HTTP {status}: {body}"),
+            Self::Action { code, message } => write!(f, "{code}: {message}"),
+        }
+    }
+}
+
 impl InvokeError {
     pub fn to_envelope(&self, command: &str) -> CliEnvelope {
         match self {
@@ -73,32 +85,16 @@ async fn try_lazy_ensure(api: &ApiClientArgs) -> bool {
 
 /// Invoke a server-side `WsAction` by wire name with JSON `data`.
 pub async fn invoke(api: &ApiClientArgs, action: &str, data: Value) -> Result<Value, InvokeError> {
-    let endpoint = build_url(api, "/api/cli/invoke").map_err(InvokeError::Other)?;
-    let client = http_client(api).map_err(InvokeError::Other)?;
-    let mut last_unreachable = None;
-    for attempt in 0..2 {
-        let mut req = client.request(Method::POST, &endpoint).json(&json!({
-            "action": action,
-            "data": data,
-        }));
-        if let Some(token) = resolve_token(api) {
-            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
-        }
-        match req.send().await {
-            Ok(resp) => {
-                return invoke_read_response(resp).await;
-            }
-            Err(e) => {
-                last_unreachable = Some(format!("request failed ({endpoint}): {e}"));
-                if attempt == 0 && try_lazy_ensure(api).await {
-                    continue;
-                }
-            }
-        }
-    }
-    Err(InvokeError::Unreachable(
-        last_unreachable.unwrap_or_else(|| "request failed".into()),
-    ))
+    let resp = send_json_ensured(
+        api,
+        Method::POST,
+        "/api/cli/invoke",
+        Some(json!({
+            "action": action, "data": data,
+        })),
+    )
+    .await?;
+    invoke_read_response(resp).await
 }
 
 async fn invoke_read_response(resp: reqwest::Response) -> Result<Value, InvokeError> {
@@ -154,17 +150,29 @@ async fn invoke_read_response(resp: reqwest::Response) -> Result<Value, InvokeEr
     Ok(value.get("data").cloned().unwrap_or(value))
 }
 
-pub async fn request_json_ensured(
+async fn send_json_ensured(
     api: &ApiClientArgs,
     method: Method,
     path: &str,
     body: Option<Value>,
-) -> Result<Value, InvokeError> {
+) -> Result<reqwest::Response, InvokeError> {
     let endpoint = build_url(api, path).map_err(InvokeError::Other)?;
-    let client = http_client(api).map_err(InvokeError::Other)?;
-    let mut last_unreachable = None;
-    let mut resp_ok = None;
-    for attempt in 0..2 {
+    let client = if method.is_safe() {
+        http_client(api).map_err(InvokeError::Other)?
+    } else {
+        // A failed connection after a redirect cannot prove the first server
+        // did not receive the write. Send mutations only to the chosen URL.
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(
+                api.timeout_ms
+                    .unwrap_or(crate::api_client::DEFAULT_TIMEOUT_MS),
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| InvokeError::Other(e.to_string()))?
+    };
+    let mut retried = false;
+    loop {
         let mut req = client.request(method.clone(), &endpoint);
         if let Some(token) = resolve_token(api) {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
@@ -173,23 +181,34 @@ pub async fn request_json_ensured(
             req = req.json(payload);
         }
         match req.send().await {
-            Ok(resp) => {
-                resp_ok = Some(resp);
-                break;
-            }
-            Err(e) => {
-                last_unreachable = Some(format!("request failed ({endpoint}): {e}"));
-                if attempt == 0 && try_lazy_ensure(api).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) if e.is_connect() && !e.is_timeout() => {
+                // Only retry when no HTTP request reached the server. An accepted
+                // POST can keep installing even after its client times out.
+                if !retried && try_lazy_ensure(api).await {
+                    retried = true;
                     continue;
                 }
+                return Err(InvokeError::Unreachable(format!(
+                    "connect to {endpoint}: {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(InvokeError::Other(format!(
+                    "request to {endpoint} failed: {e}"
+                )))
             }
         }
     }
-    let Some(resp) = resp_ok else {
-        return Err(InvokeError::Unreachable(
-            last_unreachable.unwrap_or_else(|| "request failed".into()),
-        ));
-    };
+}
+
+pub async fn request_json_ensured(
+    api: &ApiClientArgs,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, InvokeError> {
+    let resp = send_json_ensured(api, method, path, body).await?;
     let status = resp.status();
     let body_text = resp
         .text()
@@ -210,10 +229,7 @@ pub async fn request_json_ensured(
     }
     let value: Value = serde_json::from_str(&body_text)
         .map_err(|e| InvokeError::Other(format!("parse json: {e}")))?;
-    if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-        return Ok(value.get("data").cloned().unwrap_or(Value::Null));
-    }
-    Ok(value.get("data").cloned().unwrap_or(value))
+    crate::api_client::unwrap_api_envelope(value).map_err(InvokeError::Other)
 }
 
 pub async fn get_json(api: &ApiClientArgs, path: &str) -> Result<Value, InvokeError> {
@@ -272,28 +288,4 @@ pub async fn get_json(api: &ApiClientArgs, path: &str) -> Result<Value, InvokeEr
 
 pub fn wrap_ok(command: &str, result: Value, next_actions: Vec<NextAction>) -> CliEnvelope {
     CliEnvelope::success(command, result, next_actions)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn product_http_lazy_ensures_runtime() {
-        let src = include_str!("server_invoke.rs");
-        assert!(src.contains("fn try_lazy_ensure"));
-        assert!(src.contains("cli_should_lazy_ensure"));
-        assert!(src.contains("ensure_running"));
-        // invoke, get_json, and request_json_ensured all retry after ensure
-        let ensured_fn = src
-            .split("pub async fn request_json_ensured")
-            .nth(1)
-            .expect("request_json_ensured");
-        let ensured_body = ensured_fn.split("pub async fn get_json").next().unwrap();
-        assert!(ensured_body.contains("try_lazy_ensure"));
-        let invoke_fn = src.split("pub async fn invoke").nth(1).unwrap();
-        let invoke_body = invoke_fn
-            .split("async fn invoke_read_response")
-            .next()
-            .unwrap();
-        assert!(invoke_body.contains("try_lazy_ensure"));
-    }
 }

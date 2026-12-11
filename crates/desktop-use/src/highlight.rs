@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::config::desktop_use_dir;
+use crate::config::resolve_data_dir;
 use crate::strings::scrub_vendor;
 
 const HELPER_NAME: &str = "atmos-desktop-highlight";
@@ -102,7 +102,7 @@ impl HighlightStyle {
 }
 
 fn data_paths() -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
-    let dir = desktop_use_dir();
+    let dir = resolve_data_dir();
     let bin = dir.join("bin").join(HELPER_NAME);
     let pid = dir.join(PID_FILE);
     let meta = dir.join(META_FILE);
@@ -224,7 +224,12 @@ fn process_alive(pid: u32) -> bool {
 
 /// Clear any active highlight overlay.
 pub fn clear_highlight() -> HighlightResult {
-    let (_, pid_path, meta_path, _, _) = data_paths();
+    clear_highlight_in(&resolve_data_dir())
+}
+
+pub(crate) fn clear_highlight_in(dir: &Path) -> HighlightResult {
+    let pid_path = dir.join(PID_FILE);
+    let meta_path = dir.join(META_FILE);
     if let Some(pid) = read_pid(&pid_path) {
         if process_alive(pid) {
             let _ = Command::new("kill")

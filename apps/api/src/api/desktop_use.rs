@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use desktop_use::{
-    load_prefs, permission_doctor, update_prefs, DesktopUseManager, DesktopUsePrefs,
+    load_prefs, permission_doctor, update_prefs, DesktopUseManager, DesktopUsePrefs, DriverStatus,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,15 +69,8 @@ async fn driver_ensure(Query(query): Query<EnsureQuery>) -> ApiResult<Json<ApiRe
     Ok(Json(ApiResponse::success(value)))
 }
 
-async fn driver_stop() -> ApiResult<Json<ApiResponse<Value>>> {
-    let value = tokio::task::spawn_blocking(|| {
-        let mgr = DesktopUseManager::new();
-        serde_json::to_value(mgr.stop_driver())
-    })
-    .await
-    .map_err(|e| ApiError::InternalError(e.to_string()))?
-    .map_err(|e| ApiError::InternalError(e.to_string()))?;
-    Ok(Json(ApiResponse::success(value)))
+async fn driver_stop() -> ApiResult<Json<ApiResponse<DriverStatus>>> {
+    driver_action(DesktopUseManager::stop_driver).await
 }
 
 async fn driver_restart() -> ApiResult<Json<ApiResponse<Value>>> {
@@ -103,13 +96,18 @@ async fn driver_check() -> ApiResult<Json<ApiResponse<Value>>> {
     Ok(Json(ApiResponse::success(value)))
 }
 
-async fn driver_uninstall() -> ApiResult<Json<ApiResponse<Value>>> {
-    let value = tokio::task::spawn_blocking(|| {
-        serde_json::to_value(DesktopUseManager::new().uninstall_driver())
-    })
-    .await
-    .map_err(|e| ApiError::InternalError(e.to_string()))?
-    .map_err(|e| ApiError::InternalError(e.to_string()))?;
+async fn driver_uninstall() -> ApiResult<Json<ApiResponse<DriverStatus>>> {
+    driver_action(DesktopUseManager::uninstall_driver).await
+}
+
+async fn driver_action(
+    action: fn(&DesktopUseManager) -> DriverStatus,
+) -> ApiResult<Json<ApiResponse<DriverStatus>>> {
+    let value =
+        tokio::task::spawn_blocking(move || action(&DesktopUseManager::new()).into_result())
+            .await
+            .map_err(|e| ApiError::InternalError(e.to_string()))?
+            .map_err(ApiError::InternalError)?;
     Ok(Json(ApiResponse::success(value)))
 }
 
@@ -138,6 +136,23 @@ async fn prefs_put(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_driver_mutations_return_an_api_error() {
+        let error = driver_action(|_| DriverStatus {
+            phase: desktop_use::DriverPhase::Failed,
+            error: Some("Could not stop the host".into()),
+            installed: true,
+            progress: None,
+            engine_path: None,
+            engine_version: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, ApiError::InternalError(message) if message == "Could not stop the host")
+        );
+    }
 
     #[test]
     fn status_payload_is_desktop_use_product() {

@@ -7458,7 +7458,7 @@
         },
         "visibility": {
           "title": "视觉反馈",
-          "description": "Desktop Use 操作时的屏幕提示——当前支持描边，后续可扩展光标下方内容等。"
+          "description": "会话光标显示智能体的操作位置，描边标出操作的目标区域。"
         }
       },
       "engine": {
@@ -7522,7 +7522,7 @@
       },
       "uninstallConfirm": {
         "title": "卸载 Desktop Use 引擎？",
-        "description": "将停止引擎并删除 ~/.atmos/desktop-use 下的本机 host 应用。",
+        "description": "卸载会停止引擎并移除其可执行文件，macOS 宿主应用会保留。",
         "consequencesTitle": "卸载后，在重新安装前以下能力将不可用：",
         "consequences": {
           "appshotHost": "经 Desktop Use host 身份的 AppShot 双 Shift 捕获",
@@ -7535,7 +7535,7 @@
       },
       "border": {
         "title": "操作描边",
-        "description": "Desktop Use 操作目标窗口或桌面时显示描边提示。"
+        "description": "为操作的目标窗口、桌面或网页元素显示描边。"
       },
       "permissions": {
         "title": "权限",

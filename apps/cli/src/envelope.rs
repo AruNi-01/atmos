@@ -30,6 +30,8 @@ pub struct NextAction {
 pub struct CliError {
     pub message: String,
     pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +77,7 @@ impl CliEnvelope {
             error: Some(CliError {
                 message: message.into(),
                 code: code.into(),
+                details: None,
             }),
             fix: Some(fix.into()),
             next_actions,
