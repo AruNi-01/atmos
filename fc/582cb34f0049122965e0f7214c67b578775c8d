@@ -1,0 +1,19 @@
+.github/workflows/release-cli.yml
+  s_3c22004f018a29::t_5447c00c2d6d7b 23,79,81-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fc582cb34f0049122965e0f7214c67b578775c8d",
+  "prompts": {},
+  "sessions": {
+    "s_3c22004f018a29": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fa6-82ed-7730-a750-5685026ff923",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "AarynLu <hello@0x3f4.run>"
+    }
+  }
+}
